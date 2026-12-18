@@ -1469,6 +1469,75 @@ function saveUnreadCountsMap(): void {
   }
 }
 
+// Fork oprekan: favorit + terakhir dibuka ala Remuse, frontend saja
+// (localStorage), tanpa backend baru.
+const FAVORITE_ACCOUNTS_KEY = "maam_favorite_accounts_v1";
+const LAST_OPENED_ACCOUNTS_KEY = "maam_last_opened_accounts_v1";
+
+function loadFavoriteAccounts(): Set<string> {
+  try {
+    const raw = localStorage.getItem(FAVORITE_ACCOUNTS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((v): v is string => typeof v === "string"));
+    }
+  } catch {}
+  return new Set();
+}
+
+function loadLastOpenedAccounts(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(LAST_OPENED_ACCOUNTS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: Record<string, number> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "number" && v > 0) out[k] = v;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+
+let favoriteAccounts = loadFavoriteAccounts();
+let lastOpenedAccounts = loadLastOpenedAccounts();
+
+function accountFavKey(providerId: string, uuid: string): string {
+  return `${providerId}:${uuid}`;
+}
+
+function isFavoriteAccount(providerId: string, uuid: string): boolean {
+  return favoriteAccounts.has(accountFavKey(providerId, uuid));
+}
+
+function toggleFavoriteAccount(providerId: string, uuid: string): void {
+  const key = accountFavKey(providerId, uuid);
+  if (favoriteAccounts.has(key)) favoriteAccounts.delete(key);
+  else favoriteAccounts.add(key);
+  try {
+    localStorage.setItem(FAVORITE_ACCOUNTS_KEY, JSON.stringify([...favoriteAccounts]));
+  } catch {}
+}
+
+function markAccountOpened(providerId: string, uuid: string): void {
+  lastOpenedAccounts[accountFavKey(providerId, uuid)] = Date.now();
+  try {
+    localStorage.setItem(LAST_OPENED_ACCOUNTS_KEY, JSON.stringify(lastOpenedAccounts));
+  } catch {}
+}
+
+function sortAccountsFavoriteRecent<T extends { providerId: string; uuid: string }>(accs: T[]): T[] {
+  return [...accs].sort((a, b) => {
+    const fa = isFavoriteAccount(a.providerId, a.uuid) ? 1 : 0;
+    const fb = isFavoriteAccount(b.providerId, b.uuid) ? 1 : 0;
+    if (fa !== fb) return fb - fa;
+    const la = lastOpenedAccounts[accountFavKey(a.providerId, a.uuid)] ?? 0;
+    const lb = lastOpenedAccounts[accountFavKey(b.providerId, b.uuid)] ?? 0;
+    return lb - la;
+  });
+}
+
 function unreadKeyForGroup(groupId: string): string {
   return `group:${groupId}`;
 }
@@ -9276,7 +9345,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : null;
     const cookieInfo = currentAcc ? formatCookieExpiry(currentAcc) : null;
     const accountModal = modal;
-    const isBatch = hasProExtensions() && creating && Boolean(accountModal.batchMode);
+    const isBatch = creating && Boolean(accountModal.batchMode);
     const batchItems = isBatch
       ? parseBatchCookieItems(accountModal.batchTextDraft ?? "", accountModal.batchFiles ?? [])
       : [];
@@ -9305,7 +9374,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${title}</div>
-          ${creating && hasProExtensions() ? `
+          ${creating ? `
             <div class="settings-tabs" role="tablist" style="margin-bottom:10px;">
               <button class="settings-tab-btn${!isBatch ? " active" : ""}" type="button" data-add-mode="single" ${saving ? "disabled" : ""}>${tHtml("单个创建")}</button>
               <button class="settings-tab-btn${isBatch ? " active" : ""}" type="button" data-add-mode="batch" ${saving ? "disabled" : ""}>${tHtml("批量导入 Cookie")}</button>
@@ -9426,14 +9495,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="cookie-import-section">
             <label class="modal-desc" for="modal-cookie-import-input">${creating ? t("导入 Cookie（可选，支持从 Chrome 等浏览器登录后粘贴）") : t("导入 Cookie（支持从 Chrome 等浏览器登录后粘贴）")}</label>
             <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
-            ${creating ? `
-              <div class="modal-hint">${tHtml("留空则创建后手动登录；粘贴 Cookie 后点击「创建并打开」将直接导入并登录。")}</div>
-            ` : `
-              <div class="cookie-import-actions">
-                <span class="modal-hint">${tHtml("适用于 Google OAuth 无法在内置窗口直接登录的场景；导入后自动刷新当前账号。")}</span>
-                <button id="modal-import-cookie-btn" class="btn mini-test-btn" type="button" ${saving || modal.cookieImporting ? "disabled" : ""}>${modal.cookieImporting ? t("导入中...") : t("导入 Cookie")}</button>
-              </div>
-            `}
+            <div class="cookie-import-actions">
+              <span class="modal-hint">${creating ? tHtml("留空则创建后手动登录；粘贴 Cookie 后点击「创建并打开」将直接导入并登录。") : tHtml("适用于 Google OAuth 无法在内置窗口直接登录的场景；导入后自动刷新当前账号。")}</span>
+              <input id="modal-cookie-file" type="file" accept=".txt,.json" style="display:none" />
+              <button id="modal-cookie-file-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("选择 .txt/.json 文件")}</button>
+              ${creating ? "" : `<button id="modal-import-cookie-btn" class="btn mini-test-btn" type="button" ${saving || modal.cookieImporting ? "disabled" : ""}>${modal.cookieImporting ? t("导入中...") : t("导入 Cookie")}</button>`}
+            </div>
           </div>
           `}
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
@@ -12018,6 +12085,7 @@ function renderAccountRowHtml(
               <span class="copy-cookie-icon" aria-hidden="true"></span>
             </button>
           ` : ""}
+          <button class="action-icon-btn fav-toggle-btn ${isFavoriteAccount(acc.providerId, acc.uuid) ? "active" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-fav-uuid="${escapeHtml(acc.uuid)}" title="${isFavoriteAccount(acc.providerId, acc.uuid) ? tHtml("取消收藏账号") : tHtml("收藏账号")}" aria-label="${isFavoriteAccount(acc.providerId, acc.uuid) ? tHtml("取消收藏账号") : tHtml("收藏账号")}" type="button">${isFavoriteAccount(acc.providerId, acc.uuid) ? "★" : "☆"}</button>
           <button class="action-icon-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("账号设置")}" type="button">${ICON_EDIT}</button>
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("从本机移除")}" type="button">${ICON_TRASH}</button>
           ${isMobile && canReorder ? `<button class="mob-drag-handle" data-mob-drag-provider="${escapeHtml(acc.providerId)}" data-mob-drag-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
@@ -12541,7 +12609,8 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       const countText =
         allProviderAccs.length > 0 ? `${authedCount}/${allProviderAccs.length}` : "0";
       const canReorderMobProv = !query && enabledProviders.length > 1;
-      const canReorderMobAccs = !query && state.conflicts.length === 0 && filteredAccs.length > 1;
+      const sortedAccs = query ? filteredAccs : sortAccountsFavoriteRecent(filteredAccs);
+      const canReorderMobAccs = !query && state.conflicts.length === 0 && filteredAccs.length > 1 && sortedAccs.every((a, i) => a.uuid === filteredAccs[i]?.uuid);
       return `
         <div class="qq-section">
           <div class="qq-section-head" data-toggle-qq-group="${escapeHtml(groupKey)}">
@@ -12563,19 +12632,19 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
               ? ""
               : `<div class="qq-section-body">
                   ${
-                    filteredAccs.length === 0
+                    sortedAccs.length === 0
                       ? `<div class="qq-empty-hint">${tHtml("暂无账号，点击右侧 + 新增")}</div>`
-                      : filteredAccs
+                      : sortedAccs
                           .map((acc, idx) =>
                             renderAccountRowHtml(
                               state,
                               acc,
                               idx,
-                              filteredAccs.length,
+                              sortedAccs.length,
                               true,
                               canReorderMobAccs,
                               supportsAccountProxy(state.platform),
-                              false
+                              true
                             )
                           )
                           .join("")
@@ -18414,7 +18483,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-select-group-id]").forEach((row) => {
     row.addEventListener("click", async (ev) => {
       if (
-        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle, [data-desktop-pin-id]") ||
+        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle, [data-desktop-pin-id], [data-fav-uuid], [data-copy-cookie-uuid], [data-rename-uuid], [data-remove-uuid]") ||
         Date.now() < suppressMobileRowClickUntilMs
       ) {
         return;
@@ -23196,6 +23265,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-fav-uuid]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const uuid = btn.dataset.favUuid;
+      if (!uuid) return;
+      toggleFavoriteAccount(resolveElementProviderId(btn, provider.id), uuid);
+      rerenderPreservingScroll();
+    });
+  });
+
   document.querySelectorAll<HTMLElement>("[data-switch-uuid]").forEach((row) => {
     row.addEventListener("dragstart", (ev) => {
       if (row.classList.contains("wx-chat-row")) return;
@@ -23325,6 +23405,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(row, provider.id);
+      markAccountOpened(targetPid, uuid);
       await openAccountSession(targetPid, uuid);
     });
   });
@@ -24267,6 +24348,40 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         document.querySelector("#modal-error-box")?.remove();
       }
     }
+  });
+
+  document.querySelector("#modal-cookie-file-btn")?.addEventListener("click", () => {
+    if ((modal.kind !== "add" && modal.kind !== "rename") || modal.saving) return;
+    document.querySelector<HTMLInputElement>("#modal-cookie-file")?.click();
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-cookie-file")?.addEventListener("change", async (ev) => {
+    const currentModal = modal;
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || (currentModal.kind !== "add" && currentModal.kind !== "rename") || currentModal.saving) return;
+    let text: string;
+    try {
+      text = await file.text();
+    } catch {
+      if (modal === currentModal) {
+        currentModal.error = t("无法读取所选文件，请重试");
+        render();
+      }
+      return;
+    }
+    if (modal !== currentModal) return;
+    if (!text.trim()) {
+      currentModal.error = t("所选文件为空，请选择包含 Cookie 内容的 .txt 或 .json 文件");
+      render();
+      return;
+    }
+    currentModal.cookieDraft = text;
+    currentModal.error = undefined;
+    const textarea = document.querySelector<HTMLTextAreaElement>("#modal-cookie-import-input");
+    if (textarea) textarea.value = text;
+    document.querySelector("#modal-error-box")?.remove();
   });
 
   document.querySelector("#modal-import-cookie-btn")?.addEventListener("click", async () => {
@@ -25945,27 +26060,38 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const proxyViaRelay = supportsProxy && !proxyPoolId ? Boolean(currentModal.proxyViaRelayDraft) : undefined;
         let done = false;
         try {
-          const res = await invoke<BatchImportAccountsUiResult & { snapshot: ManagerSnapshot }>(
-            "plugin:pro|batch_import_accounts",
-            {
+          // Fork oprekan: backend plugin pro tidak ada di repo publik, jadi
+          // impor massal dijalankan satu per satu memakai add_account yang
+          // sudah ada (rawCookies langsung diimpor backend saat akun dibuat).
+          const results: BatchImportAccountsUiResult["results"] = [];
+          for (const [index, item] of items.entries()) {
+            currentModal.error = undefined;
+            const ok = await callCommand("add_account", {
               providerId: currentModal.providerId,
-              items,
+              alias: item.alias,
               proxyUrl: proxyUrl ?? "",
               timezone,
+              rawCookies: item.rawCookies,
               proxyPoolId: proxyPoolId || undefined,
               proxyPoolNodeId: proxyPoolNodeId || undefined,
               proxyViaRelay,
-            }
-          );
-          snapshot = res.snapshot;
-          syncViewModeFromSnapshot(snapshot);
+            });
+            results.push({
+              index,
+              alias: item.alias,
+              ok,
+              error: ok ? undefined : currentModal.error,
+            });
+            currentModal.error = undefined;
+          }
+          const succeeded = results.filter((r) => r.ok).length;
           currentModal.batchResult = {
-            total: res.total,
-            succeeded: res.succeeded,
-            failed: res.failed,
-            results: res.results,
+            total: items.length,
+            succeeded,
+            failed: items.length - succeeded,
+            results,
           };
-          done = res.failed === 0;
+          done = succeeded === items.length;
         } catch (err) {
           currentModal.error = String(err);
         } finally {

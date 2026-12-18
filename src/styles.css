@@ -15520,3 +15520,7 @@ body.wx-split-dragging {
 .wx-mobile .account-alias-row { flex-wrap: wrap; row-gap: 3px; }
 .wx-mobile .account-header { align-items: flex-start; }
 .wx-mobile .wx-mob-chat-row .wx-brand-tag { max-width: 118px; }
+
+/* Fork oprekan: bintang favorit akun */
+.fav-toggle-btn { font-size: 17px; line-height: 1; color: var(--text-muted, #94a3b8); }
+.fav-toggle-btn.active { color: #f59e0b; }
