@@ -2507,7 +2507,7 @@ impl SessionManager {
         .map(|url| platform::format_account_proxy(&url));
       let expected_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
       let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
-      let desktop_bridge_script = {
+      let (desktop_bridge_script, strip_accounts) = {
         let mut locked = self.inner.lock().await;
         locked.active_slot = Some(ActiveSessionSlot {
           account_key: key.clone(),
@@ -2516,11 +2516,13 @@ impl SessionManager {
           committed: false,
         });
         let remote_hosts = Self::collect_online_remote_control_hosts(&locked);
-        if remote_hosts.is_empty() {
+        let script = if remote_hosts.is_empty() {
           None
         } else {
           Some(crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&remote_hosts))
-        }
+        };
+        let strip = Self::build_mobile_strip_accounts(&locked.store.accounts, &key);
+        (script, strip)
       };
       let timezone_init_script = Self::build_mobile_session_init_script(
         timezone.as_deref(),
@@ -2534,10 +2536,14 @@ impl SessionManager {
         auto_alias: account.auto_alias,
         entry_url: sso_url.to_string(),
         allowed_hosts: spec.allowed_hosts,
+        proxy_active: resolved_mobile_proxy.is_some(),
         proxy_url: resolved_mobile_proxy,
         timezone,
         timezone_init_script,
         desktop_bridge_script,
+        avatar_url: account.avatar_url.clone(),
+        quota_percent: account.quota_percent,
+        strip_accounts,
         switch_seq: expected_seq,
         view_instance_id,
         is_cold_start: false,

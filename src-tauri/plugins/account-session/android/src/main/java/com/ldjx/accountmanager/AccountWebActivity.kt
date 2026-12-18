@@ -4,11 +4,18 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -16,12 +23,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.PersistableBundle
 import android.text.TextUtils
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
@@ -38,9 +47,16 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.app.Dialog
+import android.view.Window
 import android.widget.ProgressBar
+import android.widget.EditText
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -75,8 +91,22 @@ import java.util.concurrent.atomic.AtomicLong
 class AccountWebActivity : AppCompatActivity() {
 
     private lateinit var headerTitleView: TextView
-    private lateinit var backBtn: Button
-    private lateinit var refreshBtn: Button
+    private lateinit var headerStatusView: TextView
+    private lateinit var backBtn: TextView
+    private lateinit var menuBtn: TextView
+    private lateinit var dockBackBtn: TextView
+    private lateinit var dockForwardBtn: TextView
+    private lateinit var selectorAvatarInitial: TextView
+    private lateinit var selectorAvatarImage: ImageView
+    private lateinit var proxyChipView: TextView
+    private lateinit var quotaChipView: LinearLayout
+    private lateinit var quotaChipText: TextView
+    private lateinit var quotaRingView: View
+    private lateinit var progressHairline: ProgressBar
+    private lateinit var dockScrollView: HorizontalScrollView
+    private lateinit var dockRowView: LinearLayout
+    private var darkChrome: Boolean = false
+    private var textZoomPercent: Int = 100
     private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
     private lateinit var loadingView: ProgressBar
@@ -117,6 +147,8 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedUri: Uri? = null
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
+    private var liveQuotaPercent: Int? = null
+    private var liveAvatarUrl: String? = null
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -180,6 +212,102 @@ class AccountWebActivity : AppCompatActivity() {
 
     companion object {
         private var proxyOwner: java.lang.ref.WeakReference<AccountWebActivity>? = null
+        private val avatarBitmapCache = java.util.concurrent.ConcurrentHashMap<String, Bitmap>()
+
+        private const val BROWSER_PREFS_NAME = "maam_browser_prefs"
+
+        /**
+         * Enter = baris baru di editor chat; Ctrl/Cmd+Enter = kirim.
+         * Konservatif: hanya textarea/contenteditable, bukan input satu baris,
+         * bukan saat komposisi IME, dan bisa dimatikan dari menu halaman
+         * (window.__maamEnterNewlineEnabled + localStorage per origin).
+         */
+        private const val ENTER_NEWLINE_SCRIPT = """
+            (() => {
+              try {
+                if (window !== window.top) return;
+                if (window.__maamEnterNewlineInstalled) return;
+                window.__maamEnterNewlineInstalled = true;
+                try {
+                  window.__maamEnterNewlineEnabled =
+                    localStorage.getItem('__maam_enter_newline__') !== '0';
+                } catch (_) {
+                  if (typeof window.__maamEnterNewlineEnabled !== 'boolean') {
+                    window.__maamEnterNewlineEnabled = true;
+                  }
+                }
+                const editableOf = (node) => {
+                  let el = node && node.nodeType === 1 ? node : node && node.parentElement;
+                  while (el && el !== document.body) {
+                    if (el.tagName === 'TEXTAREA') return el;
+                    if (el.isContentEditable) return el;
+                    el = el.parentElement;
+                  }
+                  return null;
+                };
+                const insertNewline = (el) => {
+                  if (el.tagName === 'TEXTAREA') {
+                    el.focus();
+                    if (document.execCommand && document.execCommand('insertText', false, '\n')) return true;
+                    const start = el.selectionStart ?? el.value.length;
+                    const end = el.selectionEnd ?? el.value.length;
+                    el.setRangeText('\n', start, end, 'end');
+                    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertLineBreak' }));
+                    return true;
+                  }
+                  el.focus();
+                  if (document.execCommand) {
+                    if (document.execCommand('insertText', false, '\n')) return true;
+                    if (document.execCommand('insertLineBreak')) return true;
+                  }
+                  return false;
+                };
+                const clickSend = (el) => {
+                  const scope = el.closest('form') || document;
+                  const selectors = [
+                    'button[aria-label*="send" i]',
+                    'button[aria-label*="kirim" i]',
+                    'button[aria-label*="submit" i]',
+                    '[role="button"][aria-label*="send" i]',
+                    '[role="button"][aria-label*="kirim" i]'
+                  ];
+                  for (const sel of selectors) {
+                    const candidates = scope.querySelectorAll(sel);
+                    for (const btn of candidates) {
+                      const r = btn.getBoundingClientRect();
+                      if (!btn.disabled && r.width > 0 && r.height > 0) { btn.click(); return true; }
+                    }
+                  }
+                  if (scope !== document) {
+                    const submit = scope.querySelector('button[type="submit"], input[type="submit"]');
+                    if (submit && !submit.disabled) { submit.click(); return true; }
+                  }
+                  return false;
+                };
+                document.addEventListener('keydown', (event) => {
+                  try {
+                    if (window.__maamEnterNewlineEnabled === false) return;
+                    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+                    if (event.altKey) return;
+                    const el = editableOf(event.target);
+                    if (!el) return;
+                    if (el.closest && el.closest('[data-maam-enter-newline="off"]')) return;
+                    if (event.ctrlKey || event.metaKey) {
+                      if (clickSend(el)) {
+                        event.preventDefault();
+                        event.stopImmediatePropagation();
+                      }
+                      return;
+                    }
+                    if (event.shiftKey) return;
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    insertNewline(el);
+                  } catch (_) {}
+                }, true);
+              } catch (_) {}
+            })();
+        """
 
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
@@ -1120,13 +1248,14 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         AccountSessionLanguage.init(this)
+        AppLock.installLifecycleGuard(application)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
         buildNativeHierarchy()
         WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = true
+            isAppearanceLightStatusBars = !darkChrome
+            isAppearanceLightNavigationBars = !darkChrome
         }
 
         onBackPressedDispatcher.addCallback(
@@ -1158,7 +1287,10 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
 
-        bindSessionSpec(resolvedSpec)
+        // Sesi tidak dimuat sebelum kunci aplikasi dibuka.
+        AppLock.maybeShowLock(this) {
+            if (!isFinishing && !isDestroyed) bindSessionSpec(resolvedSpec)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1167,6 +1299,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        AppLock.maybeShowLock(this) {}
         val spec = currentSpec
         if (spec != null && !spec.proxyUrl.isNullOrBlank() && proxyOwner?.get() !== this) {
             applyAndroidProxyIfNeeded(spec) {}
@@ -1208,8 +1341,9 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun buildNativeHierarchy() {
+        darkChrome = isNightTheme()
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#F7F7F7"))
+            setBackgroundColor(chromeSurfaceColor())
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1224,11 +1358,13 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
+        // Identity Header 52dp (Rambox domain read-only + BITS persona):
+        // identitas + status saja, aksi sering pindah ke dock bawah.
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#EDEDED"))
-            setPadding(dp(10), dp(6), dp(12), dp(6))
+            setBackgroundColor(chromeSurfaceColor())
+            setPadding(dp(6), dp(4), dp(8), dp(4))
             minimumHeight = dp(52)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1236,9 +1372,20 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        backBtn = Button(this).apply {
-            textSize = 13f
-            isAllCaps = false
+        fun chromeIconButton(glyph: String, description: String, sizeDp: Int = 44): TextView {
+            return TextView(this).apply {
+                text = glyph
+                contentDescription = description
+                setTextColor(chromeTextColor())
+                textSize = 20f
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+            }
+        }
+
+        backBtn = chromeIconButton("‹", "Kembali ke daftar akun").apply {
             setOnClickListener {
                 if (popupWebView != null) {
                     destroyPopupWebView()
@@ -1248,37 +1395,165 @@ class AccountWebActivity : AppCompatActivity() {
             }
         }
 
+        val selectorAvatar = buildAvatarFrame(36, "?", null, chromeBorderColor(), 1)
+        selectorAvatarInitial = selectorAvatar.getChildAt(0) as TextView
+        selectorAvatarImage = selectorAvatar.getChildAt(1) as ImageView
+
         headerTitleView = TextView(this).apply {
-            setTextColor(Color.parseColor("#191919"))
-            textSize = 15f
+            setTextColor(chromeTextColor())
+            textSize = 14.5f
+            setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(10), 0, dp(10), 0)
+        }
+        headerStatusView = TextView(this).apply {
+            setTextColor(chromeSubTextColor())
+            textSize = 11f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            isClickable = true
+            contentDescription = "Salin tautan halaman"
+            setOnClickListener { copyCurrentLink() }
+        }
+        val selectorTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), 0, dp(4), 0)
             layoutParams = LinearLayout.LayoutParams(
                 0,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 1f,
             )
+            addView(headerTitleView)
+            addView(headerStatusView)
+        }
+        val identityHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Pilih akun"
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+            addView(selectorAvatar)
+            addView(selectorTexts)
+            setOnClickListener { showAccountPicker() }
         }
 
-        refreshBtn = Button(this).apply {
-            textSize = 13f
-            isAllCaps = false
-            setOnClickListener {
-                val target = popupWebView ?: mainWebView
-                if (target != null) {
-                    if (target.url.isNullOrBlank()) {
-                        currentSpec?.let { target.loadUrl(it.entryUrl) }
-                    } else {
-                        target.reload()
-                    }
-                }
+        quotaRingView = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(5) }
+        }
+        quotaChipText = TextView(this).apply {
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(chromeTextColor())
+        }
+        quotaChipView = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            isClickable = true
+            contentDescription = "Detail kuota"
+            setPadding(dp(8), dp(5), dp(9), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+            addView(quotaRingView)
+            addView(quotaChipText)
+            setOnClickListener { showQuotaDetail() }
+        }
+        // Chip perisai hanya tampil bila proxy aktif; URL proxy tidak ditampilkan.
+        proxyChipView = TextView(this).apply {
+            text = "🛡"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            isClickable = true
+            contentDescription = "Proxy aktif. Ketuk untuk detail."
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = GradientDrawable().apply {
+                setColor(chromeChipColor())
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), chromeBorderColor())
             }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener { showQuotaDetail() }
         }
 
         topBar.addView(backBtn)
-        topBar.addView(headerTitleView)
-        topBar.addView(refreshBtn)
+        topBar.addView(identityHeader)
+        topBar.addView(quotaChipView)
+        topBar.addView(proxyChipView)
+
+        progressHairline = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(2),
+            )
+        }
+
+        // Account Dock 64dp zona jempol (webdock Wavebox/Rambox diputar
+        // horizontal; bottom chrome Vivaldi/Arc): navigasi halaman, strip
+        // akun berkelompok penyedia, menu bottom sheet.
+        dockBackBtn = chromeIconButton("‹", "Halaman sebelumnya", 40).apply {
+            setOnClickListener {
+                val target = popupWebView ?: mainWebView
+                if (target?.canGoBack() == true) target.goBack()
+                updateDockNavButtons()
+            }
+        }
+        dockForwardBtn = chromeIconButton("›", "Halaman berikutnya", 40).apply {
+            setOnClickListener {
+                val target = popupWebView ?: mainWebView
+                if (target?.canGoForward() == true) target.goForward()
+                updateDockNavButtons()
+            }
+        }
+        dockRowView = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        dockScrollView = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+            addView(dockRowView)
+        }
+        menuBtn = chromeIconButton("⋮", "Menu halaman", 44).apply {
+            setOnClickListener { showPageMenu() }
+        }
+        val accountDock = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(chromeSurfaceColor())
+            minimumHeight = dp(64)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(dockBackBtn)
+            addView(dockForwardBtn)
+            addView(dockScrollView)
+            addView(menuBtn)
+        }
+        // Simpan referensi dock untuk inset/keyboard lewat tag root column.
+        dockScrollView.tag = accountDock
+
 
         val contentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1306,7 +1581,9 @@ class AccountWebActivity : AppCompatActivity() {
         contentFrame.addView(loadingView)
         contentFrame.addView(mainWebContainer)
         column.addView(topBar)
+        column.addView(progressHairline)
         column.addView(contentFrame)
+        column.addView(dockScrollView.tag as View)
 
         popupOverlayRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1454,11 +1731,20 @@ class AccountWebActivity : AppCompatActivity() {
             val bottomInset = maxOf(sysBars.bottom, ime.bottom)
             topBar.minimumHeight = dp(52) + sysBars.top
             topBar.setPadding(
-                dp(10) + sysBars.left,
+                dp(8) + sysBars.left,
                 dp(6) + sysBars.top,
-                dp(12) + sysBars.right,
+                dp(8) + sysBars.right,
                 dp(6),
             )
+            val dock = dockScrollView.tag as View
+            dock.setPadding(
+                dp(4) + sysBars.left,
+                dp(4),
+                dp(4) + sysBars.right,
+                dp(4) + if (ime.bottom > 0) 0 else sysBars.bottom,
+            )
+            dock.visibility = if (ime.bottom > 0 || customView != null) View.GONE else View.VISIBLE
+            column.setPadding(0, 0, 0, ime.bottom)
             popupHeader.minimumHeight = dp(48) + sysBars.top
             popupHeader.setPadding(
                 dp(12) + sysBars.left,
@@ -1466,7 +1752,7 @@ class AccountWebActivity : AppCompatActivity() {
                 dp(10) + sysBars.right,
                 dp(6),
             )
-            contentFrame.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
+            contentFrame.setPadding(sysBars.left, 0, sysBars.right, 0)
             popupWebContainer.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
             val lp = downloadBannerRoot.layoutParams as FrameLayout.LayoutParams
             lp.setMargins(sysBars.left + dp(10), 0, sysBars.right + dp(10), bottomInset + dp(10))
@@ -1475,6 +1761,941 @@ class AccountWebActivity : AppCompatActivity() {
         }
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
+    }
+
+    // ---------- Toolbar persona, dock akun, menu halaman ----------
+
+    // Permukaan netral solid mengikuti tema sistem (tanpa kaca/gradien).
+    private fun isNightTheme(): Boolean =
+        (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+
+    private fun chromeSurfaceColor(): Int =
+        if (darkChrome) Color.parseColor("#111827") else Color.WHITE
+
+    private fun chromeTextColor(): Int =
+        if (darkChrome) Color.parseColor("#F9FAFB") else Color.parseColor("#111827")
+
+    private fun chromeSubTextColor(): Int =
+        if (darkChrome) Color.parseColor("#9CA3AF") else Color.parseColor("#64748B")
+
+    private fun chromeChipColor(): Int =
+        if (darkChrome) Color.parseColor("#1F2937") else Color.parseColor("#F1F5F9")
+
+    private fun chromeBorderColor(): Int =
+        if (darkChrome) Color.parseColor("#374151") else Color.parseColor("#E2E8F0")
+
+    private fun browserPrefs() = getSharedPreferences(BROWSER_PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun isDesktopMode(uuid: String): Boolean =
+        browserPrefs().getBoolean("desktop_mode_$uuid", false)
+
+    private fun isEnterNewlineEnabled(uuid: String): Boolean =
+        browserPrefs().getBoolean("enter_newline_$uuid", true)
+
+    private fun initialsOf(name: String): String {
+        val clean = name.trim()
+        if (clean.isEmpty()) return "?"
+        val words = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        return if (words.size >= 2 && !clean.contains("@")) {
+            (words[0].take(1) + words[1].take(1)).uppercase()
+        } else {
+            clean.take(1).uppercase()
+        }
+    }
+
+    private fun avatarColor(seed: String): Int {
+        val palette = intArrayOf(
+            0xFF2563EB.toInt(), 0xFF7C3AED.toInt(), 0xFFDB2777.toInt(),
+            0xFF059669.toInt(), 0xFFD97706.toInt(), 0xFF0891B2.toInt(),
+            0xFF4F46E5.toInt(), 0xFF0D9488.toInt(),
+        )
+        val hash = seed.fold(0) { acc, c -> acc * 31 + c.code }
+        return palette[Math.floorMod(hash, palette.size)]
+    }
+
+    private fun quotaRingColor(quotaPercent: Int?): Int = when {
+        quotaPercent == null -> Color.parseColor("#94A3B8")
+        quotaPercent < 20 -> Color.parseColor("#DC2626")
+        quotaPercent <= 50 -> Color.parseColor("#D97706")
+        else -> Color.parseColor("#059669")
+    }
+
+    /**
+     * Avatar lingkaran: inisial berwarna sebagai dasar, foto (bila ada)
+     * menutupinya setelah termuat. Cincin luar menunjukkan sisa kuota.
+     */
+    private fun buildAvatarFrame(
+        sizeDp: Int,
+        seedName: String,
+        avatarUrl: String?,
+        ringColor: Int,
+        ringWidthDp: Int,
+    ): FrameLayout {
+        val frame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(ringWidthDp), ringColor)
+            }
+            setPadding(dp(ringWidthDp + 1), dp(ringWidthDp + 1), dp(ringWidthDp + 1), dp(ringWidthDp + 1))
+        }
+        val initial = TextView(this).apply {
+            text = initialsOf(seedName)
+            setTextColor(Color.WHITE)
+            textSize = (sizeDp * 0.36f).coerceAtLeast(10f)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(avatarColor(seedName))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        val image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
+            clipToOutline = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        frame.addView(initial)
+        frame.addView(image)
+        if (!avatarUrl.isNullOrBlank()) loadAvatarInto(image, avatarUrl)
+        return frame
+    }
+
+    private fun loadAvatarInto(image: ImageView, url: String) {
+        image.tag = url
+        avatarBitmapCache[url]?.let { cached ->
+            image.setImageBitmap(cached)
+            image.visibility = View.VISIBLE
+            return
+        }
+        if (!url.startsWith("https://", ignoreCase = true)) return
+        probeExecutor.execute {
+            val bitmap = runCatching {
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6_000
+                    readTimeout = 6_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("Accept", "image/*")
+                }
+                try {
+                    if (conn.responseCode !in 200..299) return@runCatching null
+                    val bytes = conn.inputStream.use { input ->
+                        val buffer = java.io.ByteArrayOutputStream()
+                        val chunk = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val read = input.read(chunk)
+                            if (read <= 0) break
+                            total += read
+                            if (total > 2 * 1024 * 1024) return@runCatching null
+                            buffer.write(chunk, 0, read)
+                        }
+                        buffer.toByteArray()
+                    }
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= 160 && bounds.outHeight / (sample * 2) >= 160) {
+                        sample *= 2
+                    }
+                    BitmapFactory.decodeByteArray(
+                        bytes, 0, bytes.size,
+                        BitmapFactory.Options().apply { inSampleSize = sample },
+                    )
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull() ?: return@execute
+            avatarBitmapCache[url] = bitmap
+            uiHandler.post {
+                if (image.tag == url && !isDestroyed) {
+                    image.setImageBitmap(bitmap)
+                    image.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun proxyActiveOf(spec: AndroidAccountSessionSpec): Boolean =
+        spec.proxyActive ?: !spec.proxyUrl.isNullOrBlank()
+
+    /** Perbarui identitas, domain terkunci, chip kuota cincin, chip perisai proxy. */
+    private fun refreshToolbarIdentity(spec: AndroidAccountSessionSpec) {
+        val displayName = spec.alias.ifBlank { spec.providerName }.ifBlank { "Akun" }
+        if (headerTitleView.text.isNullOrBlank()) {
+            headerTitleView.text = displayName
+        }
+        selectorAvatarInitial.text = initialsOf(displayName)
+        (selectorAvatarInitial.background as? GradientDrawable)?.setColor(avatarColor(displayName))
+        val avatar = liveAvatarUrl ?: spec.avatarUrl
+        if (!avatar.isNullOrBlank()) {
+            loadAvatarInto(selectorAvatarImage, avatar)
+        } else {
+            selectorAvatarImage.visibility = View.GONE
+            selectorAvatarImage.tag = null
+        }
+        val domain = runCatching { Uri.parse(spec.entryUrl).host.orEmpty() }.getOrDefault("")
+        val statusParts = ArrayList<String>()
+        if (spec.providerName.isNotBlank()) statusParts.add(spec.providerName)
+        if (domain.isNotBlank()) statusParts.add("$domain 🔒")
+        if (isDesktopMode(spec.uuid)) statusParts.add("Desktop")
+        headerStatusView.text = statusParts.joinToString(" · ")
+
+        val quota = liveQuotaPercent ?: spec.quotaPercent
+        if (quota != null) {
+            quotaChipText.text = "$quota%"
+            quotaRingView.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(3), quotaRingColor(quota))
+            }
+            quotaChipView.background = GradientDrawable().apply {
+                setColor(chromeChipColor())
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), chromeBorderColor())
+            }
+            quotaChipView.visibility = View.VISIBLE
+        } else {
+            quotaChipView.visibility = View.GONE
+        }
+        proxyChipView.visibility = if (proxyActiveOf(spec)) View.VISIBLE else View.GONE
+        updateDockNavButtons()
+    }
+
+    private fun updateDockNavButtons() {
+        if (!::dockBackBtn.isInitialized) return
+        val target = popupWebView ?: mainWebView
+        dockBackBtn.alpha = if (target?.canGoBack() == true) 1f else 0.3f
+        dockForwardBtn.alpha = if (target?.canGoForward() == true) 1f else 0.3f
+    }
+
+    private fun setPageProgress(progress: Int) {
+        if (!::progressHairline.isInitialized) return
+        if (progress in 1..99) {
+            progressHairline.progress = progress
+            progressHairline.visibility = View.VISIBLE
+        } else {
+            progressHairline.visibility = View.GONE
+        }
+    }
+
+    /** Bangun ulang strip akun dock: grup penyedia, aktif memanjang jadi pill. */
+    private fun rebuildAccountDock(spec: AndroidAccountSessionSpec) {
+        dockRowView.removeAllViews()
+        val accounts = spec.stripAccounts
+        if (accounts.isEmpty()) return
+        var lastProvider: String? = null
+        for (account in accounts) {
+            if (lastProvider != null && account.providerId != lastProvider) {
+                val separator = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(dp(20), ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+                separator.addView(View(this).apply {
+                    setBackgroundColor(chromeBorderColor())
+                    layoutParams = LinearLayout.LayoutParams(dp(1), dp(34))
+                })
+                separator.addView(TextView(this).apply {
+                    text = account.providerId.take(1).uppercase()
+                    setTextColor(chromeSubTextColor())
+                    textSize = 8f
+                    gravity = Gravity.CENTER
+                })
+                dockRowView.addView(separator)
+            }
+            lastProvider = account.providerId
+            val isCurrent = account.uuid == spec.uuid && account.providerId == spec.providerId
+            val quota = if (isCurrent) (liveQuotaPercent ?: account.quotaPercent) else account.quotaPercent
+            val avatar = if (isCurrent) (liveAvatarUrl ?: account.avatarUrl) else account.avatarUrl
+            val name = account.alias.ifBlank { account.providerId }
+            val proxyOn = account.proxyActive == true || (isCurrent && proxyActiveOf(spec))
+
+            val avatarWrap = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            }
+            avatarWrap.addView(
+                buildAvatarFrame(
+                    38, name, avatar,
+                    if (isCurrent) Color.parseColor("#0284C7") else quotaRingColor(quota),
+                    if (isCurrent) 3 else 2,
+                ),
+            )
+            // Titik status semantik: hijau kuota aman, kuning rendah, merah kritis, abu belum terbaca.
+            avatarWrap.addView(View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(quotaRingColor(quota))
+                    setStroke(dp(2), chromeSurfaceColor())
+                }
+                layoutParams = FrameLayout.LayoutParams(dp(11), dp(11), Gravity.BOTTOM or Gravity.END)
+            })
+            if (proxyOn) {
+                avatarWrap.addView(TextView(this).apply {
+                    text = "🛡"
+                    textSize = 9f
+                    gravity = Gravity.CENTER
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP or Gravity.END,
+                    )
+                })
+            }
+
+            if (isCurrent) {
+                val pill = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "Akun aktif $name"
+                    setPadding(dp(5), dp(4), dp(12), dp(4))
+                    background = GradientDrawable().apply {
+                        setColor(chromeChipColor())
+                        cornerRadius = dp(24).toFloat()
+                        setStroke(dp(1), Color.parseColor("#0284C7"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = dp(3); marginEnd = dp(3) }
+                    setOnClickListener { requestSwitchAccount(account) }
+                    setOnLongClickListener { showAccountDetail(account, spec); true }
+                }
+                pill.addView(avatarWrap)
+                val texts = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(7), 0, 0, 0)
+                }
+                texts.addView(TextView(this).apply {
+                    text = name
+                    setTextColor(chromeTextColor())
+                    textSize = 12.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(dp(86), ViewGroup.LayoutParams.WRAP_CONTENT)
+                })
+                texts.addView(TextView(this).apply {
+                    text = if (quota != null) "Sisa kuota $quota%" else "Sedang aktif"
+                    setTextColor(quotaRingColor(quota))
+                    textSize = 10f
+                    maxLines = 1
+                })
+                pill.addView(texts)
+                dockRowView.addView(pill)
+            } else {
+                val item = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "Pindah ke akun $name"
+                    setPadding(dp(4), dp(2), dp(4), dp(2))
+                    layoutParams = LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT)
+                    setOnClickListener { requestSwitchAccount(account) }
+                    setOnLongClickListener { showAccountDetail(account, spec); true }
+                }
+                item.addView(avatarWrap)
+                item.addView(TextView(this).apply {
+                    text = name
+                    setTextColor(chromeSubTextColor())
+                    textSize = 9f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
+                })
+                dockRowView.addView(item)
+            }
+        }
+    }
+
+    private fun showAccountDetail(account: AndroidStripAccount, spec: AndroidAccountSessionSpec) {
+        val isCurrent = account.uuid == spec.uuid && account.providerId == spec.providerId
+        val quota = if (isCurrent) (liveQuotaPercent ?: account.quotaPercent) else account.quotaPercent
+        val proxyOn = account.proxyActive == true || (isCurrent && proxyActiveOf(spec))
+        val lines = ArrayList<String>()
+        lines.add("Penyedia: ${account.providerId}")
+        lines.add(if (isCurrent) "Status: sedang aktif" else "Status: tidak aktif")
+        lines.add(if (quota != null) "Sisa kuota: $quota%" else "Sisa kuota: belum terbaca")
+        lines.add(if (proxyOn) "Proxy: aktif" else "Proxy: tidak aktif")
+        AlertDialog.Builder(this)
+            .setTitle(account.alias.ifBlank { account.providerId })
+            .setMessage(lines.joinToString("\n"))
+            .setPositiveButton("Tutup", null)
+            .show()
+    }
+
+
+    private fun requestSwitchAccount(target: AndroidStripAccount) {
+        val spec = currentSpec ?: return
+        if (target.uuid == spec.uuid && target.providerId == spec.providerId) {
+            Toast.makeText(this, "Akun ini sedang aktif.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val sent = AccountSessionCoordinator.emitSwitchAccountRequested(spec, target)
+        if (sent) {
+            Toast.makeText(
+                this,
+                "Meminta pindah ke ${target.alias.ifBlank { target.providerId }}…",
+                Toast.LENGTH_SHORT,
+            ).show()
+        } else {
+            Toast.makeText(
+                this,
+                "Pindah akun belum bisa dari sini. Kembali ke daftar akun untuk berpindah.",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
+    /** Dialog lembar bawah netral (pola menu sheet Arc + Quick View Rambox). */
+    private fun bottomSheet(content: View): Dialog {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setContentView(content)
+        dialog.window?.apply {
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setBackgroundDrawable(
+                GradientDrawable().apply {
+                    setColor(chromeSurfaceColor())
+                    cornerRadii = floatArrayOf(
+                        dp(20).toFloat(), dp(20).toFloat(),
+                        dp(20).toFloat(), dp(20).toFloat(),
+                        0f, 0f, 0f, 0f,
+                    )
+                },
+            )
+        }
+        return dialog
+    }
+
+    private fun sheetTitle(text: String): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(chromeTextColor())
+        textSize = 16f
+        setTypeface(typeface, Typeface.BOLD)
+        setPadding(dp(20), dp(16), dp(20), dp(6))
+    }
+
+    private fun sheetRow(
+        glyph: String,
+        label: String,
+        state: String? = null,
+        onClick: () -> Unit,
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            minimumHeight = dp(50)
+            setPadding(dp(20), dp(6), dp(20), dp(6))
+            setOnClickListener { onClick() }
+        }
+        row.addView(TextView(this).apply {
+            text = glyph
+            setTextColor(chromeSubTextColor())
+            textSize = 17f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT)
+        })
+        row.addView(TextView(this).apply {
+            text = label
+            setTextColor(chromeTextColor())
+            textSize = 14.5f
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            )
+        })
+        if (!state.isNullOrBlank()) {
+            row.addView(TextView(this).apply {
+                text = state
+                setTextColor(chromeSubTextColor())
+                textSize = 12.5f
+            })
+        }
+        return row
+    }
+
+    /** Lembar semua akun terkelompok Penyedia > Akun (Wavebox 2 tingkat). */
+    private fun showAccountPicker() {
+        val spec = currentSpec ?: return
+        val accounts = spec.stripAccounts
+        if (accounts.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Daftar akun lain belum tersedia di halaman ini.",
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(14))
+        }
+        container.addView(sheetTitle("Semua akun"))
+        val searchInput = EditText(this).apply {
+            hint = "Cari akun…"
+            textSize = 14f
+            setSingleLine(true)
+            visibility = if (accounts.size > 8) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(20), dp(4), dp(20), dp(4)) }
+        }
+        container.addView(searchInput)
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(430),
+            )
+        }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(2), dp(8), dp(8))
+        }
+        scroll.addView(list)
+        container.addView(scroll)
+        lateinit var dialog: Dialog
+
+        fun render(query: String) {
+            list.removeAllViews()
+            val filtered = accounts.filter {
+                query.isBlank() ||
+                    it.alias.contains(query, ignoreCase = true) ||
+                    it.providerId.contains(query, ignoreCase = true)
+            }
+            if (filtered.isEmpty()) {
+                list.addView(TextView(this).apply {
+                    text = "Tidak ada akun yang cocok."
+                    setTextColor(chromeSubTextColor())
+                    textSize = 13.5f
+                    setPadding(dp(16), dp(18), dp(16), dp(18))
+                })
+                return
+            }
+            for ((providerId, items) in filtered.groupBy { it.providerId }) {
+                list.addView(TextView(this).apply {
+                    text = providerId.uppercase()
+                    setTextColor(chromeSubTextColor())
+                    textSize = 11f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(dp(14), dp(14), dp(14), dp(4))
+                })
+                for (account in items) {
+                    val isCurrent = account.uuid == spec.uuid && account.providerId == spec.providerId
+                    val quota = if (isCurrent) {
+                        liveQuotaPercent ?: account.quotaPercent
+                    } else {
+                        account.quotaPercent
+                    }
+                    val name = account.alias.ifBlank { account.providerId }
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        isClickable = true
+                        isFocusable = true
+                        minimumHeight = dp(56)
+                        setPadding(dp(12), dp(7), dp(12), dp(7))
+                        if (isCurrent) {
+                            background = GradientDrawable().apply {
+                                setColor(chromeChipColor())
+                                cornerRadius = dp(14).toFloat()
+                                setStroke(dp(1), Color.parseColor("#0284C7"))
+                            }
+                        }
+                        setOnClickListener {
+                            dialog.dismiss()
+                            requestSwitchAccount(account)
+                        }
+                        setOnLongClickListener { showAccountDetail(account, spec); true }
+                    }
+                    row.addView(
+                        buildAvatarFrame(
+                            40, name,
+                            if (isCurrent) (liveAvatarUrl ?: account.avatarUrl) else account.avatarUrl,
+                            quotaRingColor(quota), 2,
+                        ),
+                    )
+                    val texts = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), 0, dp(8), 0)
+                        layoutParams = LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                        )
+                    }
+                    texts.addView(TextView(this).apply {
+                        text = name
+                        setTextColor(chromeTextColor())
+                        textSize = 14.5f
+                        if (isCurrent) setTypeface(typeface, Typeface.BOLD)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    val detail = ArrayList<String>()
+                    if (isCurrent) detail.add("Sedang aktif")
+                    detail.add(
+                        if (account.proxyActive == true || (isCurrent && proxyActiveOf(spec))) {
+                            "🛡 Proxy aktif"
+                        } else {
+                            "Tanpa proxy"
+                        },
+                    )
+                    if (quota != null) detail.add("Sisa kuota $quota%")
+                    texts.addView(TextView(this).apply {
+                        text = detail.joinToString(" · ")
+                        setTextColor(chromeSubTextColor())
+                        textSize = 11.5f
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    row.addView(texts)
+                    if (isCurrent) {
+                        row.addView(TextView(this).apply {
+                            text = "✓"
+                            setTextColor(Color.parseColor("#0284C7"))
+                            textSize = 17f
+                            setTypeface(typeface, Typeface.BOLD)
+                        })
+                    }
+                    list.addView(row)
+                }
+            }
+        }
+        render("")
+        searchInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                render(s?.toString().orEmpty().trim())
+            }
+            override fun afterTextChanged(s: android.text.Editable?) = Unit
+        })
+        dialog = bottomSheet(container)
+        dialog.show()
+    }
+
+    private fun reloadCurrentPage() {
+        val target = popupWebView ?: mainWebView
+        if (target != null) {
+            if (target.url.isNullOrBlank()) {
+                currentSpec?.let { target.loadUrl(it.entryUrl) }
+            } else {
+                target.reload()
+            }
+        }
+    }
+
+    private fun copyCurrentLink() {
+        val url = (popupWebView ?: mainWebView)?.url
+        if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://"))) {
+            Toast.makeText(this, "Belum ada tautan yang bisa disalin.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText("Tautan", url))
+        Toast.makeText(this, "Tautan disalin.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showQuotaDetail() {
+        val spec = currentSpec ?: return
+        val quota = liveQuotaPercent ?: spec.quotaPercent
+        val domain = runCatching { Uri.parse(spec.entryUrl).host.orEmpty() }.getOrDefault("")
+        val lines = ArrayList<String>()
+        lines.add("Akun: ${spec.alias.ifBlank { spec.providerName }}")
+        lines.add("Penyedia: ${spec.providerName.ifBlank { spec.providerId }}")
+        if (domain.isNotBlank()) lines.add("Domain terkunci: $domain")
+        lines.add(if (quota != null) "Sisa kuota: $quota%" else "Sisa kuota: belum terbaca")
+        lines.add(if (proxyActiveOf(spec)) "Proxy: aktif" else "Proxy: tidak aktif")
+        lines.add(
+            if (isDesktopMode(spec.uuid)) "Tampilan: mode desktop" else "Tampilan: mode mobile",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Detail akun & kuota")
+            .setMessage(lines.joinToString("\n"))
+            .setPositiveButton("Tutup", null)
+            .show()
+    }
+
+    private fun findInPage() {
+        val target = popupWebView ?: mainWebView ?: return
+        val input = EditText(this).apply {
+            hint = "Kata yang dicari"
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Cari di halaman")
+            .setView(input)
+            .setPositiveButton("Cari") { _, _ ->
+                val query = input.text?.toString()?.trim().orEmpty()
+                if (query.isNotEmpty()) target.findAllAsync(query)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    /** Menu halaman sebagai bottom sheet (tile/daftar aksi cepat). */
+    private fun showPageMenu() {
+        val spec = currentSpec ?: return
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(16))
+        }
+        container.addView(sheetTitle("Menu halaman"))
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list)
+        container.addView(scroll)
+        lateinit var dialog: Dialog
+        fun addRow(glyph: String, label: String, state: String? = null, action: () -> Unit) {
+            list.addView(sheetRow(glyph, label, state) {
+                dialog.dismiss()
+                action()
+            })
+        }
+        addRow("↻", "Muat ulang") { reloadCurrentPage() }
+        addRow("⌂", "Beranda akun") { mainWebView?.loadUrl(spec.entryUrl) }
+        addRow("⧉", "Salin tautan") { copyCurrentLink() }
+        addRow("↗", "Buka di browser luar") { openInExternalBrowser() }
+        addRow("▦", "Semua akun") { showAccountPicker() }
+        addRow("⌕", "Cari di halaman") { findInPage() }
+        addRow(
+            "🖥", "Mode desktop",
+            if (isDesktopMode(spec.uuid)) "Aktif ✓" else "Mati",
+        ) { toggleDesktopMode(spec) }
+        addRow(
+            "↵", "Enter untuk baris baru",
+            if (isEnterNewlineEnabled(spec.uuid)) "Aktif ✓" else "Mati",
+        ) { toggleEnterNewline(spec) }
+        // Zoom teks: − / % / + dalam satu baris.
+        val zoomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(50)
+            setPadding(dp(20), dp(6), dp(20), dp(6))
+        }
+        zoomRow.addView(TextView(this).apply {
+            text = "A"
+            setTextColor(chromeSubTextColor())
+            textSize = 16f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT)
+        })
+        zoomRow.addView(TextView(this).apply {
+            text = "Zoom teks"
+            setTextColor(chromeTextColor())
+            textSize = 14.5f
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            )
+        })
+        val zoomLabel = TextView(this).apply {
+            text = "$textZoomPercent%"
+            setTextColor(chromeSubTextColor())
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        fun applyZoom(next: Int) {
+            textZoomPercent = next.coerceIn(70, 200)
+            mainWebView?.settings?.textZoom = textZoomPercent
+            zoomLabel.text = "$textZoomPercent%"
+        }
+        zoomRow.addView(TextView(this).apply {
+            text = "−"
+            setTextColor(chromeTextColor())
+            textSize = 20f
+            gravity = Gravity.CENTER
+            isClickable = true
+            contentDescription = "Perkecil teks"
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            setOnClickListener { applyZoom(textZoomPercent - 10) }
+        })
+        zoomRow.addView(zoomLabel)
+        zoomRow.addView(TextView(this).apply {
+            text = "+"
+            setTextColor(chromeTextColor())
+            textSize = 20f
+            gravity = Gravity.CENTER
+            isClickable = true
+            contentDescription = "Perbesar teks"
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            setOnClickListener { applyZoom(textZoomPercent + 10) }
+        })
+        list.addView(zoomRow)
+        addRow("⬇", "Unduhan") { openDownloadsFolder() }
+        addRow("⧉", "Salin cookie") { copyCurrentCookie(spec) }
+        addRow("◔", "Detail akun & kuota") { showQuotaDetail() }
+        addRow("⚙", "Kelola akun") { returnToAccountList() }
+        dialog = bottomSheet(container)
+        dialog.show()
+    }
+
+
+    private fun toggleDesktopMode(spec: AndroidAccountSessionSpec) {
+        val next = !isDesktopMode(spec.uuid)
+        browserPrefs().edit().putBoolean("desktop_mode_${spec.uuid}", next).apply()
+        mainWebView?.let { applyUserAgent(it, spec, isPopup = false) }
+        refreshToolbarIdentity(spec)
+        Toast.makeText(
+            this,
+            if (next) "Mode desktop aktif. Halaman dimuat ulang." else "Mode desktop mati. Halaman dimuat ulang.",
+            Toast.LENGTH_SHORT,
+        ).show()
+        reloadCurrentPage()
+    }
+
+    private fun toggleEnterNewline(spec: AndroidAccountSessionSpec) {
+        val next = !isEnterNewlineEnabled(spec.uuid)
+        browserPrefs().edit().putBoolean("enter_newline_${spec.uuid}", next).apply()
+        applyEnterNewlineFlag(mainWebView, next)
+        Toast.makeText(
+            this,
+            if (next) {
+                "Enter membuat baris baru. Ctrl+Enter untuk kirim."
+            } else {
+                "Enter kembali seperti bawaan halaman."
+            },
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun applyEnterNewlineFlag(webView: WebView?, enabled: Boolean) {
+        webView?.evaluateJavascript(
+            "try{window.__maamEnterNewlineEnabled=$enabled;" +
+                "localStorage.setItem('__maam_enter_newline__',${if (enabled) "'1'" else "'0'"});}catch(_){}",
+            null,
+        )
+    }
+
+    private fun mobileUserAgent(): String =
+        sanitizeAndroidUserAgent(WebSettings.getDefaultUserAgent(this))
+
+    private fun desktopUserAgent(): String {
+        val chromeVersion = Regex("""Chrome/([\d.]+)""")
+            .find(mobileUserAgent())?.groupValues?.get(1) ?: "131.0.0.0"
+        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/$chromeVersion Safari/537.36"
+    }
+
+    /** UA per akun: desktop bila mode desktop akun ini aktif (popup auth tetap mobile). */
+    private fun applyUserAgent(wv: WebView, spec: AndroidAccountSessionSpec, isPopup: Boolean) {
+        val desktop = !isPopup && isDesktopMode(spec.uuid)
+        wv.settings.apply {
+            userAgentString = if (desktop) desktopUserAgent() else mobileUserAgent()
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            if (desktop) {
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+            }
+        }
+    }
+
+    /** Lebarkan viewport halaman pada mode desktop; kembalikan pada mode mobile. */
+    private fun applyViewportMode(webView: WebView?, spec: AndroidAccountSessionSpec) {
+        if (webView == null) return
+        val script = if (isDesktopMode(spec.uuid)) {
+            """
+            (() => { try {
+              let m = document.querySelector('meta[name="viewport"]');
+              if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head.appendChild(m); }
+              if (!m.dataset.maamOriginal) m.dataset.maamOriginal = m.getAttribute('content') || '';
+              m.setAttribute('content', 'width=1280');
+            } catch (_) {} })();
+            """
+        } else {
+            """
+            (() => { try {
+              const m = document.querySelector('meta[name="viewport"]');
+              if (m && m.dataset.maamOriginal) m.setAttribute('content', m.dataset.maamOriginal);
+            } catch (_) {} })();
+            """
+        }
+        webView.evaluateJavascript(script, null)
+    }
+
+    private fun copyCurrentCookie(spec: AndroidAccountSessionSpec) {
+        val url = mainWebView?.url?.takeIf { it.startsWith("http") } ?: spec.entryUrl
+        val cookies = runCatching {
+            if (supportsMultiProfile()) {
+                WebViewCompat.getProfile(mainWebView ?: return@runCatching null)
+                    .cookieManager.getCookie(url)
+            } else {
+                LegacyCookieVault.getCookieForUrl(applicationContext, spec.uuid, url)
+            }
+        }.getOrNull()
+        if (cookies.isNullOrBlank()) {
+            Toast.makeText(
+                this,
+                "Belum ada cookie untuk halaman ini. Masuk dulu, lalu coba lagi.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        if (clipboard == null) {
+            Toast.makeText(this, "Clipboard tidak tersedia.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clip = ClipData.newPlainText("Cookie", cookies)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        clipboard.setPrimaryClip(clip)
+        Toast.makeText(this, "Cookie disalin. Jaga kerahasiaannya.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openInExternalBrowser() {
+        val url = (popupWebView ?: mainWebView)?.url
+        val uri = url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        if (uri == null || (uri.scheme != "http" && uri.scheme != "https")) {
+            Toast.makeText(this, "Halaman ini tidak bisa dibuka di browser luar.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        try {
+            startActivity(intent)
+            Toast.makeText(
+                this,
+                "Dibuka di browser luar tanpa sesi akun ini.",
+                Toast.LENGTH_SHORT,
+            ).show()
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "Tidak ada browser luar yang tersedia.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun supportsMultiProfile(): Boolean =
@@ -1508,12 +2729,15 @@ class AccountWebActivity : AppCompatActivity() {
         currentSpec = spec
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
-        backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
-        refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh")
-        closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close")
-        downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")
-        downloadDirBtn.text = AccountSessionLanguage.text("下载目录", "Downloads")
-        headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
+        closePopupBtn.text = "Tutup"
+        downloadOpenBtn.text = "Buka"
+        downloadDirBtn.text = "Folder unduhan"
+        liveQuotaPercent = spec.quotaPercent
+        liveAvatarUrl = spec.avatarUrl
+        headerTitleView.text = spec.alias.ifBlank { spec.providerName }.ifBlank { "Akun" }
+        headerStatusView.text = "Memeriksa sesi…"
+        refreshToolbarIdentity(spec)
+        rebuildAccountDock(spec)
         loadingView.visibility = View.VISIBLE
 
         val cached = if (hasMultiProfile) RecentAccountPages.take(this, spec) else null
@@ -1624,6 +2848,11 @@ class AccountWebActivity : AppCompatActivity() {
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
                     snapshotLegacyVaultIfNeeded(spec, url)
+                    view.evaluateJavascript(ENTER_NEWLINE_SCRIPT, null)
+                    applyEnterNewlineFlag(view, isEnterNewlineEnabled(spec.uuid))
+                    applyViewportMode(view, spec)
+                    setPageProgress(100)
+                    updateDockNavButtons()
                     spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
                         view.evaluateJavascript(bridgeJs, null)
                     }
@@ -1654,6 +2883,10 @@ class AccountWebActivity : AppCompatActivity() {
             }
 
             created.webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView, newProgress: Int) {
+                    if (view === mainWebView) setPageProgress(newProgress)
+                }
+
                 override fun onCreateWindow(
                     view: WebView,
                     isDialog: Boolean,
@@ -1695,6 +2928,7 @@ class AccountWebActivity : AppCompatActivity() {
                         ),
                     )
                     fullscreenContainer.visibility = View.VISIBLE
+                    (dockScrollView.tag as? View)?.visibility = View.GONE
                 }
 
                 override fun onHideCustomView() {
@@ -1994,6 +3228,8 @@ class AccountWebActivity : AppCompatActivity() {
         }
         val wv = mainWebView ?: return
         headerTitleView.text = AccountSessionLanguage.localizeTitle(title)
+        refreshToolbarIdentity(spec)
+        rebuildAccountDock(spec)
         loadingView.visibility = View.GONE
         wv.visibility = View.VISIBLE
         wv.isFocusable = true
@@ -2059,6 +3295,15 @@ class AccountWebActivity : AppCompatActivity() {
                             consecutiveLoggedOut = 0
                             probeAwaitingConfirm = false
                             loggedOutReported = false
+                            val liveChanged =
+                                (parsed.avatar.isNotEmpty() && parsed.avatar != liveAvatarUrl) ||
+                                    (parsed.quotaPct != null && parsed.quotaPct != liveQuotaPercent)
+                            if (parsed.avatar.isNotEmpty()) liveAvatarUrl = parsed.avatar
+                            if (parsed.quotaPct != null) liveQuotaPercent = parsed.quotaPct
+                            if (liveChanged && currentSpec === spec) {
+                                refreshToolbarIdentity(spec)
+                                rebuildAccountDock(spec)
+                            }
                             val resolved = parsed.email.ifEmpty { capturedIdentityHint.orEmpty() }
                             AccountSessionCoordinator.emitIdentityDetected(
                                 spec,
@@ -2187,6 +3432,12 @@ class AccountWebActivity : AppCompatActivity() {
         cancelPendingWebPermissionRequest()
         hideFullscreenCustomView()
         capturedIdentityHint = null
+        liveQuotaPercent = null
+        liveAvatarUrl = null
+        if (::dockRowView.isInitialized) {
+            dockRowView.removeAllViews()
+        }
+        setPageProgress(100)
         mainInputEnabled = false
         destroyPopupWebView()
         mainWebContainer.removeAllViews()
@@ -2235,11 +3486,8 @@ class AccountWebActivity : AppCompatActivity() {
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                val cleanUa = sanitizeAndroidUserAgent(userAgentString)
-                if (cleanUa != userAgentString) {
-                    userAgentString = cleanUa
-                }
             }
+            applyUserAgent(wv, spec, isPopup)
             if (!isPopup && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
                     WebViewCompat.addDocumentStartJavaScript(
@@ -2262,6 +3510,11 @@ class AccountWebActivity : AppCompatActivity() {
                 runCatching {
                     WebViewCompat.addDocumentStartJavaScript(wv, BLOB_DOWNLOAD_INIT_SCRIPT, setOf("*"))
                 }
+                if (!isPopup) {
+                    runCatching {
+                        WebViewCompat.addDocumentStartJavaScript(wv, ENTER_NEWLINE_SCRIPT, setOf("*"))
+                    }
+                }
             }
             spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -2274,6 +3527,9 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+        if (!applyInitialSettings) {
+            applyUserAgent(wv, spec, isPopup)
         }
         wv.addJavascriptInterface(blobBridge, ANDROID_DOWNLOAD_BRIDGE_NAME)
         if (!isPopup) {

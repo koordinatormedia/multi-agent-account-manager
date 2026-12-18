@@ -18,6 +18,110 @@ function localizeAccountAlias(alias: string | null | undefined): string {
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
 
+// Remuse-pro: mode privasi samarkan nama & foto akun (tersimpan lokal).
+const PRIVACY_MASK_STORAGE_KEY = "remusepro_privacy_mask";
+let privacyMaskEnabled: boolean = (() => {
+  try {
+    return localStorage.getItem(PRIVACY_MASK_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+})();
+
+function setPrivacyMaskEnabled(enabled: boolean): void {
+  privacyMaskEnabled = enabled;
+  try {
+    localStorage.setItem(PRIVACY_MASK_STORAGE_KEY, enabled ? "1" : "0");
+  } catch {
+    // abaikan kegagalan penyimpanan lokal
+  }
+}
+
+function maskedAccountCode(providerId: string, uuid: string): string {
+  const raw = `${providerId}:${uuid}`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(36).toUpperCase().padStart(4, "0").slice(-4);
+}
+
+function maskedAccountName(acc: { providerId: string; uuid: string }): string {
+  return `Pengguna ${maskedAccountCode(acc.providerId, acc.uuid)}`;
+}
+
+function displayAccountName(acc: { providerId: string; uuid: string; alias: string }): string {
+  return privacyMaskEnabled ? maskedAccountName(acc) : localizeAccountAlias(acc.alias);
+}
+
+function downloadTextFile(filename: string, content: string, mime = "text/plain;charset=utf-8"): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// Remuse-pro: status kunci aplikasi PIN/biometrik (native jalur lain).
+let appPinStatus: AppPinStatus | null = null;
+let appPinMessage = "";
+let appPinBusy = false;
+
+async function refreshAppPinStatus(): Promise<void> {
+  try {
+    const res = await invoke<AppPinStatus>("plugin:account-session|app_pin_status");
+    appPinStatus = {
+      hasPin: Boolean(res?.hasPin),
+      biometric: Boolean(res?.biometric),
+      biometricAvailable: Boolean(res?.biometricAvailable),
+    };
+  } catch (err) {
+    appPinStatus = null;
+    appPinMessage = `Status PIN belum bisa dibaca (native belum tersedia): ${String(err)}`;
+  }
+  if (modal.kind === "settings") {
+    rerenderPreservingScroll();
+  }
+}
+
+// Remuse-pro: teks yang dibagikan dari aplikasi lain (Share).
+let sharedTextInbox: string | null = null;
+let sharedTextAccountKey = "";
+let sharedTextChecking = false;
+
+async function checkSharedTextInbox(): Promise<void> {
+  if (sharedTextChecking || sharedTextInbox) return;
+  sharedTextChecking = true;
+  try {
+    const res = await invoke<{ text: string } | null>("plugin:account-session|take_shared_text");
+    const text = typeof res?.text === "string" ? res.text.trim() : "";
+    if (text) {
+      sharedTextInbox = text;
+      const first = snapshot?.accounts[0];
+      sharedTextAccountKey = first ? `${first.providerId}:${first.uuid}` : "";
+      if (modal.kind === "none") {
+        await setModal({ kind: "shared-text" });
+      } else {
+        rerenderPreservingScroll();
+      }
+    }
+  } catch {
+    // Native belum menyediakan teks bersama; diam saja saat aplikasi dibuka.
+  } finally {
+    sharedTextChecking = false;
+  }
+}
+
+// Kartu Pengaturan yang sedang terbuka (ala Remuse, bisa dilipat).
+const settingsOpenCards = new Set<string>(["tampilan"]);
+let settingsCardsInitFor: object | null = null;
+let settingsImportMessage = "";
+
 function trackFeature(feature: string): void {
   const clean = feature.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "_").slice(0, 64);
   if (!clean) return;
@@ -72,6 +176,7 @@ import {
 } from "./extensions";
 import type {
   AccountKey,
+  AppPinStatus,
   AccountRecord,
   AiReplyNotificationPayload,
   AppearanceConfig,
@@ -690,6 +795,8 @@ type ModalMode =
       error?: string;
     }
   | { kind: "update" }
+  | { kind: "monitor" }
+  | { kind: "shared-text" }
   | { kind: "community"; loading: boolean; data: CommunityQrInfo | null; error?: string }
   | { kind: "thanks"; loading: boolean; data: SpecialThanksInfo | null; error?: string }
   | { kind: "sponsor" }
@@ -1799,7 +1906,26 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   gemini: { src: "/logos/gemini.svg", fullBleed: true },
 };
 
-const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set(["grok", "instinct", "gemini"]);
+const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set(["grok", "instinct"]);
+
+// Remuse-pro hanya menerima akun baru dari tiga provider ini.
+// "dot" adalah provider ChatGPT (chatgpt.com) di backend.
+// Akun lama provider lain tetap ditampilkan, hanya tidak bisa ditambah.
+const ADDABLE_PROVIDER_IDS = new Set(["muse", "gemini", "dot"]);
+
+function isAddableProvider(provider?: ProviderInfo | null): boolean {
+  return Boolean(provider?.enabled && ADDABLE_PROVIDER_IDS.has(provider.id));
+}
+
+function isAddableProviderId(providerId?: string | null): boolean {
+  return Boolean(providerId && ADDABLE_PROVIDER_IDS.has(providerId));
+}
+
+function visibleProviders(state: ManagerSnapshot): ProviderInfo[] {
+  return state.providers.filter(
+    (p) => p.enabled && (isAddableProvider(p) || state.accounts.some((a) => a.providerId === p.id))
+  );
+}
 
 function isUnsupportedProvider(provider?: ProviderInfo | null): boolean {
   if (!provider) return false;
@@ -2020,6 +2146,7 @@ const ICON_SPONSOR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
 const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>`;
+const ICON_MONITOR = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6 4 12L16 12h5"/></svg>`;
 const ICON_DASHBOARD = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>`;
 const ICON_TEMPLATE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
@@ -2243,7 +2370,7 @@ let nativeLanguageUpdate = Promise.resolve();
 
 function syncNativeLanguage(): Promise<void> {
   const language = getLanguage();
-  document.title = t("叠号");
+  document.title = "Remuse-pro";
   nativeLanguageUpdate = nativeLanguageUpdate
     .then(() => invoke<void>("set_app_language", { language }))
     .catch(() => {});
@@ -2532,7 +2659,7 @@ let optimisticSwitching: AccountKey | null = null;
 let busy = false;
 let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
-type MobileTab = "messages" | "contacts" | "me";
+type MobileTab = "messages" | "contacts" | "monitor" | "me";
 let mobileTab: MobileTab = "messages";
 let mobileQuickMenuOpen = false;
 let mobileContactQuery = "";
@@ -4092,7 +4219,7 @@ function showQuotaHoverPopover(stripEl: HTMLElement, fromRerender = false): void
   const nextHtml = `
     <div class="wx-quota-popover-head">
       <div class="wx-quota-popover-title-wrap">
-        <span class="wx-quota-popover-title">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+        <span class="wx-quota-popover-title">${escapeHtml(displayAccountName(acc))}</span>
         <span class="wx-quota-popover-sub">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
       </div>
       <span class="wx-quota-popover-badge ${badgeTone}"><i></i>${escapeHtml(badgeText)}</span>
@@ -4220,7 +4347,7 @@ async function openSpecialThanksModal(force = false): Promise<void> {
 }
 
 function renderAppLogoSvg(className: string): string {
-  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="${tHtml("叠号")}" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
+  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="Remuse-pro" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
 }
 
 function normalizeCloudProviderUi(provider?: CloudSyncProvider | null): "self_hosted" | "webdav" {
@@ -4585,7 +4712,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
     <header class="glass-topbar" data-wx-drag="1">
       <div class="glass-topbar-left" data-wx-drag="1">
         ${renderAppLogoSvg("glass-topbar-brand-img")}
-        <span class="glass-topbar-title">${tHtml("叠号")}</span>
+        <span class="glass-topbar-title">Remuse-pro</span>
         <div class="lg-topbar-nav-chips">
           <button class="lg-topbar-chip ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" type="button">${tHtml("通讯录")}</button>
           <button class="lg-topbar-chip ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" type="button">${tHtml("代理池")}</button>
@@ -4631,7 +4758,7 @@ function renderDesktopPaneToggleGroup(): string {
 
 function renderDesktopQuickMenu(state: ManagerSnapshot): string {
   if (!desktopQuickMenuOpen) return "";
-  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const enabledProviders = state.providers.filter((p) => isAddableProvider(p));
   return `
     <div id="desktop-quick-backdrop" class="wx-plus-backdrop"></div>
     <div class="wx-plus-menu" role="menu">
@@ -4652,14 +4779,6 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
         })
         .join("")}
       <div class="wx-plus-divider"></div>
-      <button class="wx-plus-item" data-desktop-quick-action="custom-provider" type="button">
-        <span class="wx-plus-icon">${ICON_PLUS}</span>
-        <span>${tHtml("添加自定义 AI 站点")}</span>
-      </button>
-      <button class="wx-plus-item" data-desktop-quick-action="external" type="button">
-        <span class="wx-plus-icon">${ICON_CONTACTS}</span>
-        <span>${tHtml("管理 API / CLI 成员")}</span>
-      </button>
     </div>
   `;
 }
@@ -4694,7 +4813,7 @@ function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilter
   for (const prov of state.providers) {
     if (!prov.enabled) continue;
     const accs = byProvider.get(prov.id) ?? [];
-    if (prov.isCustom && accs.length === 0) continue;
+    if (!isAddableProvider(prov) && accs.length === 0) continue;
     pills.push({
       id: prov.id,
       label: localizeProviderShortName(prov),
@@ -4934,7 +5053,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+              <span class="wx-chat-name">${escapeHtml(displayAccountName(acc))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -5052,8 +5171,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         <div class="wx-empty-col">
           <div class="wx-empty-text">${tHtml("当前分类下暂无匹配会话")}</div>
           <div class="wx-empty-actions">
-            ${filterProv && filterProv.enabled && !isUnsupportedProvider(filterProv) ? `<button class="wx-pill-btn primary" data-desktop-quick-add="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(filterProv)))}</button>` : ""}
-            <button class="wx-pill-btn ${filterProv && filterProv.enabled && !isUnsupportedProvider(filterProv) ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
+            ${filterProv && isAddableProvider(filterProv) ? `<button class="wx-pill-btn primary" data-desktop-quick-add="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(filterProv)))}</button>` : ""}
+            <button class="wx-pill-btn ${filterProv && isAddableProvider(filterProv) ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
           </div>
         </div>
       `;
@@ -5063,7 +5182,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         <div class="wx-empty-text">${q ? t("未找到匹配的会话或聊天记录") : t("暂无账号或群聊")}</div>
         <div class="wx-empty-actions">
           <button class="wx-pill-btn primary" data-desktop-quick-action="create-group" type="button">${tHtml("+ 发起群聊")}</button>
-          <button class="wx-pill-btn" data-desktop-quick-add="cue" type="button">${tHtml("+ 添加账号")}</button>
+          <button class="wx-pill-btn" data-desktop-quick-add="muse" type="button">${tHtml("+ 添加账号")}</button>
         </div>
       </div>
     `;
@@ -5078,7 +5197,7 @@ function renderDesktopContactsTab(
   query: string
 ): string {
   const q = query.trim().toLowerCase();
-  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const enabledProviders = visibleProviders(state);
   const canReorder =
     modal.kind === "none" && state.conflicts.length === 0 && !busy;
 
@@ -5117,7 +5236,7 @@ function renderDesktopContactsTab(
               </div>
             ` : ""}
             ${p.isCustom ? `<button class="wx-group-add-btn danger" data-delete-custom-provider="${escapeHtml(p.id)}" title="${tHtml("删除自定义站点「{0}」", escapeHtml(localizeProviderName(p)))}" type="button">${ICON_TRASH}</button>` : ""}
-            <button class="wx-group-add-btn ${isUnsupportedProvider(p) ? "is-unsupported" : ""}" data-desktop-add-provider="${escapeHtml(p.id)}" title="${isUnsupportedProvider(p) ? tHtml("暂未支持") : tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" type="button" ${isUnsupportedProvider(p) ? `disabled aria-disabled="true"` : ""}>${ICON_PLUS}</button>
+            ${isAddableProvider(p) ? `<button class="wx-group-add-btn" data-desktop-add-provider="${escapeHtml(p.id)}" title="${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" type="button">${ICON_PLUS}</button>` : ""}
           </div>
           ${
             collapsed
@@ -5169,7 +5288,7 @@ function renderDesktopContactsTab(
                                 </div>
                                 <div class="wx-contact-meta">
                                   <div class="wx-contact-name-row">
-                                    <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                                    <span class="wx-contact-name">${escapeHtml(displayAccountName(acc))}</span>
                                   </div>
                                   <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · ") || t("点击打开会话"))}</div>
                                   ${renderSidebarQuotaStrip(acc, sidebarQuota)}
@@ -5311,7 +5430,6 @@ function renderDesktopContactsTab(
       <button id="sort-quota-btn" class="wx-tool-chip" title="${tHtml("按剩余额度降序排列 {0}", escapeHtml(localizeProviderShortName(provider)))}" type="button">${ICON_SORT}<span>${tHtml("额度排序")}</span></button>
       <button id="sync-all-btn" class="wx-tool-chip" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷额度")}</span></button>
       <button id="open-dashboard-btn" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button"><span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>
-      <button class="wx-tool-chip" data-desktop-quick-action="custom-provider" title="${tHtml("添加自定义隔离网页站点")}" type="button">${ICON_PLUS}<span>${tHtml("自定义站点")}</span></button>
     </div>
     <div class="wx-contacts-scroll-body">
       ${sectionsHtml}
@@ -5406,7 +5524,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
                  <div class="wx-contact-row" data-provider-id="${escapeHtml(a.providerId)}" data-switch-uuid="${escapeHtml(a.uuid)}">
                    <div class="wx-contact-avatar"><span>${escapeHtml(computeAvatarText(a))}</span></div>
                    <div class="wx-contact-meta">
-                     <div class="wx-contact-name">${escapeHtml(a.alias)}</div>
+                     <div class="wx-contact-name">${escapeHtml(displayAccountName(a))}</div>
                      <div class="wx-contact-sub">${escapeHtml(a.proxyUrl || "")}</div>
                    </div>
                  </div>
@@ -5785,7 +5903,7 @@ function renderDesktopDetailDrawer(
       <div class="wx-drawer-body">
         <div class="wx-drawer-card">
           <div class="wx-drawer-title-row">
-            <span class="wx-drawer-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+            <span class="wx-drawer-name" title="${escapeHtml(displayAccountName(acc))}">${escapeHtml(displayAccountName(acc))}</span>
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
           <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
@@ -5821,7 +5939,8 @@ function renderDesktopDetailDrawer(
           ${
             acc.providerId !== "cue" &&
             (supportsAccountProxy(state.platform) || isMobilePlatform(state.platform))
-              ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("复制 Cookie")}</button>`
+              ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("复制 Cookie")}</button>
+                 <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-export-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">Ekspor cookie (.txt)</button>`
               : ""
           }
           <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("刷新账号页面")}</button>
@@ -5946,7 +6065,7 @@ function renderDesktopStageArea(
           <div class="wx-stage-title-wrap" data-wx-drag="1">
             ${renderDesktopPaneToggleGroup()}
             <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
-            <span class="wx-stage-title">${escapeHtml(localizeAccountAlias(activeAcc.alias))}</span>
+            <span class="wx-stage-title">${escapeHtml(displayAccountName(activeAcc))}</span>
             <span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>
             ${modeHtml}
             ${
@@ -6478,7 +6597,12 @@ function resolveMemberMeta(
   const { roleUid } = key.providerId === "cue" ? parseCueRoleUuid(key.uuid) : { roleUid: null };
   const cueRole = roleUid ? (acc?.cueAgents ?? []).find((p) => p.agentUid === roleUid) : undefined;
   const baseAlias = acc?.alias ?? key.uuid.slice(0, 6);
-  const displayAlias = cueRole?.name ? `${cueRole.name}·${baseAlias}` : baseAlias;
+  const displayAlias =
+    privacyMaskEnabled && acc
+      ? maskedAccountName(acc)
+      : cueRole?.name
+        ? `${cueRole.name}·${baseAlias}`
+        : baseAlias;
   return {
     key,
     isExternal: false,
@@ -6715,8 +6839,9 @@ function processMuseCutoutAvatarAsync(rawUrl: string): void {
 }
 
 function resolveAccountAvatarUrl(
-  acc?: { providerId?: string; avatarUrl?: string | null } | null
+  acc?: { providerId?: string; uuid?: string; avatarUrl?: string | null } | null
 ): string | undefined {
+  if (privacyMaskEnabled && acc?.uuid) return undefined;
   if (acc?.avatarUrl) {
     if (
       acc.providerId === "muse" &&
@@ -6747,7 +6872,10 @@ function renderMemberAvatarNode(
   }
   const avUrl = resolveAccountAvatarUrl(acc);
   const cls = acc ? acc.providerId : "custom";
-  const initial = Array.from((acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
+  const initial =
+    privacyMaskEnabled && acc
+      ? maskedAccountCode(acc.providerId, acc.uuid)[0]
+      : Array.from((acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
   if (avUrl) {
     return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(avUrl)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${escapeHtml(initial)}" /></div>`;
   }
@@ -6791,6 +6919,9 @@ function renderCategoryIcon(
 }
 
 function computeAvatarText(acc: AccountRecord): string {
+  if (privacyMaskEnabled) {
+    return maskedAccountCode(acc.providerId, acc.uuid)[0];
+  }
   if (acc.autoAlias) {
     return "@";
   }
@@ -7575,6 +7706,9 @@ async function closeCurrentModal(): Promise<void> {
     }
   }
   await setModal({ kind: "none" });
+  if (sharedTextInbox) {
+    await setModal({ kind: "shared-text" });
+  }
 }
 
 async function setModal(
@@ -7585,11 +7719,17 @@ async function setModal(
     void invoke("stop_lan_sync_share").catch(() => {});
   }
   if (!opts?.preserveReturnStack) {
-    const isParentModal = modal.kind === "cue-auth" || modal.kind === "notes-mobile";
+    const isParentModal =
+      modal.kind === "cue-auth" || modal.kind === "notes-mobile" || modal.kind === "settings";
     const isChildModal =
       next.kind === "media-preview" ||
       next.kind === "note-picker" ||
-      next.kind === "note-editor";
+      next.kind === "note-editor" ||
+      (modal.kind === "settings" &&
+        (next.kind === "sync" ||
+          next.kind === "proxy-pool" ||
+          next.kind === "monitor" ||
+          next.kind === "update"));
     if (isParentModal && isChildModal) {
       modalReturnStack.push(modal);
     } else if (next.kind === "none") {
@@ -7926,6 +8066,22 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "update") {
     return renderUpdateModal();
+  }
+  if (modal.kind === "monitor") {
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="Monitor Kuota">
+        <div class="modal-card rp-monitor-card">
+          <div class="settings-mobile-head">
+            <div class="modal-title">Monitor Kuota</div>
+            <button id="monitor-close-btn" class="ghost-icon-btn modal-close-x" type="button" aria-label="Tutup">${ICON_WIN_CLOSE}</button>
+          </div>
+          <div class="rp-monitor-page">${renderMonitorContent(state)}</div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "shared-text") {
+    return renderSharedTextModal(state);
   }
   if (modal.kind === "community") {
     const info = modal.data;
@@ -8670,20 +8826,22 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const mhWebCount = mhAccounts.length - mhLightweightCount;
     const isMobile = isMobilePlatform(state.platform);
     const supportsProxy = supportsAccountProxy(state.platform);
-    const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
-      { id: "general", label: t("常规") },
-      { id: "appearance", label: t("外观") },
-      { id: "automation", label: t("智能与保活") },
-      { id: "notifications", label: t("消息提醒") },
-      ...(!isMobile ? [{ id: "integrations" as const, label: t("扩展与通道") }] : []),
-      { id: "network" as const, label: t("网络与诊断") },
-    ];
-    const requestedTab = modal.tab;
-    const activeTab: SettingsTab = settingsTabs.some((tb) => tb.id === requestedTab)
-      ? requestedTab
-      : "general";
+    // Remuse-pro: Pengaturan satu halaman kartu lipat ala Remuse.
+    // modal.tab lama hanya dipakai untuk membuka kartu yang relevan.
+    const initialCardByTab: Record<SettingsTab, string> = {
+      general: "tampilan",
+      appearance: "tampilan",
+      automation: "kuota",
+      notifications: "notifikasi",
+      integrations: "lanjutan",
+      network: "akun-proxy",
+    };
+    if (settingsCardsInitFor !== modal) {
+      settingsCardsInitFor = modal;
+      settingsOpenCards.add(initialCardByTab[modal.tab] ?? "tampilan");
+    }
 
-    const generalTabHtml = `
+    const generalAppearanceHtml = `
       <label class="setting-row" for="modal-language-select">
         <span class="setting-label">${tHtml("界面语言")}</span>
         <select id="modal-language-select" class="modal-input setting-select">
@@ -8704,6 +8862,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
         </div>
       </div>
+    `;
+    const generalTranslationHtml = `
       <div class="appearance-section">
         <div class="appearance-row-head">
           <div>
@@ -8795,6 +8955,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           `;
         })()}
       </div>
+    `;
+    const generalDesktopHtml = `
       ${!isMobile ? `
       <label class="setting-row" for="modal-tray-checkbox">
         <span class="setting-label">${tHtml("关闭主窗口时最小化到系统托盘")}</span>
@@ -8833,27 +8995,38 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ` : ""}
     `;
 
-    const automationTabHtml = `
+    const automationApproveHtml = `
       <label class="setting-row" for="modal-auto-approve-checkbox">
         <span class="setting-label">${isMobile ? t("自动审批权限请求（协议模式）") : t("自动审批权限请求（前台与后台保活账号）")}</span>
         <input id="modal-auto-approve-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoApprove ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
       <div class="modal-hint">${isMobile ? t("开启后，单聊/群聊协议模式的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。") : t("开启后，单聊/群聊协议模式与保活网页的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。")}</div>
+    `;
+    const automationProtocolHtml = `
       <label class="setting-row" for="modal-protocol-transport-checkbox">
         <span class="setting-label">${tHtml("启用协议直连加速（Hark / Muse / Cue / 小豆，失败自动回退 WebView）")}</span>
         <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
+    `;
+    const automationAiNoteHtml = `
       <label class="setting-row" for="modal-ai-note-access-checkbox">
         <span class="setting-label">${tHtml("允许 AI 读写全局笔记本（单聊与群聊）")}</span>
         <input id="modal-ai-note-access-checkbox" class="setting-checkbox" type="checkbox" data-ai-note-access-toggle="1" ${state.settings.aiNoteAccessEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
       <div class="modal-hint">${tHtml("开启后，所有单聊与群聊成员可自动新建/追加/读取笔记；改写或删除整篇笔记前仍需你点击确认。")}</div>
-      ${!isMobile ? `
+    `;
+    const automationIsolateHtml = isMobile
+      ? ""
+      : `
       <label class="setting-row" for="modal-isolate-proxy-checkbox">
         <span class="setting-label">${tHtml("同代理仅保活当前账号（防多号同 IP 限流）")}</span>
         <input id="modal-isolate-proxy-checkbox" class="setting-checkbox" type="checkbox" ${modal.isolateSameProxyKeepAlive ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
       <div class="modal-hint">${tHtml("开启后，未配独立代理或共用同一代理的同平台账号仅保持当前活跃窗口，切号自动释放旧窗口；关闭则恢复全部后台预热保活。")}</div>
+    `;
+    const automationKeepAliveHtml = isMobile
+      ? ""
+      : `
       <div class="setting-field">
         <div class="setting-field-head">
           <label class="modal-desc" for="modal-max-warm-input">${tHtml("后台保活窗口上限")}</label>
@@ -8901,6 +9074,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `
           : ""
       }
+    `;
+    const automationIntervalHtml = isMobile
+      ? ""
+      : `
       <div class="setting-field">
         <div class="setting-field-head">
           <label class="modal-desc" for="modal-sync-interval-input">${tHtml("后台静默保活 / 额度检测间隔（分钟）")}</label>
@@ -8916,7 +9093,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
         <div class="modal-hint">${tHtml("窗口切回与定时检查均受此间隔限制；设为 0 则仅手动刷新。")}</div>
       </div>
-      ` : ""}
     `;
 
     const notificationsTabHtml = `
@@ -9047,7 +9223,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `
       : "";
 
-    const networkTabHtml = `
+    const networkProxyHtml = `
       ${supportsProxy ? `
       <div class="setting-field">
         <div class="setting-field-head">
@@ -9057,6 +9233,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-hint">${tHtml("也可在账号列表顶部工具栏直接点击「代理池」，支持 HTTP / SOCKS5（含账密）与故障自动切换。")}</div>
       </div>
       ` : ""}
+    `;
+    const networkDebugHtml = `
       ${!isMobile ? `
       <div class="setting-field">
         <label class="setting-row" for="modal-proto-capture-checkbox">
@@ -9222,70 +9400,172 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("本页外观与毛玻璃选项即时生效并自动保存在本地；其余分页设置请点击右下角「保存」。")}</div>
     `;
 
-    const tabBodyHtml =
-      activeTab === "appearance"
-        ? appearanceTabHtml
-        : activeTab === "automation"
-        ? automationTabHtml
-        : activeTab === "notifications"
-        ? notificationsTabHtml
-        : activeTab === "integrations" && !isMobile
-        ? integrationsTabHtml
-        : activeTab === "network"
-        ? networkTabHtml
-        : generalTabHtml;
+    const monitorAccounts = state.accounts.filter((a) => MONITOR_PROVIDER_IDS.has(a.providerId));
+    const monitorKnown = monitorAccounts
+      .map((a) => monitorRemainingPercent(a))
+      .filter((v): v is number => v !== null);
+    const monitorAvg = monitorKnown.length
+      ? Math.round(monitorKnown.reduce((sum, v) => sum + v, 0) / monitorKnown.length)
+      : null;
 
-    const activeTabObj = settingsTabs.find((tb) => tb.id === activeTab) ?? settingsTabs[0];
+    const privacyHtml = `
+      <label class="setting-row" for="rp-privacy-mask-checkbox">
+        <span class="setting-label">Samarkan nama &amp; foto akun
+          <small class="rp-setting-sub">Nama akun di Kontak, Pesan, dan Monitor diganti samaran stabil (mis. Pengguna A3F2) dan foto diganti inisial kode. Tersimpan di perangkat ini.</small>
+        </span>
+        <input id="rp-privacy-mask-checkbox" class="setting-checkbox" type="checkbox" ${privacyMaskEnabled ? "checked" : ""} />
+      </label>
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">Kunci aplikasi (PIN &amp; biometrik)</span>
+          <span class="shortcut-status-pill ${appPinStatus?.hasPin ? "ok" : ""}">${
+            appPinStatus
+              ? appPinStatus.hasPin
+                ? `PIN aktif${appPinStatus.biometric ? " · biometrik aktif" : ""}`
+                : "PIN belum aktif"
+              : "Status belum terbaca"
+          }</span>
+        </div>
+        <div class="modal-hint">PIN menjaga aplikasi saat dibuka. Isi PIN 4–8 digit, lalu simpan. Untuk menghapus, isi PIN yang sekarang lalu ketuk Hapus PIN.</div>
+        <input id="rp-pin-input" class="modal-input" type="password" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="PIN 4–8 digit" ${appPinBusy ? "disabled" : ""} />
+        <label class="setting-row" for="rp-pin-biometric-checkbox">
+          <span class="setting-label">Izinkan biometrik (sidik jari / wajah)${appPinStatus && !appPinStatus.biometricAvailable ? `<small class="rp-setting-sub">Biometrik tidak tersedia di perangkat ini.</small>` : ""}</span>
+          <input id="rp-pin-biometric-checkbox" class="setting-checkbox" type="checkbox" ${appPinStatus?.biometric ? "checked" : ""} ${appPinBusy || (appPinStatus && !appPinStatus.biometricAvailable) ? "disabled" : ""} />
+        </label>
+        <div class="preset-chips">
+          <button id="rp-pin-set-btn" class="btn mini-test-btn primary" type="button" ${appPinBusy ? "disabled" : ""}>${appPinBusy ? "Memproses…" : "Simpan PIN"}</button>
+          <button id="rp-pin-clear-btn" class="btn mini-test-btn" type="button" ${appPinBusy ? "disabled" : ""}>Hapus PIN</button>
+          <button id="rp-pin-refresh-btn" class="btn mini-test-btn" type="button" ${appPinBusy ? "disabled" : ""}>Cek status</button>
+        </div>
+        ${appPinMessage ? `<div class="modal-hint" role="status">${escapeHtml(appPinMessage)}</div>` : ""}
+      </div>
+      ${automationApproveHtml}
+      ${automationAiNoteHtml}
+    `;
+
+    const akunProxyHtml = `
+      <div class="modal-hint rp-card-note">Proxy diatur satu pintu di dialog akun: buka Kontak, ketuk ikon edit pada akun, lalu pilih kolam proxy atau isi proxy mandiri di sana. Tidak ada proxy global terpisah, supaya tiap akun jelas jalurnya.</div>
+      ${networkProxyHtml}
+      ${automationIsolateHtml}
+    `;
+
+    const kuotaHtml = `
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">Monitor kuota Muse · Gemini · ChatGPT</span>
+          <button id="settings-open-monitor-btn" class="btn mini-test-btn primary" type="button">Buka Monitor</button>
+        </div>
+        <div class="modal-hint">${monitorAccounts.length} akun terpantau${monitorAvg !== null ? ` · rata-rata sisa ${monitorAvg}%` : ""}. Monitor mengurutkan akun dari sisa terbanyak, lengkap dengan reset dan token ekstra.</div>
+      </div>
+      ${automationIntervalHtml}
+      ${isMobile ? `<div class="modal-hint">Interval pemeriksaan kuota latar mengikuti pengaturan desktop; di ponsel kuota disegarkan saat akun dibuka.</div>` : ""}
+    `;
+
+    const sinkronHtml = `
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">Sinkron &amp; backup akun</span>
+          <button id="settings-open-sync-btn" class="btn mini-test-btn primary" type="button">Buka Sinkron</button>
+        </div>
+        <div class="modal-hint">Backup terenkripsi (.maam), WebDAV, dan sinkron antarperangkat diatur di halaman Sinkron.</div>
+      </div>
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">Ekspor / impor pengaturan (JSON)</span>
+        </div>
+        <div class="modal-hint">Hanya pengaturan aman: bahasa, tema, tampilan, privasi, notifikasi, dan interval. Tanpa cookie, sesi, kata sandi, token, atau proxy. Impor menerapkan yang aman; pengaturan backend masuk formulir ini dan berlaku setelah ketuk Simpan.</div>
+        <div class="preset-chips">
+          <button id="rp-settings-export-btn" class="btn mini-test-btn" type="button">Ekspor pengaturan</button>
+          <button id="rp-settings-import-btn" class="btn mini-test-btn" type="button">Impor pengaturan</button>
+          <input id="rp-settings-import-file" type="file" accept="application/json,.json" hidden />
+        </div>
+        ${settingsImportMessage ? `<div class="modal-hint" role="status">${escapeHtml(settingsImportMessage)}</div>` : ""}
+      </div>
+    `;
+
+    const pembaruanHtml = `
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">Remuse-pro${updateState.result?.currentVersion ? ` · versi ${escapeHtml(updateState.result.currentVersion)}` : ""}</span>
+          <button id="settings-update-btn" class="btn mini-test-btn" type="button">Periksa pembaruan${updateState.result?.hasUpdate ? ` (v${escapeHtml(updateState.result.latestVersion)} tersedia)` : ""}</button>
+        </div>
+        <div class="modal-hint">Pengelola akun Muse, Gemini, dan ChatGPT dalam satu aplikasi: kontak, pesan, monitor kuota, proxy per akun, dan sinkron terenkripsi.</div>
+      </div>
+    `;
+
+    const lanjutanHtml = `
+      ${automationProtocolHtml}
+      ${automationKeepAliveHtml}
+      ${generalTranslationHtml}
+      ${generalDesktopHtml}
+      ${integrationsTabHtml}
+      ${networkDebugHtml}
+    `;
+
+    const settingsCards: Array<{ id: string; title: string; sub: string; body: string }> = [
+      { id: "tampilan", title: "Tampilan & Tema", sub: "Tema, warna, bahasa, urutan pesan", body: `${appearanceTabHtml}${generalAppearanceHtml}` },
+      { id: "privasi", title: "Privasi & Keamanan", sub: "Samarkan nama & foto, PIN, izin otomatis", body: privacyHtml },
+      { id: "akun-proxy", title: "Akun & Proxy", sub: "Proxy satu pintu di dialog akun, kolam proxy", body: akunProxyHtml },
+      { id: "kuota", title: "Kuota & Monitor", sub: "Sisa kuota, reset, token ekstra", body: kuotaHtml },
+      { id: "sinkron", title: "Sinkron & Backup", sub: "Backup .maam, WebDAV, ekspor pengaturan", body: sinkronHtml },
+      { id: "notifikasi", title: "Notifikasi", sub: "Pemberitahuan & bunyi balasan", body: notificationsTabHtml },
+      { id: "pembaruan", title: "Pembaruan & Tentang", sub: "Versi dan pembaruan Remuse-pro", body: pembaruanHtml },
+      { id: "lanjutan", title: "Lanjutan", sub: "Protokol, statistik, integrasi, debug", body: lanjutanHtml },
+    ];
+
+    const settingsCardsHtml = settingsCards
+      .map((card) => {
+        const open = settingsOpenCards.has(card.id);
+        return `
+          <section class="rp-settings-card ${open ? "is-open" : ""}" data-settings-card="${card.id}">
+            <button class="rp-settings-card-head" data-settings-card-toggle="${card.id}" type="button" aria-expanded="${open ? "true" : "false"}">
+              <span class="rp-settings-card-titles">
+                <span class="rp-settings-card-title">${escapeHtml(card.title)}</span>
+                <span class="rp-settings-card-sub">${escapeHtml(card.sub)}</span>
+              </span>
+              <span class="rp-settings-card-chevron" aria-hidden="true">${ICON_CHEVRON_DOWN}</span>
+            </button>
+            ${open ? `<div class="rp-settings-card-body">${card.body}</div>` : ""}
+          </section>`;
+      })
+      .join("");
+
+    const settingsFooterHtml = `
+      <span class="modal-hint">Tampilan &amp; tema langsung berlaku; pengaturan lain ketuk Simpan.</span>
+      <div class="rp-settings-footer-actions">
+        <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>Tutup</button>
+        <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? "Menyimpan…" : "Simpan"}</button>
+      </div>`;
 
     if (!isMobile) {
       return `
-        <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-          <div class="modal-card settings-modal-card is-two-col">
+        <div class="${modalOverlayClass()} rp-settings-overlay" role="dialog" aria-modal="true" aria-label="Pengaturan">
+          <div class="modal-card settings-modal-card is-two-col rp-settings-card-shell">
             <div class="settings-shell">
-              <aside class="settings-nav-col" role="tablist" aria-label="${tHtml("设置分类")}">
-                <div class="settings-nav-title">${tHtml("设置")}</div>
-                ${settingsTabs
+              <aside class="settings-nav-col" aria-label="Kategori pengaturan">
+                <div class="settings-nav-title">Pengaturan</div>
+                <div class="rp-settings-nav-brand">Remuse-pro</div>
+                ${settingsCards
                   .map(
-                    (tb) => `
-                      <button class="settings-nav-item${activeTab === tb.id ? " active" : ""}" type="button" role="tab" aria-selected="${activeTab === tb.id ? "true" : "false"}" data-settings-tab="${tb.id}" ${saving ? "disabled" : ""}>
+                    (card) => `
+                      <button class="settings-nav-item${settingsOpenCards.has(card.id) ? " active" : ""}" type="button" data-settings-card-link="${card.id}">
                         <span class="settings-nav-dot" aria-hidden="true"></span>
-                        <span>${escapeHtml(tb.label)}</span>
+                        <span>${escapeHtml(card.title)}</span>
                       </button>
                     `
                   )
                   .join("")}
-                <div class="settings-nav-footer">
-                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}">
-                    <span class="settings-nav-link-icon">${ICON_COMMUNITY}</span>
-                    <span>${tHtml("AI 交流群")}</span>
-                  </button>
-                  <button id="settings-sponsor-btn" class="settings-nav-link" type="button" title="${tHtml("微信支付 · 支付宝 · 币安支付")}">
-                    <span class="settings-nav-link-icon">${ICON_SPONSOR}</span>
-                    <span>${tHtml("Token 赞助")}</span>
-                  </button>
-                  <button id="settings-update-btn" class="settings-nav-link" type="button">
-                    <span class="settings-nav-link-icon">${ICON_UPDATE}</span>
-                    <span>${tHtml("检查更新")}</span>
-                    ${updateState.result?.hasUpdate ? `<span class="settings-nav-badge">v${escapeHtml(updateState.result.latestVersion)}</span>` : ""}
-                  </button>
-                </div>
               </aside>
               <div class="settings-content-col">
                 <div class="settings-content-head">
-                  <span>${escapeHtml(activeTabObj.label)}</span>
-                  <button id="settings-close-x-btn" class="ghost-icon-btn modal-close-x" type="button" aria-label="${tHtml("关闭")}" title="${tHtml("关闭")}" ${saving ? "disabled" : ""}>${ICON_WIN_CLOSE}</button>
+                  <span>Pengaturan</span>
+                  <button id="settings-close-x-btn" class="ghost-icon-btn modal-close-x" type="button" aria-label="Tutup" title="Tutup" ${saving ? "disabled" : ""}>${ICON_WIN_CLOSE}</button>
                 </div>
-                <div class="settings-tab-body" role="tabpanel">
-                  ${tabBodyHtml}
+                <div class="settings-tab-body rp-settings-body">
+                  ${settingsCardsHtml}
                 </div>
                 ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
-                <div class="settings-content-footer">
-                  <span class="modal-hint">${tHtml("外观与主题即时生效；其余选项点「保存」应用")}</span>
-                  <div style="display:flex;gap:8px;flex-shrink:0;">
-                    <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("关闭")}</button>
-                    <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>
-                  </div>
-                </div>
+                <div class="settings-content-footer">${settingsFooterHtml}</div>
               </div>
             </div>
           </div>
@@ -9294,28 +9574,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     }
 
     return `
-      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card settings-modal-card">
-          <div class="settings-mobile-head">
-            <div class="modal-title">${t("应用设置")}</div>
-            <button id="settings-close-x-btn" class="ghost-icon-btn modal-close-x" type="button" aria-label="${tHtml("关闭")}" title="${tHtml("关闭")}" ${saving ? "disabled" : ""}>${ICON_WIN_CLOSE}</button>
+      <div class="${modalOverlayClass()} rp-settings-overlay" role="dialog" aria-modal="true" aria-label="Pengaturan">
+        <div class="modal-card settings-modal-card rp-settings-fullpage">
+          <div class="settings-mobile-head rp-settings-head">
+            <div>
+              <div class="modal-title">Pengaturan</div>
+              <div class="rp-settings-head-sub">Remuse-pro</div>
+            </div>
+            <button id="settings-close-x-btn" class="ghost-icon-btn modal-close-x" type="button" aria-label="Tutup" title="Tutup" ${saving ? "disabled" : ""}>${ICON_WIN_CLOSE}</button>
           </div>
-          <div class="settings-tabs" role="tablist">
-            ${settingsTabs
-              .map(
-                (tb) =>
-                  `<button class="settings-tab-btn${activeTab === tb.id ? " active" : ""}" type="button" role="tab" aria-selected="${activeTab === tb.id ? "true" : "false"}" data-settings-tab="${tb.id}" ${saving ? "disabled" : ""}>${escapeHtml(tb.label)}</button>`
-              )
-              .join("")}
-          </div>
-          <div class="settings-tab-body" role="tabpanel">
-            ${tabBodyHtml}
+          <div class="settings-tab-body rp-settings-body">
+            ${settingsCardsHtml}
           </div>
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
-          <div class="modal-footer">
-            <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
-            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>
-          </div>
+          <div class="modal-footer rp-settings-footer">${settingsFooterHtml}</div>
         </div>
       </div>
     `;
@@ -12056,7 +12328,7 @@ function renderAccountRowHtml(
         </div>
         <div class="account-meta">
           <div class="account-alias-row">
-            <span class="account-alias" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+            <span class="account-alias" title="${escapeHtml(displayAccountName(acc))}">${escapeHtml(displayAccountName(acc))}</span>
             ${proxyBadgeHtml}
             ${(acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
@@ -12084,6 +12356,7 @@ function renderAccountRowHtml(
             <button class="action-icon-btn copy-cookie-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" data-copy-label="${tHtml("复制 Cookie")}" aria-label="${tHtml("复制 Cookie")}" type="button">
               <span class="copy-cookie-icon" aria-hidden="true"></span>
             </button>
+            <button class="action-icon-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-export-cookie-uuid="${escapeHtml(acc.uuid)}" title="Ekspor cookie (.txt)" aria-label="Ekspor cookie (.txt)" type="button">${ICON_EXPORT}</button>
           ` : ""}
           <button class="action-icon-btn fav-toggle-btn ${isFavoriteAccount(acc.providerId, acc.uuid) ? "active" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-fav-uuid="${escapeHtml(acc.uuid)}" title="${isFavoriteAccount(acc.providerId, acc.uuid) ? tHtml("取消收藏账号") : tHtml("收藏账号")}" aria-label="${isFavoriteAccount(acc.providerId, acc.uuid) ? tHtml("取消收藏账号") : tHtml("收藏账号")}" type="button">${isFavoriteAccount(acc.providerId, acc.uuid) ? "★" : "☆"}</button>
           <button class="action-icon-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("账号设置")}" type="button">${ICON_EDIT}</button>
@@ -12119,7 +12392,7 @@ function renderConflictsHtml(state: ManagerSnapshot): string {
 
 function renderMobileQuickMenu(state: ManagerSnapshot): string {
   if (!mobileQuickMenuOpen) return "";
-  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const enabledProviders = state.providers.filter((p) => isAddableProvider(p));
   return `
     <div id="mobile-quick-backdrop" class="mobile-quick-backdrop"></div>
     <div class="mobile-quick-menu" role="menu">
@@ -12130,7 +12403,6 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
           return `<button class="mobile-quick-item ${unsupported ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span></button>`;
         })
         .join("")}
-      <button class="mobile-quick-item" data-quick-action="external" type="button">${ICON_USER_PLUS}<span>${tHtml("API / CLI 成员")}</span></button>
       <button class="mobile-quick-item" data-quick-action="sync" type="button">${ICON_SYNC}<span>${tHtml("多端加密同步")}</span></button>
     </div>
   `;
@@ -12297,7 +12569,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+              <span class="wx-chat-name">${escapeHtml(displayAccountName(acc))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -12428,8 +12700,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div>${tHtml("当前分类下暂无匹配会话")}</div>
           <div>${q ? t("尝试切换为全部或更换关键词") : t("点击下方按钮切回全部会话")}</div>
           <div class="im-empty-actions">
-            ${filterProv && filterProv.enabled && !isUnsupportedProvider(filterProv) ? `<button class="btn primary" data-quick-add-provider="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(filterProv)))}</button>` : ""}
-            <button class="btn ${filterProv && filterProv.enabled && !isUnsupportedProvider(filterProv) ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
+            ${filterProv && isAddableProvider(filterProv) ? `<button class="btn primary" data-quick-add-provider="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(filterProv)))}</button>` : ""}
+            <button class="btn ${filterProv && isAddableProvider(filterProv) ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
           </div>
         </div>
       `;
@@ -12449,7 +12721,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
   return `
     <div class="mobile-im-header wx-mob-header">
-      <div class="mobile-im-title">${tHtml("叠号")}</div>
+      <div class="mobile-im-title">Remuse-pro</div>
       <div class="mobile-im-header-actions">
         <button id="mobile-chat-sort-toggle-btn" class="ghost-icon-btn mobile-sort-btn ${desktopChatSortMode === "recent" ? "active" : ""}" data-chat-sort-toggle="1" type="button" title="${desktopChatSortMode === "recent" ? tHtml("当前：新消息置前（点击切回固定顺序）") : tHtml("当前：固定顺序，可拖动排序（点击切为新消息置前）")}" aria-label="${tHtml("消息列表排序")}">${ICON_SORT}<span>${desktopChatSortMode === "recent" ? tHtml("最近") : tHtml("固定")}</span></button>
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
@@ -12500,7 +12772,7 @@ function renderMobileQuotaSummary(state: ManagerSnapshot): string {
           <span class="mob-quota-stat-label">${tHtml("可用账号")}</span>
         </div>
         <div class="mob-quota-stat is-best">
-          <span class="mob-quota-stat-num mob-quota-best-name">${best ? escapeHtml(localizeAccountAlias(best.alias)) : "—"}</span>
+          <span class="mob-quota-stat-num mob-quota-best-name">${best ? escapeHtml(displayAccountName(best)) : "—"}</span>
           <span class="mob-quota-stat-label">${tHtml("额度最多")}${bestProvider ? ` · ${escapeHtml(localizeProviderShortName(bestProvider))}` : ""}${bestQuota ? ` · ${escapeHtml(bestQuota.wideText)}` : ""}</span>
         </div>
       </div>
@@ -12516,11 +12788,172 @@ function renderMobileQuotaSummary(state: ManagerSnapshot): string {
   `;
 }
 
+
+// Remuse-pro: halaman Monitor kuota (Muse / Gemini / ChatGPT).
+const MONITOR_PROVIDER_IDS = new Set(["muse", "gemini", "dot"]);
+
+function monitorRemainingPercent(acc: AccountRecord): number | null {
+  const d = acc.quotaDetail;
+  if (d && typeof d.planUsedPercent === "number") {
+    return Math.max(0, Math.min(100, 100 - d.planUsedPercent));
+  }
+  if (typeof acc.quotaPercent === "number") {
+    return Math.max(0, Math.min(100, acc.quotaPercent));
+  }
+  return null;
+}
+
+function renderMonitorContent(state: ManagerSnapshot): string {
+  const accounts = state.accounts
+    .filter((a) => MONITOR_PROVIDER_IDS.has(a.providerId))
+    .sort((a, b) => {
+      const ra = monitorRemainingPercent(a);
+      const rb = monitorRemainingPercent(b);
+      if (ra === null && rb === null) return displayAccountName(a).localeCompare(displayAccountName(b));
+      if (ra === null) return 1;
+      if (rb === null) return -1;
+      return rb - ra;
+    });
+  const known = accounts
+    .map((a) => monitorRemainingPercent(a))
+    .filter((v): v is number => v !== null);
+  const avgRemaining = known.length
+    ? Math.round(known.reduce((sum, v) => sum + v, 0) / known.length)
+    : null;
+  const readyCount = accounts.filter(
+    (a) => a.authState === "authenticated" && resolveQuotaState(a).status !== "critical"
+  ).length;
+  const lowCount = accounts.filter((a) => {
+    const r = monitorRemainingPercent(a);
+    return r !== null && r <= 15;
+  }).length;
+
+  const rowsHtml = accounts.length
+    ? accounts
+        .map((acc) => {
+          const prov = state.providers.find((pr) => pr.id === acc.providerId);
+          const remaining = monitorRemainingPercent(acc);
+          const d = acc.quotaDetail;
+          const quotaState = resolveQuotaState(acc);
+          const tone =
+            acc.authState === "logged_out"
+              ? "offline"
+              : quotaState.status === "critical" || (remaining !== null && remaining <= 5)
+                ? "critical"
+                : quotaState.status === "extra"
+                  ? "extra"
+                  : remaining !== null && remaining <= 20
+                    ? "low"
+                    : "normal";
+          const resetText = formatShortResetText(d?.planSubtext ?? null);
+          const extraRemaining =
+            d && typeof d.extraUsedPercent === "number"
+              ? Math.max(0, Math.min(100, 100 - d.extraUsedPercent))
+              : null;
+          const extraText = d
+            ? [
+                d.extraLabel ? tBackend(d.extraLabel) : "",
+                d.extraValue ? tBackend(splitQuotaValue(d.extraValue).main) : "",
+                extraRemaining !== null ? `sisa ${Math.round(extraRemaining)}%` : "",
+                d.extraSubtext ? tBackend(d.extraSubtext) : "",
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : "";
+          const planText = d
+            ? [tBackend(d.planLabel), tBackend(splitQuotaValue(d.planValue).main)]
+                .filter(Boolean)
+                .join(" · ")
+            : acc.quotaText
+              ? tBackend(acc.quotaText)
+              : "";
+          return `
+            <div class="rp-monitor-row tone-${tone}">
+              <div class="rp-monitor-avatar">${escapeHtml(computeAvatarText(acc))}</div>
+              <div class="rp-monitor-main">
+                <div class="rp-monitor-top">
+                  <span class="rp-monitor-name">${escapeHtml(displayAccountName(acc))}</span>
+                  <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
+                  <span class="rp-monitor-remain">${remaining !== null ? `Sisa ${Math.round(remaining)}%` : "Sisa belum terbaca"}</span>
+                </div>
+                <div class="rp-monitor-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" ${remaining !== null ? `aria-valuenow="${Math.round(remaining)}"` : ""}>
+                  <i style="width:${remaining !== null ? Math.round(remaining) : 0}%"></i>
+                </div>
+                <div class="rp-monitor-meta">
+                  ${acc.authState === "logged_out" ? `<span class="rp-monitor-warn">Belum masuk</span>` : ""}
+                  ${planText ? `<span>${escapeHtml(planText)}</span>` : ""}
+                  ${resetText ? `<span>${escapeHtml(/^reset\b/i.test(resetText) ? resetText : `Reset: ${resetText}`)}</span>` : ""}
+                  ${extraText ? `<span class="rp-monitor-extra">Token ekstra: ${escapeHtml(extraText)}</span>` : ""}
+                </div>
+              </div>
+              <button class="btn mini-test-btn rp-monitor-open" data-monitor-open-provider="${escapeHtml(acc.providerId)}" data-monitor-open-uuid="${escapeHtml(acc.uuid)}" type="button">Buka</button>
+            </div>`;
+        })
+        .join("")
+    : `<div class="rp-monitor-empty">Belum ada akun Muse, Gemini, atau ChatGPT. Tambahkan akun dari tab Kontak.</div>`;
+
+  return `
+    <div class="rp-monitor-summary">
+      <div class="rp-monitor-stat"><strong>${accounts.length}</strong><span>Total akun</span></div>
+      <div class="rp-monitor-stat is-ready"><strong>${readyCount}</strong><span>Siap dipakai</span></div>
+      <div class="rp-monitor-stat"><strong>${avgRemaining !== null ? `${avgRemaining}%` : "—"}</strong><span>Rata-rata sisa</span></div>
+      <div class="rp-monitor-stat ${lowCount > 0 ? "is-low" : ""}"><strong>${lowCount}</strong><span>Sisa ≤15%</span></div>
+    </div>
+    <div class="rp-monitor-note">Diurutkan dari sisa kuota terbanyak. Data dari snapshot terakhir; buka akun untuk menyegarkan kuota.</div>
+    <div class="rp-monitor-list">${rowsHtml}</div>
+  `;
+}
+
+function renderMobileMonitorTab(state: ManagerSnapshot): string {
+  return `
+    <div class="mobile-im-header wx-mob-header">
+      <div class="mobile-im-title">Monitor Kuota</div>
+    </div>
+    <div class="mobile-im-scroll">
+      <div class="rp-monitor-page">${renderMonitorContent(state)}</div>
+    </div>
+  `;
+}
+
+function renderSharedTextModal(state: ManagerSnapshot): string {
+  const text = sharedTextInbox ?? "";
+  const options = state.accounts
+    .map((acc) => {
+      const key = `${acc.providerId}:${acc.uuid}`;
+      const prov = state.providers.find((pr) => pr.id === acc.providerId);
+      const label = `${displayAccountName(acc)} · ${prov ? localizeProviderShortName(prov) : acc.providerId}`;
+      return `<option value="${escapeHtml(key)}" ${sharedTextAccountKey === key ? "selected" : ""}>${escapeHtml(label)}</option>`;
+    })
+    .join("");
+  return `
+    <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="Teks yang dibagikan">
+      <div class="modal-card rp-shared-card">
+        <div class="settings-mobile-head">
+          <div class="modal-title">Teks yang dibagikan</div>
+          <button id="shared-close-btn" class="ghost-icon-btn modal-close-x" type="button" aria-label="Tutup">${ICON_WIN_CLOSE}</button>
+        </div>
+        <div class="modal-desc">Teks ini diterima dari aplikasi lain. Teks tidak dikirim otomatis — salin, atau buka akun tujuan lalu tempel sendiri.</div>
+        <textarea id="shared-text-area" class="modal-input rp-shared-text" readonly rows="6">${escapeHtml(text)}</textarea>
+        ${
+          state.accounts.length > 0
+            ? `<label class="modal-desc" for="shared-account-select">Akun tujuan</label>
+               <select id="shared-account-select" class="modal-input modal-select">${options}</select>`
+            : `<div class="modal-hint">Belum ada akun; teks hanya bisa disalin.</div>`
+        }
+        <div class="modal-footer rp-shared-actions">
+          <button id="shared-copy-btn" class="btn" type="button">Salin teks</button>
+          ${state.accounts.length > 0 ? `<button id="shared-open-account-btn" class="btn primary" type="button">Salin &amp; buka akun</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderMobileContactsTab(state: ManagerSnapshot): string {
   const conflictsHtml = renderConflictsHtml(state);
   const query = mobileContactQuery.trim().toLowerCase();
   const forceExpand = query.length > 0;
-  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const enabledProviders = visibleProviders(state);
 
   const filteredGroups = query
     ? state.groupChats.filter((g) => g.name.toLowerCase().includes(query))
@@ -12625,7 +13058,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
               </div>
             ` : ""}
             ${p.isCustom ? `<button class="qq-head-add-btn danger" data-delete-custom-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("删除自定义站点")}">${ICON_TRASH}</button>` : ""}
-            <button class="qq-head-add-btn ${isUnsupportedProvider(p) ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" type="button" title="${isUnsupportedProvider(p) ? tHtml("暂未支持") : tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" aria-label="${tHtml("新增账号")}" ${isUnsupportedProvider(p) ? `disabled aria-disabled="true"` : ""}>${ICON_PLUS}</button>
+            ${isAddableProvider(p) ? `<button class="qq-head-add-btn" data-quick-add-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" aria-label="${tHtml("新增账号")}">${ICON_PLUS}</button>` : ""}
           </div>
           ${
             collapsed
@@ -12799,15 +13232,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             ${collectDashboardAlertItems(state).length > 0 ? `<span class="me-update-badge">${tHtml("{0} 提醒", collectDashboardAlertItems(state).length)}</span>` : ""}
             <span class="me-cell-arrow">›</span>
           </button>
-          <button id="open-custom-provider-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_PLUS}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("自定义隔离网页站点")}</span>
-              <span class="me-cell-sub">${tHtml("添加 ChatGPT / Claude / Gemini 或任意 AI 网站")}</span>
-            </span>
-            <span class="me-cell-val">${(state.customProviders ?? []).length}</span>
-            <span class="me-cell-arrow">›</span>
-          </button>
           <button id="open-notes-mobile-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_NOTEBOOK_SM}</span>
             <span class="me-cell-main">
@@ -12916,22 +13340,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <span class="me-cell-label">${tHtml("检查更新")}</span>
             </span>
             ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="community-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_COMMUNITY}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("AI 交流群")}</span>
-              <span class="me-cell-sub">${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="sponsor-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_SPONSOR}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Token 赞助")}</span>
-              <span class="me-cell-sub">${tHtml("微信支付 · 支付宝 · 币安支付")}</span>
-            </span>
             <span class="me-cell-arrow">›</span>
           </button>
         </div>
@@ -16228,7 +16636,9 @@ function render(): void {
           ? renderMobileMessagesTab(snapshot)
           : mobileTab === "me"
             ? renderMobileMeTab(snapshot)
-            : renderMobileContactsTab(snapshot);
+            : mobileTab === "monitor"
+              ? renderMobileMonitorTab(snapshot)
+              : renderMobileContactsTab(snapshot);
       root.innerHTML = `
         <div class="mobile-shell mobile-im-shell wx-mobile">
           <div class="lg-blobs lg-blobs-mobile" aria-hidden="true">
@@ -16245,6 +16655,10 @@ function render(): void {
             <button class="mobile-nav-item ${mobileTab === "contacts" ? "active" : ""}" data-mobile-tab="contacts" type="button">
               <span class="mobile-nav-icon">${ICON_CONTACTS}</span>
               <span class="mobile-nav-label">${tHtml("联系人")}</span>
+            </button>
+            <button class="mobile-nav-item ${mobileTab === "monitor" ? "active" : ""}" data-mobile-tab="monitor" type="button">
+              <span class="mobile-nav-icon">${ICON_MONITOR}</span>
+              <span class="mobile-nav-label">Monitor</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "me" ? "active" : ""}" data-mobile-tab="me" type="button">
               <span class="mobile-nav-icon">${ICON_ME}${hasAppUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}</span>
@@ -17025,7 +17439,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const openSyncModal = async () => {
-    if (modal.kind !== "none") return;
+    if (modal.kind !== "none" && modal.kind !== "settings") return;
     trackFeature("modal.sync");
     let savedRelay = "";
     try {
@@ -17099,7 +17513,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const openAddModalForProvider = async (targetPid: ProviderId) => {
-    if (isUnsupportedProviderId(targetPid, state)) return;
+    if (!isAddableProviderId(targetPid)) return;
     await setModal({
       kind: "add",
       providerId: targetPid,
@@ -18283,14 +18697,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void setModal({ kind: "sponsor" });
   });
 
-  document.querySelector("#settings-community-btn")?.addEventListener("click", () => {
-    void openCommunityModal(false);
-  });
-
-  document.querySelector("#settings-sponsor-btn")?.addEventListener("click", () => {
-    void setModal({ kind: "sponsor" });
-  });
-
   document.querySelector("#settings-update-btn")?.addEventListener("click", async () => {
     await setModal({ kind: "update" });
     const stale =
@@ -18483,7 +18889,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-select-group-id]").forEach((row) => {
     row.addEventListener("click", async (ev) => {
       if (
-        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle, [data-desktop-pin-id], [data-fav-uuid], [data-copy-cookie-uuid], [data-rename-uuid], [data-remove-uuid]") ||
+        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle, [data-desktop-pin-id], [data-fav-uuid], [data-copy-cookie-uuid], [data-export-cookie-uuid], [data-rename-uuid], [data-remove-uuid]") ||
         Date.now() < suppressMobileRowClickUntilMs
       ) {
         return;
@@ -19906,6 +20312,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       translationMuseUuids: [...(state.settings.translationMuseUuids ?? [])],
     };
     await setModal(openingModal);
+    void refreshAppPinStatus();
     if (!isMobilePlatform(state.platform)) {
       invoke<BrowserBridgeStatus>("get_browser_bridge_status")
         .then((st) => {
@@ -19936,17 +20343,294 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-settings-tab]").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>("[data-settings-card-toggle]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (modal.kind !== "settings" || modal.saving) return;
-      const nextTab = btn.dataset.settingsTab as SettingsTab | undefined;
-      if (!nextTab || modal.tab === nextTab) return;
-      modal.tab = nextTab;
-      modalInnerScrollTops[".settings-tab-body"] = 0;
-      render();
-      const bodyEl = document.querySelector<HTMLElement>(".settings-tab-body");
-      if (bodyEl) bodyEl.scrollTop = 0;
+      const cardId = btn.dataset.settingsCardToggle;
+      if (!cardId) return;
+      if (settingsOpenCards.has(cardId)) {
+        settingsOpenCards.delete(cardId);
+      } else {
+        settingsOpenCards.add(cardId);
+      }
+      rerenderPreservingScroll();
     });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-settings-card-link]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cardId = btn.dataset.settingsCardLink;
+      if (!cardId) return;
+      settingsOpenCards.add(cardId);
+      rerenderPreservingScroll();
+      document
+        .querySelector<HTMLElement>(`[data-settings-card="${cardId}"]`)
+        ?.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+  });
+
+  document.querySelector<HTMLInputElement>("#rp-privacy-mask-checkbox")?.addEventListener("change", (ev) => {
+    setPrivacyMaskEnabled((ev.currentTarget as HTMLInputElement).checked);
+    rerenderPreservingScroll();
+  });
+
+  const readPinInput = (): string =>
+    document.querySelector<HTMLInputElement>("#rp-pin-input")?.value.trim() ?? "";
+  const validPin = (pin: string): boolean => /^\d{4,8}$/.test(pin);
+
+  document.querySelector("#rp-pin-refresh-btn")?.addEventListener("click", () => {
+    appPinMessage = "";
+    void refreshAppPinStatus();
+  });
+
+  document.querySelector("#rp-pin-set-btn")?.addEventListener("click", async () => {
+    const pin = readPinInput();
+    if (!validPin(pin)) {
+      appPinMessage = "PIN harus 4–8 digit angka.";
+      rerenderPreservingScroll();
+      return;
+    }
+    const biometric = Boolean(
+      document.querySelector<HTMLInputElement>("#rp-pin-biometric-checkbox")?.checked
+    );
+    appPinBusy = true;
+    appPinMessage = "";
+    rerenderPreservingScroll();
+    try {
+      await invoke("plugin:account-session|set_app_pin", { pin, biometric });
+      appPinMessage = biometric
+        ? "PIN tersimpan dan biometrik diizinkan."
+        : "PIN tersimpan.";
+      await refreshAppPinStatus();
+    } catch (err) {
+      appPinMessage = `PIN belum bisa disimpan (native belum tersedia): ${String(err)}`;
+    } finally {
+      appPinBusy = false;
+      rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector("#rp-pin-clear-btn")?.addEventListener("click", async () => {
+    const pin = readPinInput();
+    if (!validPin(pin)) {
+      appPinMessage = "Isi PIN yang sekarang (4–8 digit) untuk menghapus kunci.";
+      rerenderPreservingScroll();
+      return;
+    }
+    appPinBusy = true;
+    appPinMessage = "";
+    rerenderPreservingScroll();
+    try {
+      await invoke("plugin:account-session|clear_app_pin", { pin });
+      appPinMessage = "Kunci PIN dihapus.";
+      await refreshAppPinStatus();
+    } catch (err) {
+      appPinMessage = `PIN belum bisa dihapus (native belum tersedia): ${String(err)}`;
+    } finally {
+      appPinBusy = false;
+      rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector("#settings-open-monitor-btn")?.addEventListener("click", async () => {
+    if (isMobilePlatform(state.platform)) {
+      await setModal({ kind: "none" });
+      mobileTab = "monitor";
+      render();
+    } else {
+      await setModal({ kind: "monitor" });
+    }
+  });
+
+  document.querySelector("#settings-open-sync-btn")?.addEventListener("click", () => {
+    void openSyncModal();
+  });
+
+  document.querySelector("#rp-settings-export-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings") return;
+    const payload = {
+      app: "Remuse-pro",
+      kind: "remusepro-settings",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      settings: {
+        language: getLanguage(),
+        themeMode,
+        appearance: { ...appearanceConfig },
+        privacyMask: privacyMaskEnabled,
+        chatSortMode: desktopChatSortMode,
+        uiZoomPercent: modal.uiZoomPercent,
+        replyNotificationEnabled: modal.replyNotificationEnabled,
+        replySoundEnabled: modal.replySoundEnabled,
+        replySoundPreset: modal.replySoundPreset,
+        replySoundVolume: modal.replySoundVolume,
+        notifyOnlyWhenBackground: modal.notifyOnlyWhenBackground,
+        silentSyncIntervalMins: modal.silentSyncIntervalMins,
+        autoApprove: modal.autoApprove,
+        telemetryEnabled: modal.telemetryEnabled,
+        minimizeToTray: modal.minimizeToTray,
+        preventSleep: modal.preventSleep,
+        isolateSameProxyKeepAlive: modal.isolateSameProxyKeepAlive,
+        maxWarmDesktopViews: modal.maxWarmDesktopViews,
+        idleReclaimMins: modal.idleReclaimMins,
+        enableProtocolTransport: modal.enableProtocolTransport,
+        translationEngine: modal.translationEngine,
+        translationTargetLang: modal.translationTargetLang,
+        translationSecondaryLang: modal.translationSecondaryLang,
+      },
+    };
+    downloadTextFile(
+      "remusepro-pengaturan.json",
+      JSON.stringify(payload, null, 2),
+      "application/json;charset=utf-8"
+    );
+    settingsImportMessage = "Pengaturan diekspor ke remusepro-pengaturan.json (tanpa cookie/sesi/kata sandi/token).";
+    rerenderPreservingScroll();
+  });
+
+  const settingsImportFile = document.querySelector<HTMLInputElement>("#rp-settings-import-file");
+  document.querySelector("#rp-settings-import-btn")?.addEventListener("click", () => {
+    settingsImportFile?.click();
+  });
+  settingsImportFile?.addEventListener("change", async () => {
+    const file = settingsImportFile.files?.[0];
+    settingsImportFile.value = "";
+    if (!file || modal.kind !== "settings") return;
+    const cur = modal;
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("isi file bukan objek JSON");
+      }
+      const root = parsed as Record<string, unknown>;
+      if (root.kind !== undefined && root.kind !== "remusepro-settings") {
+        throw new Error("file ini bukan ekspor pengaturan Remuse-pro");
+      }
+      const rawSettings =
+        root.settings && typeof root.settings === "object" && !Array.isArray(root.settings)
+          ? (root.settings as Record<string, unknown>)
+          : root;
+      const forbidden = /cookie|password|passwd|token|secret|session|proxy|credential|api[_-]?key/i;
+      const ignored: string[] = [];
+      const scan = (obj: Record<string, unknown>, prefix: string): void => {
+        for (const [key, value] of Object.entries(obj)) {
+          if (forbidden.test(key)) ignored.push(prefix + key);
+          else if (value && typeof value === "object" && !Array.isArray(value)) {
+            scan(value as Record<string, unknown>, `${prefix}${key}.`);
+          }
+        }
+      };
+      scan(rawSettings, "");
+      const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+      const bool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+      const num = (v: unknown, min: number, max: number): number | null =>
+        typeof v === "number" && Number.isFinite(v)
+          ? Math.max(min, Math.min(max, Math.round(v)))
+          : null;
+      let applied = 0;
+
+      const language = str(rawSettings.language);
+      if (language === "id" || language === "zh-CN" || language === "en") {
+        setLanguage(language);
+        void syncNativeLanguage();
+        applied += 1;
+      }
+      const theme = str(rawSettings.themeMode);
+      if (theme === "light" || theme === "dark" || theme === "system") {
+        themeMode = theme;
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+        } catch {
+          // abaikan kegagalan penyimpanan lokal
+        }
+        applyTheme();
+        applied += 1;
+      }
+      if (rawSettings.appearance && typeof rawSettings.appearance === "object") {
+        const a = rawSettings.appearance as Record<string, unknown>;
+        const patch: Partial<AppearanceConfig> = {};
+        const accent = str(a.accent);
+        if (accent && /^#[0-9a-fA-F]{6}$/.test(accent)) patch.accent = accent;
+        if (a.density === "compact" || a.density === "comfortable") patch.density = a.density;
+        const blur = num(a.glassBlurPx, 0, 60);
+        if (blur !== null) patch.glassBlurPx = blur;
+        const reduceMotion = bool(a.reduceMotion);
+        if (reduceMotion !== null) patch.reduceMotion = reduceMotion;
+        const performanceMode = bool(a.performanceMode);
+        if (performanceMode !== null) patch.performanceMode = performanceMode;
+        if (Object.keys(patch).length > 0) {
+          updateAppearanceConfig(patch, false);
+          applied += 1;
+        }
+      }
+      const privacy = bool(rawSettings.privacyMask);
+      if (privacy !== null) {
+        setPrivacyMaskEnabled(privacy);
+        applied += 1;
+      }
+      if (rawSettings.chatSortMode === "manual" || rawSettings.chatSortMode === "recent") {
+        desktopChatSortMode = rawSettings.chatSortMode;
+        saveDesktopChatSortMode(desktopChatSortMode);
+        applied += 1;
+      }
+      const draftBool = (key: string, assign: (v: boolean) => void): void => {
+        const v = bool(rawSettings[key]);
+        if (v !== null) {
+          assign(v);
+          applied += 1;
+        }
+      };
+      const draftNum = (key: string, min: number, max: number, assign: (v: number) => void): void => {
+        const v = num(rawSettings[key], min, max);
+        if (v !== null) {
+          assign(v);
+          applied += 1;
+        }
+      };
+      draftNum("uiZoomPercent", 50, 200, (v) => (cur.uiZoomPercent = clampUiZoomPercent(v)));
+      draftBool("replyNotificationEnabled", (v) => (cur.replyNotificationEnabled = v));
+      draftBool("replySoundEnabled", (v) => (cur.replySoundEnabled = v));
+      const preset = str(rawSettings.replySoundPreset);
+      if (preset) {
+        cur.replySoundPreset = resolveReplySoundPreset(preset).id;
+        applied += 1;
+      }
+      draftNum("replySoundVolume", 10, 100, (v) => (cur.replySoundVolume = v));
+      draftBool("notifyOnlyWhenBackground", (v) => (cur.notifyOnlyWhenBackground = v));
+      draftNum("silentSyncIntervalMins", 0, 120, (v) => (cur.silentSyncIntervalMins = v));
+      draftBool("autoApprove", (v) => (cur.autoApprove = v));
+      draftBool("telemetryEnabled", (v) => (cur.telemetryEnabled = v));
+      draftBool("minimizeToTray", (v) => (cur.minimizeToTray = v));
+      draftBool("preventSleep", (v) => (cur.preventSleep = v));
+      draftBool("isolateSameProxyKeepAlive", (v) => (cur.isolateSameProxyKeepAlive = v));
+      draftNum("maxWarmDesktopViews", 2, 24, (v) => (cur.maxWarmDesktopViews = v));
+      draftNum("idleReclaimMins", 0, 180, (v) => (cur.idleReclaimMins = v));
+      draftBool("enableProtocolTransport", (v) => (cur.enableProtocolTransport = v));
+      const engine = str(rawSettings.translationEngine);
+      if (engine === "free" || engine === "muse_side_chat" || engine === "brain") {
+        cur.translationEngine = engine;
+        applied += 1;
+      }
+      const targetLang = str(rawSettings.translationTargetLang);
+      if (targetLang && ["zh-CN", "en", "ja", "ko", "es"].includes(targetLang)) {
+        cur.translationTargetLang = targetLang;
+        applied += 1;
+      }
+      const secondaryLang = str(rawSettings.translationSecondaryLang);
+      if (secondaryLang && ["zh-CN", "en", "ja", "ko", "es"].includes(secondaryLang)) {
+        cur.translationSecondaryLang = secondaryLang;
+        applied += 1;
+      }
+      if (applied === 0) {
+        throw new Error("tidak ada pengaturan aman yang dikenali di file ini");
+      }
+      settingsImportMessage =
+        `Impor berhasil: ${applied} pengaturan diterapkan` +
+        (ignored.length ? `; ${ignored.length} kolom sensitif diabaikan (${ignored.join(", ")})` : "") +
+        ". Ketuk Simpan agar pengaturan backend tersimpan.";
+    } catch (err) {
+      settingsImportMessage = `Impor gagal: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    rerenderPreservingScroll();
   });
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
@@ -23116,6 +23800,100 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         copyingCookies.delete(copyKey);
       }
     });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-export-cookie-uuid]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const uuid = button.dataset.exportCookieUuid;
+      if (!uuid || button.disabled) return;
+      const providerId = resolveElementProviderId(button, provider.id);
+      button.disabled = true;
+      try {
+        const res = await invoke<{ filename: string; content: string }>(
+          "export_account_cookies_text",
+          { providerId, uuid }
+        );
+        const filename =
+          typeof res?.filename === "string" && res.filename.trim()
+            ? res.filename.trim()
+            : `cookies-${providerId}.txt`;
+        downloadTextFile(filename, typeof res?.content === "string" ? res.content : "");
+        showInlineNotice(`Cookie diekspor ke ${filename}. Jaga file ini seperti kata sandi.`);
+      } catch (err) {
+        showInlineNotice(`Ekspor cookie gagal: ${String(err)}`);
+      } finally {
+        button.disabled = false;
+      }
+    });
+  });
+
+  document.querySelector("#monitor-close-btn")?.addEventListener("click", () => {
+    void closeCurrentModal();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-monitor-open-uuid]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const uuid = button.dataset.monitorOpenUuid;
+      const providerId = button.dataset.monitorOpenProvider;
+      if (!uuid || !providerId) return;
+      const ok = await callCommand("switch_account", { providerId, uuid });
+      if (!ok) return;
+      const acc = snapshot?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+      if (isMobilePlatform(state.platform)) {
+        mobileTab = "messages";
+        if (usesNativeDirectStage(acc)) {
+          await setModal({ kind: "cue-auth", providerId, uuid });
+        } else {
+          render();
+        }
+      } else if (modal.kind === "monitor") {
+        await closeCurrentModal();
+      }
+    });
+  });
+
+  document.querySelector("#shared-close-btn")?.addEventListener("click", () => {
+    sharedTextInbox = null;
+    void closeCurrentModal();
+  });
+
+  document.querySelector<HTMLSelectElement>("#shared-account-select")?.addEventListener("change", (ev) => {
+    sharedTextAccountKey = (ev.currentTarget as HTMLSelectElement).value;
+  });
+
+  document.querySelector("#shared-copy-btn")?.addEventListener("click", async (ev) => {
+    if (!sharedTextInbox) return;
+    await copyTextWithFlash(sharedTextInbox, ev.currentTarget as HTMLElement, "Tersalin");
+  });
+
+  document.querySelector("#shared-open-account-btn")?.addEventListener("click", async () => {
+    const text = sharedTextInbox;
+    if (!text) return;
+    const sep = sharedTextAccountKey.indexOf(":");
+    if (sep <= 0) return;
+    const providerId = sharedTextAccountKey.slice(0, sep);
+    const uuid = sharedTextAccountKey.slice(sep + 1);
+    await navigator.clipboard.writeText(text).catch(() => {});
+    sharedTextInbox = null;
+    const ok = await callCommand("switch_account", { providerId, uuid });
+    if (!ok) {
+      sharedTextInbox = text;
+      showInlineNotice("Akun tujuan gagal dibuka; teks tetap tersalin di papan klip.");
+      return;
+    }
+    const acc = snapshot?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+    if (isMobilePlatform(state.platform)) {
+      mobileTab = "messages";
+      if (usesNativeDirectStage(acc)) {
+        await setModal({ kind: "cue-auth", providerId, uuid });
+      } else {
+        await setModal({ kind: "none" });
+      }
+    } else {
+      await setModal({ kind: "none" });
+    }
+    showInlineNotice("Teks tersalin. Tempel di kolom pesan akun tujuan untuk mengirimnya.");
   });
 
   document.querySelectorAll<HTMLElement>("[data-reload-uuid]").forEach((btn) => {
@@ -27959,6 +28737,10 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  void listen("shared-text-received", () => {
+    void checkSharedTextInbox();
+  }).catch(() => {});
+
   void listen<ProLicenseStatusSnapshot>("pro-license-updated", (event) => {
     const prevSig = JSON.stringify(proLicenseStatus ?? null);
     const nextSig = JSON.stringify(event.payload ?? null);
@@ -28065,6 +28847,7 @@ async function bootstrap(): Promise<void> {
   }
   render();
   (window as unknown as { __maamAppMounted?: boolean }).__maamAppMounted = true;
+  void checkSharedTextInbox();
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   void (async () => {
@@ -28198,6 +28981,7 @@ async function bootstrap(): Promise<void> {
         rerenderPreservingScroll();
       }
       void maybeAutoCheckForUpdates();
+      void checkSharedTextInbox();
     }
   });
   } catch (err) {

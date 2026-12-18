@@ -23,8 +23,8 @@ function loadLanguage(): AppLanguage {
 }
 
 function titleFor(lang: AppLanguage): string {
-  if (lang === "id") return "Diehao · Manajer Akun AI";
-  if (lang === "en") return "Diehao · AI Account Manager";
+  if (lang === "id") return "Remuse-pro · Manajer Akun AI";
+  if (lang === "en") return "Remuse-pro · AI Account Manager";
   return "叠号";
 }
 

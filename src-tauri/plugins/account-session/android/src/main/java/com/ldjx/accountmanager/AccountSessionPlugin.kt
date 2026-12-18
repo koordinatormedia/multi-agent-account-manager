@@ -90,6 +90,16 @@ class SubscribeEventsArgs {
 }
 
 @InvokeArg
+class StripAccountArg {
+    var providerId: String = ""
+    var uuid: String = ""
+    var alias: String = ""
+    var avatarUrl: String? = null
+    var quotaPercent: Int? = null
+    var proxyActive: Boolean? = null
+}
+
+@InvokeArg
 class OpenSessionArgs {
     var providerId: String = ""
     var providerName: String = ""
@@ -105,6 +115,22 @@ class OpenSessionArgs {
     var viewInstanceId: Long = 0L
     var isColdStart: Boolean = false
     var desktopBridgeScript: String? = null
+    // Opsional (toolbar/dock native); payload lama tanpa field ini tetap diterima.
+    var avatarUrl: String? = null
+    var quotaPercent: Int? = null
+    var proxyActive: Boolean? = null
+    var stripAccounts: Array<StripAccountArg> = emptyArray()
+}
+
+@InvokeArg
+class SetAppPinArgs {
+    var pin: String = ""
+    var biometric: Boolean = false
+}
+
+@InvokeArg
+class ClearAppPinArgs {
+    var pin: String = ""
 }
 
 @InvokeArg
@@ -220,6 +246,12 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private val localNetPermSeq = AtomicInteger(0)
 
     override fun load(webView: WebView) {
+        AppLock.installLifecycleGuard(activity.application)
+        activity.window?.decorView?.post {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                AppLock.maybeShowLock(activity) {}
+            }
+        }
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
         backCallbackInstalled = true
@@ -329,6 +361,21 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         viewInstanceId = args.viewInstanceId,
                         isColdStart = args.isColdStart,
                         desktopBridgeScript = args.desktopBridgeScript,
+                        avatarUrl = args.avatarUrl?.trim()?.takeIf { it.isNotEmpty() },
+                        quotaPercent = args.quotaPercent?.coerceIn(0, 100),
+                        proxyActive = args.proxyActive,
+                        stripAccounts = args.stripAccounts
+                            .filter { it.uuid.isNotBlank() }
+                            .map { item ->
+                                AndroidStripAccount(
+                                    providerId = item.providerId,
+                                    uuid = item.uuid,
+                                    alias = item.alias,
+                                    avatarUrl = item.avatarUrl?.trim()?.takeIf { it.isNotEmpty() },
+                                    quotaPercent = item.quotaPercent?.coerceIn(0, 100),
+                                    proxyActive = item.proxyActive,
+                                )
+                            },
                     )
 
                     val existing = AccountSessionCoordinator.beginSession(spec)
@@ -1176,6 +1223,46 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.reject(t.message ?: AccountSessionLanguage.text("无法打开扫码界面", "Could not open the QR scanner"))
             }
         }
+    }
+
+    private fun appPinStatusObject(status: AppLock.Status): JSObject = JSObject().apply {
+        put("enabled", status.enabled)
+        put("biometric", status.biometric)
+        put("biometricAvailable", status.biometricAvailable)
+    }
+
+    @Command
+    fun appPinStatus(invoke: Invoke) {
+        invoke.resolve(appPinStatusObject(AppLock.status(activity)))
+    }
+
+    @Command
+    fun setAppPin(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(SetAppPinArgs::class.java)
+            val status = AppLock.setPin(activity, args.pin, args.biometric)
+            invoke.resolve(appPinStatusObject(status))
+        } catch (t: Throwable) {
+            invoke.reject(t.message ?: "Gagal memasang PIN.")
+        }
+    }
+
+    @Command
+    fun clearAppPin(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(ClearAppPinArgs::class.java)
+            val status = AppLock.clearPin(activity, args.pin)
+            invoke.resolve(appPinStatusObject(status))
+        } catch (t: Throwable) {
+            invoke.reject(t.message ?: "Gagal mematikan PIN.")
+        }
+    }
+
+    /** Ambil teks hasil Share (sekali ambil lalu dihapus). Kosong = tidak ada. */
+    @Command
+    fun takeSharedText(invoke: Invoke) {
+        val text = SharedTextStore.take(activity)
+        invoke.resolve(JSObject().apply { put("text", text ?: "") })
     }
 
     private fun computeSha256Hex(file: File): String {

@@ -72,6 +72,14 @@ impl SessionManager {
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
+    // Remuse-pro hanya menerima akun baru Muse / Gemini / ChatGPT (dot).
+    // Akun lama provider lain tetap terbaca; jalur restore tidak lewat sini.
+    if !matches!(
+      raw_provider.trim().to_ascii_lowercase().as_str(),
+      "muse" | "gemini" | "dot"
+    ) {
+      return Err("Provider ini tidak didukung. Hanya Muse, Gemini, dan ChatGPT.".to_string());
+    }
     let (snap_opt, _, _, _) = self
       .add_account_inner(
         app,
@@ -1629,12 +1637,14 @@ impl SessionManager {
     Ok(out)
   }
 
-  pub async fn copy_account_cookie(
+  /// Validasi akun + ambil spesifikasi cookie akun dari jalur platform yang
+  /// sama dengan copy_account_cookie. Tidak pernah me-log isi cookie.
+  async fn fetch_account_cookie_specs(
     &self,
     app: &AppHandle,
     raw_provider: &str,
     raw_uuid: &str,
-  ) -> Result<(), String> {
+  ) -> Result<(Vec<platform::ImportedCookieSpec>, AccountRecord, Url), String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey {
@@ -1645,13 +1655,16 @@ impl SessionManager {
     if !locked.conflicts.is_empty() {
       return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
     }
-    if locked.store.pending_cleanup.contains(&key)
-      || !locked.store.accounts.iter().any(|account| {
-        account.provider_id == key.provider_id && account.uuid == key.uuid
-      })
-    {
+    let account = locked
+      .store
+      .accounts
+      .iter()
+      .find(|account| account.provider_id == key.provider_id && account.uuid == key.uuid)
+      .cloned();
+    if locked.store.pending_cleanup.contains(&key) || account.is_none() {
       return Err("账号归属核对失败，未找到可用的账号".to_string());
     }
+    let account = account.expect("account checked above");
     let spec = resolve_provider(&provider_id)
       .ok_or_else(|| "未找到对应的服务配置".to_string())?;
     if !spec.info.enabled {
@@ -1660,56 +1673,30 @@ impl SessionManager {
     let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
 
     #[cfg(target_os = "macos")]
-    {
+    let specs = {
       drop(locked);
       let uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
-      let specs =
-        platform::read_macos_cookie_specs_for_hosts(app, uuid, spec.cookie_hosts()).await?;
-      if specs.is_empty() {
-        return Err("该账号暂无可复制的 Cookie，请先登录".to_string());
-      }
-      if let Ok((_, summary)) = platform::read_macos_cookies_for_url(app, uuid, url).await {
-        self.apply_cookie_expiry_summary(app, &key, summary).await;
-      }
-      let json = platform::format_exported_cookies_json(&specs, (now_ms() / 1000) as i64);
-      platform::write_cookie_clipboard(app, json).await
-    }
+      platform::read_macos_cookie_specs_for_hosts(app, uuid, spec.cookie_hosts()).await?
+    };
     #[cfg(windows)]
-    {
+    let specs = {
       let allowed_hosts = spec.cookie_hosts();
       drop(locked);
-      let specs_res = self
+      self
         .read_windows_cookie_specs_for_hosts(app, &key, allowed_hosts)
-        .await;
-      let summary_res = self.read_windows_cookies_for_url(app, &key, url).await;
-      let specs = specs_res?;
-      if specs.is_empty() {
-        return Err("该账号暂无可复制的 Cookie，请先登录".to_string());
-      }
-      if let Ok((_, summary)) = summary_res {
-        self.apply_cookie_expiry_summary(app, &key, summary).await;
-      }
-      let json = platform::format_exported_cookies_json(&specs, (now_ms() / 1000) as i64);
-      platform::write_cookie_clipboard(app, json).await
-    }
+        .await?
+    };
     #[cfg(mobile)]
-    {
+    let specs = {
       drop(locked);
       let urls = Self::collect_provider_cookie_urls(&spec)
         .into_iter()
         .map(|u| u.to_string())
         .collect::<Vec<_>>();
-      let mobile_specs = platform::mobile::export_profile_cookies(
-        app,
-        &key.uuid,
-        spec.cookie_hosts(),
-        urls,
-      )
-      .await?;
-      if mobile_specs.is_empty() {
-        return Err("该账号暂无可复制的 Cookie，请先登录".to_string());
-      }
-      let specs: Vec<platform::ImportedCookieSpec> = mobile_specs
+      let mobile_specs =
+        platform::mobile::export_profile_cookies(app, &key.uuid, spec.cookie_hosts(), urls)
+          .await?;
+      mobile_specs
         .into_iter()
         .map(|c| platform::ImportedCookieSpec {
           name: c.name,
@@ -1721,16 +1708,81 @@ impl SessionManager {
           same_site: c.same_site,
           max_age_secs: c.max_age_secs,
         })
-        .collect();
+        .collect::<Vec<_>>()
+    };
+    #[cfg(not(any(target_os = "macos", windows, mobile)))]
+    let specs: Vec<platform::ImportedCookieSpec> = {
+      drop(locked);
+      let _ = app;
+      return Err("当前平台不支持复制 Cookie".to_string());
+    };
+
+    if specs.is_empty() {
+      return Err("该账号暂无可复制的 Cookie，请先登录".to_string());
+    }
+    Ok((specs, account, url))
+  }
+
+  pub async fn copy_account_cookie(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<(), String> {
+    let (specs, account, url) = self
+      .fetch_account_cookie_specs(app, raw_provider, raw_uuid)
+      .await?;
+    let key = AccountKey {
+      provider_id: account.provider_id.clone(),
+      uuid: account.uuid.clone(),
+    };
+    #[cfg(target_os = "macos")]
+    {
+      let uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
+      if let Ok((_, summary)) = platform::read_macos_cookies_for_url(app, uuid, url).await {
+        self.apply_cookie_expiry_summary(app, &key, summary).await;
+      }
+      let json = platform::format_exported_cookies_json(&specs, (now_ms() / 1000) as i64);
+      platform::write_cookie_clipboard(app, json).await
+    }
+    #[cfg(windows)]
+    {
+      if let Ok((_, summary)) = self.read_windows_cookies_for_url(app, &key, url).await {
+        self.apply_cookie_expiry_summary(app, &key, summary).await;
+      }
+      let json = platform::format_exported_cookies_json(&specs, (now_ms() / 1000) as i64);
+      platform::write_cookie_clipboard(app, json).await
+    }
+    #[cfg(mobile)]
+    {
       let json = platform::format_exported_cookies_json(&specs, (now_ms() / 1000) as i64);
       platform::mobile::copy_profile_cookie(app, &key.uuid, url.as_str(), Some(json)).await
     }
     #[cfg(not(any(target_os = "macos", windows, mobile)))]
     {
-      drop(locked);
-      let _ = (app, url);
+      let _ = (app, specs, url);
       Err("当前平台不支持复制 Cookie".to_string())
     }
+  }
+
+  /// Ekspor cookie akun sebagai isi file Netscape cookies.txt.
+  /// Isi cookie hanya dikembalikan ke pemanggil, tidak pernah di-log.
+  pub async fn export_account_cookies_text(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<ExportAccountCookiesText, String> {
+    let (specs, account, _url) = self
+      .fetch_account_cookie_specs(app, raw_provider, raw_uuid)
+      .await?;
+    let content = format_netscape_cookies_txt(&specs, (now_ms() / 1000) as i64);
+    let filename = export_cookies_filename(
+      account.provider_id.as_str(),
+      &account.alias,
+      &account.uuid,
+    );
+    Ok(ExportAccountCookiesText { filename, content })
   }
 
   pub(super) fn invalidate_windows_protocol_cookie_cache(&self, key: &AccountKey) {
@@ -2617,5 +2669,140 @@ impl SessionManager {
     }
     self.mark_store_dirty();
     Ok(Self::snapshot_from_locked(&locked))
+  }
+}
+
+/// Hasil ekspor cookie akun: nama file aman + isi Netscape cookies.txt.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportAccountCookiesText {
+  pub filename: String,
+  pub content: String,
+}
+
+fn sanitize_cookie_field(raw: &str) -> String {
+  raw
+    .chars()
+    .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+    .collect::<String>()
+    .trim()
+    .to_string()
+}
+
+/// Format Netscape cookies.txt (tab-separated), kompatibel curl/yt-dlp.
+/// Cookie httpOnly memakai awalan `#HttpOnly_`; cookie sesi expiry 0.
+pub(super) fn format_netscape_cookies_txt(
+  specs: &[platform::ImportedCookieSpec],
+  now_secs: i64,
+) -> String {
+  let mut out = String::from(
+    "# Netscape HTTP Cookie File\n# Diekspor dari Remuse-pro. Berisi sesi login, jangan dibagikan.\n\n",
+  );
+  for spec in specs {
+    let name = sanitize_cookie_field(&spec.name);
+    if name.is_empty() {
+      continue;
+    }
+    let domain = sanitize_cookie_field(&spec.domain);
+    if domain.is_empty() {
+      continue;
+    }
+    let include_subdomains = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+    let path = {
+      let p = sanitize_cookie_field(&spec.path);
+      if p.is_empty() { "/".to_string() } else { p }
+    };
+    let secure = if spec.secure { "TRUE" } else { "FALSE" };
+    let expiry = match spec.max_age_secs {
+      Some(max_age) if max_age > 0 => now_secs.saturating_add(max_age),
+      _ => 0,
+    };
+    let value = sanitize_cookie_field(&spec.value);
+    let prefix = if spec.http_only { "#HttpOnly_" } else { "" };
+    out.push_str(&format!(
+      "{prefix}{domain}\t{include_subdomains}\t{path}\t{secure}\t{expiry}\t{name}\t{value}\n"
+    ));
+  }
+  out
+}
+
+/// Nama file ekspor yang aman: tanpa karakter path, hanya [A-Za-z0-9._-].
+pub(super) fn export_cookies_filename(provider_id: &str, alias: &str, uuid: &str) -> String {
+  let clean = |raw: &str| -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in raw.chars() {
+      if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+        out.push(c);
+        last_dash = false;
+      } else if !last_dash {
+        out.push('-');
+        last_dash = true;
+      }
+    }
+    out.trim_matches(|c| c == '-' || c == '.').to_string()
+  };
+  let provider = {
+    let p = clean(provider_id);
+    if p.is_empty() { "akun".to_string() } else { p }
+  };
+  let alias_clean: String = clean(alias).chars().take(40).collect();
+  let alias_clean = alias_clean.trim_matches(|c| c == '-' || c == '.').to_string();
+  let uuid_short: String = uuid
+    .chars()
+    .filter(|c| c.is_ascii_alphanumeric())
+    .take(8)
+    .collect();
+  if alias_clean.is_empty() {
+    format!("cookies-{provider}-{uuid_short}.txt")
+  } else {
+    format!("cookies-{provider}-{alias_clean}-{uuid_short}.txt")
+  }
+}
+
+#[cfg(test)]
+mod export_cookies_tests {
+  use super::*;
+
+  fn spec() -> platform::ImportedCookieSpec {
+    platform::ImportedCookieSpec {
+      name: "sessionKey".to_string(),
+      value: "abc123".to_string(),
+      domain: ".claude.ai".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: Some(3600),
+    }
+  }
+
+  #[test]
+  fn netscape_format_httponly_and_expiry() {
+    let text = format_netscape_cookies_txt(&[spec()], 1_700_000_000);
+    assert!(text.starts_with("# Netscape HTTP Cookie File"));
+    assert!(text.contains("#HttpOnly_.claude.ai\tTRUE\t/\tTRUE\t1700003600\tsessionKey\tabc123\n"));
+  }
+
+  #[test]
+  fn netscape_session_cookie_expiry_zero_and_field_sanitized() {
+    let mut s = spec();
+    s.http_only = false;
+    s.domain = "claude.ai".to_string();
+    s.max_age_secs = None;
+    s.value = "a\tb\nc".to_string();
+    let text = format_netscape_cookies_txt(&[s], 1_700_000_000);
+    assert!(text.contains("claude.ai\tFALSE\t/\tTRUE\t0\tsessionKey\tabc\n"));
+  }
+
+  #[test]
+  fn filename_is_path_safe() {
+    let name = export_cookies_filename("muse", "../Akun Saya/1", "12345678-abcd-ef00");
+    assert_eq!(name, "cookies-muse-Akun-Saya-1-12345678.txt");
+    assert!(!name.contains('/') && !name.contains(".."));
+    assert_eq!(
+      export_cookies_filename("gemini", "   ", "abcdef12-0000"),
+      "cookies-gemini-abcdef12.txt"
+    );
   }
 }

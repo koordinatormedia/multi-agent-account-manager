@@ -3251,6 +3251,38 @@ impl SessionManager {
     }
   }
 
+  /// Strip pindah cepat native: akun Muse/Gemini/ChatGPT (id "dot",
+  /// alias masa depan "chatgpt") plus akun aktif apa pun providernya.
+  /// proxy_active di sini hanya dari konfigurasi tersimpan (proxy_url /
+  /// proxy_pool_id), tanpa me-resolve/menyalakan bridge proxy akun lain.
+  #[cfg(mobile)]
+  pub(super) fn build_mobile_strip_accounts(
+    accounts: &[AccountRecord],
+    current: &AccountKey,
+  ) -> Vec<crate::platform::mobile::MobileStripAccount> {
+    accounts
+      .iter()
+      .filter(|account| {
+        matches!(
+          account.provider_id.as_str(),
+          "muse" | "gemini" | "dot" | "chatgpt"
+        ) || (account.provider_id == current.provider_id && account.uuid == current.uuid)
+      })
+      .map(|account| crate::platform::mobile::MobileStripAccount {
+        provider_id: account.provider_id.as_str().to_string(),
+        uuid: account.uuid.clone(),
+        alias: account.alias.clone(),
+        avatar_url: account.avatar_url.clone(),
+        quota_percent: account.quota_percent,
+        proxy_active: account
+          .proxy_url
+          .as_deref()
+          .is_some_and(|url| !url.trim().is_empty())
+          || account.proxy_pool_id.is_some(),
+      })
+      .collect()
+  }
+
   #[cfg(mobile)]
   pub(super) async fn open_mobile_session(
     self: &Arc<Self>,
@@ -3290,7 +3322,7 @@ impl SessionManager {
       uuid: account.uuid.clone(),
     };
 
-    let (spec, target_entry_url, resolved_mobile_proxy, desktop_bridge_script) = {
+    let (spec, target_entry_url, resolved_mobile_proxy, desktop_bridge_script, strip_accounts) = {
       let mut locked = self.inner.lock().await;
       if self.current_seq.load(Ordering::SeqCst) != expected_seq {
         return Ok(Self::snapshot_from_locked(&locked));
@@ -3310,6 +3342,7 @@ impl SessionManager {
         .pending_open_urls
         .remove(&key)
         .unwrap_or_else(|| spec.info.entry_url.clone());
+      let strip_accounts = Self::build_mobile_strip_accounts(&locked.store.accounts, &key);
       locked.active_slot = Some(ActiveSessionSlot {
         account_key: key,
         view_instance_id,
@@ -3322,13 +3355,20 @@ impl SessionManager {
       } else {
         Some(crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&remote_hosts))
       };
-      (spec, target_entry_url, resolved_mobile_proxy, desktop_bridge_script)
+      (
+        spec,
+        target_entry_url,
+        resolved_mobile_proxy,
+        desktop_bridge_script,
+        strip_accounts,
+      )
     };
 
     let timezone_init_script = Self::build_mobile_session_init_script(
       account.timezone.as_deref(),
       self.auto_approve.load(Ordering::SeqCst),
     );
+    let proxy_active = resolved_mobile_proxy.is_some();
     let payload = crate::platform::mobile::OpenMobileAccountPayload {
       provider_id: account.provider_id.as_str().to_string(),
       provider_name: spec.info.short_name,
@@ -3341,6 +3381,10 @@ impl SessionManager {
       timezone: account.timezone.clone(),
       timezone_init_script,
       desktop_bridge_script,
+      avatar_url: account.avatar_url.clone(),
+      quota_percent: account.quota_percent,
+      proxy_active,
+      strip_accounts,
       switch_seq: expected_seq,
       view_instance_id,
       is_cold_start,
@@ -3847,6 +3891,34 @@ impl SessionManager {
             view_instance_id,
           )
           .await;
+      }
+      MobileSessionEvent::SwitchAccountRequested {
+        provider_id,
+        uuid,
+        from_provider_id: _,
+        from_uuid: _,
+        switch_seq: _,
+        view_instance_id: _,
+      } => {
+        let Some(pid) = ProviderId::parse(&provider_id) else {
+          return;
+        };
+        let Some(norm_uuid) = normalize_uuid(&uuid) else {
+          return;
+        };
+        let _ = self
+          .switch_account_internal(
+            app,
+            AccountKey {
+              provider_id: pid,
+              uuid: norm_uuid,
+            },
+            false,
+          )
+          .await;
+      }
+      MobileSessionEvent::SharedTextReceived {} => {
+        let _ = app.emit("shared-text-received", serde_json::json!({}));
       }
       MobileSessionEvent::DesktopActionRequested {
         switch_seq,

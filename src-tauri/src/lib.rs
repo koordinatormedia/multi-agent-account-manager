@@ -31,8 +31,8 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  CachedMediaPayload, ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager,
-  APP_TITLE,
+  CachedMediaPayload, ExportAccountCookiesText, ImportSyncBundleResponse, ManagerSnapshot,
+  ScanQrResult, SessionManager, APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
@@ -147,6 +147,102 @@ async fn copy_account_cookie(
     return Err("仅账号管理页可以复制 Cookie".to_string());
   }
   mgr.copy_account_cookie(&app, &provider_id, &uuid).await
+}
+
+/// Ekspor cookie akun sebagai isi Netscape cookies.txt { filename, content }.
+/// Hanya halaman manager; isi cookie tidak pernah di-log.
+#[tauri::command]
+async fn export_account_cookies_text(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<ExportAccountCookiesText, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导出 Cookie".to_string());
+  }
+  mgr.export_account_cookies_text(&app, &provider_id, &uuid).await
+}
+
+/// Status PIN aplikasi { hasPin }. Nama utama frontend:
+/// "plugin:account-session|app_pin_status"; perintah polos ini cadangan
+/// setara (juga satu-satunya jalur di desktop: selalu hasPin=false).
+#[tauri::command]
+async fn app_pin_status(app: AppHandle) -> Result<serde_json::Value, String> {
+  #[cfg(mobile)]
+  {
+    let status = platform::mobile::app_pin_status(&app).await?;
+    Ok(serde_json::json!({
+      "hasPin": status.has_pin,
+      "biometric": status.biometric,
+      "biometricAvailable": status.biometric_available,
+    }))
+  }
+  #[cfg(not(mobile))]
+  {
+    let _ = app;
+    Ok(serde_json::json!({
+      "hasPin": false,
+      "biometric": false,
+      "biometricAvailable": false,
+    }))
+  }
+}
+
+#[tauri::command]
+async fn set_app_pin(
+  app: AppHandle,
+  pin: String,
+  biometric: Option<bool>,
+) -> Result<serde_json::Value, String> {
+  #[cfg(mobile)]
+  {
+    let status = platform::mobile::set_app_pin(&app, &pin, biometric.unwrap_or(false)).await?;
+    Ok(serde_json::json!({
+      "hasPin": status.has_pin,
+      "biometric": status.biometric,
+      "biometricAvailable": status.biometric_available,
+    }))
+  }
+  #[cfg(not(mobile))]
+  {
+    let _ = (app, pin, biometric);
+    Err("PIN aplikasi hanya tersedia di Android/iOS".to_string())
+  }
+}
+
+#[tauri::command]
+async fn clear_app_pin(app: AppHandle, pin: String) -> Result<serde_json::Value, String> {
+  #[cfg(mobile)]
+  {
+    let status = platform::mobile::clear_app_pin(&app, &pin).await?;
+    Ok(serde_json::json!({
+      "hasPin": status.has_pin,
+      "biometric": status.biometric,
+      "biometricAvailable": status.biometric_available,
+    }))
+  }
+  #[cfg(not(mobile))]
+  {
+    let _ = (app, pin);
+    Err("PIN aplikasi hanya tersedia di Android/iOS".to_string())
+  }
+}
+
+/// Teks Share yang menunggu (sekali ambil): `{ text: string | null }`.
+#[tauri::command]
+async fn take_shared_text(app: AppHandle) -> Result<serde_json::Value, String> {
+  #[cfg(mobile)]
+  {
+    let text = platform::mobile::take_shared_text(&app).await?;
+    Ok(serde_json::json!({ "text": text }))
+  }
+  #[cfg(not(mobile))]
+  {
+    let _ = app;
+    Ok(serde_json::json!({ "text": null }))
+  }
 }
 
 #[tauri::command]
@@ -3430,6 +3526,11 @@ pub fn run() {
       test_proxy_pool,
       check_accounts_proxy_health,
       copy_account_cookie,
+      export_account_cookies_text,
+      app_pin_status,
+      set_app_pin,
+      clear_app_pin,
+      take_shared_text,
       import_account_cookies,
       start_cue_browser_login,
       import_cue_token_or_cookies,

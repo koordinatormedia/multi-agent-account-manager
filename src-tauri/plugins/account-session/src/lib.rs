@@ -32,6 +32,34 @@ pub struct OpenMobileAccountPayload {
   pub is_cold_start: bool,
   #[serde(default)]
   pub desktop_bridge_script: Option<String>,
+  /// Avatar akun aktif untuk bar native (opsional, klien lama mengabaikan).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub avatar_url: Option<String>,
+  /// Persen kuota akun aktif 0-100 bila diketahui.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub quota_percent: Option<u8>,
+  /// True bila sesi ini memakai proxy per akun.
+  #[serde(default)]
+  pub proxy_active: bool,
+  /// Akun Muse/Gemini/ChatGPT (+ akun aktif) untuk strip pindah cepat native.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub strip_accounts: Vec<MobileStripAccount>,
+}
+
+/// Satu entri strip avatar pindah cepat di bar native mobile.
+#[cfg(mobile)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileStripAccount {
+  pub provider_id: String,
+  pub uuid: String,
+  pub alias: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub avatar_url: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub quota_percent: Option<u8>,
+  #[serde(default)]
+  pub proxy_active: bool,
 }
 
 #[cfg(mobile)]
@@ -124,6 +152,21 @@ pub enum MobileSessionEvent {
     raw_json: String,
     approved_by_user: bool,
   },
+  #[serde(rename_all = "camelCase")]
+  SwitchAccountRequested {
+    provider_id: String,
+    uuid: String,
+    #[serde(default)]
+    from_provider_id: Option<String>,
+    #[serde(default)]
+    from_uuid: Option<String>,
+    #[serde(default)]
+    switch_seq: u64,
+    #[serde(default)]
+    view_instance_id: u64,
+  },
+  #[serde(rename_all = "camelCase")]
+  SharedTextReceived {},
 }
 
 #[cfg(mobile)]
@@ -145,6 +188,12 @@ pub struct AndroidInstallApkResponse {
 #[cfg(mobile)]
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
   Builder::new("account-session")
+    .invoke_handler(tauri::generate_handler![
+      commands::set_app_pin,
+      commands::clear_app_pin,
+      commands::app_pin_status,
+      commands::take_shared_text,
+    ])
     .setup(|app, api| {
       #[cfg(target_os = "android")]
       let handle =
@@ -588,4 +637,163 @@ pub async fn download_and_install_apk(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Status PIN aplikasi dari sisi native.
+/// Kontrak frontend: `{ hasPin, biometric, biometricAvailable }`
+/// (native Android mengirim `enabled` untuk hasPin).
+#[cfg(mobile)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPinStatus {
+  pub has_pin: bool,
+  #[serde(default)]
+  pub biometric: bool,
+  #[serde(default)]
+  pub biometric_available: bool,
+}
+
+#[cfg(mobile)]
+fn parse_app_pin_status(value: &serde_json::Value, fallback: bool) -> AppPinStatus {
+  let (has_pin, biometric, biometric_available) = match value {
+    serde_json::Value::Bool(b) => (*b, false, false),
+    serde_json::Value::Object(map) => (
+      ["hasPin", "enabled", "isSet", "set"]
+        .iter()
+        .find_map(|key| map.get(*key).and_then(serde_json::Value::as_bool))
+        .unwrap_or(fallback),
+      map
+        .get("biometric")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false),
+      map
+        .get("biometricAvailable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false),
+    ),
+    _ => (fallback, false, false),
+  };
+  AppPinStatus {
+    has_pin,
+    biometric,
+    biometric_available,
+  }
+}
+
+#[cfg(mobile)]
+fn validate_app_pin(pin: &str) -> Result<(), String> {
+  if !(4..=12).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_digit()) {
+    return Err("PIN harus 4-12 digit angka".to_string());
+  }
+  Ok(())
+}
+
+/// Pasang/ganti PIN aplikasi.
+/// Meneruskan ke perintah native `setAppPin { pin, biometric }`.
+#[cfg(mobile)]
+pub async fn set_app_pin<R: Runtime>(
+  app: &AppHandle<R>,
+  pin: &str,
+  biometric: bool,
+) -> Result<AppPinStatus, String> {
+  validate_app_pin(pin)?;
+  let bridge = app.state::<MobileSessionBridge<R>>();
+  let resp: serde_json::Value = bridge
+    .0
+    .run_mobile_plugin_async(
+      "setAppPin",
+      serde_json::json!({ "pin": pin, "biometric": biometric }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(parse_app_pin_status(&resp, true))
+}
+
+/// Hapus PIN aplikasi (wajib PIN saat ini).
+/// Meneruskan ke perintah native `clearAppPin { pin }`.
+#[cfg(mobile)]
+pub async fn clear_app_pin<R: Runtime>(
+  app: &AppHandle<R>,
+  pin: &str,
+) -> Result<AppPinStatus, String> {
+  let bridge = app.state::<MobileSessionBridge<R>>();
+  let resp: serde_json::Value = bridge
+    .0
+    .run_mobile_plugin_async("clearAppPin", serde_json::json!({ "pin": pin }))
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(parse_app_pin_status(&resp, false))
+}
+
+/// Status PIN aplikasi. Meneruskan ke perintah native `appPinStatus {}`.
+#[cfg(mobile)]
+pub async fn app_pin_status<R: Runtime>(app: &AppHandle<R>) -> Result<AppPinStatus, String> {
+  let bridge = app.state::<MobileSessionBridge<R>>();
+  let resp: serde_json::Value = bridge
+    .0
+    .run_mobile_plugin_async("appPinStatus", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(parse_app_pin_status(&resp, false))
+}
+
+/// Ambil teks hasil Share yang menunggu (sekali ambil, lalu kosong di native).
+/// Meneruskan ke perintah native `takeSharedText {}`; menerima balasan
+/// `string | { text: string | null } | null`.
+#[cfg(mobile)]
+pub async fn take_shared_text<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, String> {
+  let bridge = app.state::<MobileSessionBridge<R>>();
+  let resp: serde_json::Value = bridge
+    .0
+    .run_mobile_plugin_async("takeSharedText", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())?;
+  let text = match &resp {
+    serde_json::Value::String(t) => Some(t.clone()),
+    serde_json::Value::Object(map) => map
+      .get("text")
+      .and_then(serde_json::Value::as_str)
+      .map(str::to_string),
+    _ => None,
+  };
+  Ok(text.filter(|t| !t.trim().is_empty()))
+}
+
+/// Perintah plugin untuk frontend:
+/// `invoke("plugin:account-session|set_app_pin", { pin, biometric })` dst.
+#[cfg(mobile)]
+mod commands {
+  use super::AppPinStatus;
+  use tauri::{AppHandle, Runtime};
+
+  #[tauri::command]
+  pub async fn set_app_pin<R: Runtime>(
+    app: AppHandle<R>,
+    pin: String,
+    biometric: Option<bool>,
+  ) -> Result<AppPinStatus, String> {
+    super::set_app_pin(&app, &pin, biometric.unwrap_or(false)).await
+  }
+
+  #[tauri::command]
+  pub async fn clear_app_pin<R: Runtime>(
+    app: AppHandle<R>,
+    pin: String,
+  ) -> Result<AppPinStatus, String> {
+    super::clear_app_pin(&app, &pin).await
+  }
+
+  #[tauri::command]
+  pub async fn app_pin_status<R: Runtime>(app: AppHandle<R>) -> Result<AppPinStatus, String> {
+    super::app_pin_status(&app).await
+  }
+
+  /// Balasan frontend: `{ text: string | null }`.
+  #[tauri::command]
+  pub async fn take_shared_text<R: Runtime>(
+    app: AppHandle<R>,
+  ) -> Result<serde_json::Value, String> {
+    let text = super::take_shared_text(&app).await?;
+    Ok(serde_json::json!({ "text": text }))
+  }
 }

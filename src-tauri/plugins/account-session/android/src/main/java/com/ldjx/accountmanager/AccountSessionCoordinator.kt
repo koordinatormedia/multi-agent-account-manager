@@ -7,6 +7,16 @@ import app.tauri.plugin.JSObject
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicLong
 
+/** Satu akun pada dock/pemilih akun native. Semua field selain identitas opsional. */
+data class AndroidStripAccount(
+    val providerId: String,
+    val uuid: String,
+    val alias: String,
+    val avatarUrl: String? = null,
+    val quotaPercent: Int? = null,
+    val proxyActive: Boolean? = null,
+)
+
 data class AndroidAccountSessionSpec(
     val providerId: String,
     val providerName: String,
@@ -22,6 +32,11 @@ data class AndroidAccountSessionSpec(
     val viewInstanceId: Long,
     val isColdStart: Boolean,
     val desktopBridgeScript: String? = null,
+    // Field opsional untuk toolbar/dock native; payload lama tanpa field ini tetap jalan.
+    val avatarUrl: String? = null,
+    val quotaPercent: Int? = null,
+    val proxyActive: Boolean? = null,
+    val stripAccounts: List<AndroidStripAccount> = emptyList(),
 )
 
 object AccountSessionCoordinator {
@@ -383,6 +398,39 @@ object AccountSessionCoordinator {
             put("viewInstanceId", spec.viewInstanceId)
         }
         ch.send(obj)
+    }
+
+    /**
+     * Minta frontend memindah sesi ke akun lain (ketukan dock/pemilih akun).
+     * Mengembalikan false bila kanal event belum terhubung, supaya UI native
+     * bisa jujur menampilkan batasnya alih-alih pura-pura berhasil.
+     */
+    fun emitSwitchAccountRequested(spec: AndroidAccountSessionSpec, target: AndroidStripAccount): Boolean {
+        val ch = synchronized(lock) {
+            if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return false
+            eventChannel
+        } ?: return false
+        return runCatching {
+            ch.send(
+                JSObject().apply {
+                    put("kind", "switchAccountRequested")
+                    put("providerId", target.providerId)
+                    put("uuid", target.uuid)
+                    put("fromProviderId", spec.providerId)
+                    put("fromUuid", spec.uuid)
+                    put("switchSeq", spec.switchSeq)
+                    put("viewInstanceId", spec.viewInstanceId)
+                },
+            )
+        }.isSuccess
+    }
+
+    /** Beri tahu frontend ada teks Share baru; isinya diambil via takeSharedText. */
+    fun emitSharedTextReceived(): Boolean {
+        val ch = synchronized(lock) { eventChannel } ?: return false
+        return runCatching {
+            ch.send(JSObject().apply { put("kind", "sharedTextReceived") })
+        }.isSuccess
     }
 
     fun emitDesktopActionRequested(

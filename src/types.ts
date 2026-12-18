@@ -995,3 +995,24 @@ export interface DiagnosticSubmitResult {
   byteSize: number;
   message: string;
 }
+
+/** Hasil invoke "export_account_cookies_text" { providerId, uuid }. */
+export interface ExportAccountCookiesTextResult {
+  /** Nama file aman (tanpa karakter path), mis. cookies-muse-Akun-12345678.txt */
+  filename: string;
+  /** Isi file Netscape cookies.txt. Berisi sesi login — jangan di-log/dibagikan. */
+  content: string;
+}
+
+/**
+ * Status PIN aplikasi.
+ * invoke("plugin:account-session|app_pin_status") /
+ * set_app_pin { pin, biometric? } / clear_app_pin { pin } —
+ * cadangan nama polos "app_pin_status" dst. juga terdaftar.
+ * take_shared_text -> { text: string | null } (sekali ambil).
+ */
+export interface AppPinStatus {
+  hasPin: boolean;
+  biometric: boolean;
+  biometricAvailable: boolean;
+}
