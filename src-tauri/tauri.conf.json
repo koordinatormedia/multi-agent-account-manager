@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "叠号",
+  "productName": "Diehao ID",
   "version": "0.9.4",
-  "identifier": "com.ldjx.accountmanager",
+  "identifier": "id.koordinatormedia.diehao",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
