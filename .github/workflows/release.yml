@@ -8,7 +8,7 @@ on:
       android_variant:
         description: Android build type
         type: choice
-        options: [release, debug]
+        options: [release, debug, test]
         default: release
         required: true
       publish_release:
@@ -242,7 +242,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1Diehao\2',
+                  r'\1Remuse-pro\2',
                   txt,
               )
           en_strings.write_text(txt, encoding="utf-8")
@@ -279,7 +279,7 @@ jobs:
               )
           p.write_text(txt, encoding="utf-8")
           PY
-      - name: Build test APK
+      - name: Build debug APK
         if: env.APK_VARIANT == 'debug'
         env:
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
@@ -302,7 +302,7 @@ jobs:
           : "${debug_apk:?Missing debug APK}"
           cp "$debug_apk" "$RUNNER_TEMP/account-manager-debug.apk"
       - name: Build release APK
-        if: env.APK_VARIANT == 'release'
+        if: env.APK_VARIANT == 'release' || env.APK_VARIANT == 'test'
         env:
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
@@ -345,6 +345,31 @@ jobs:
             --v3-signing-enabled true \
             --out "$RUNNER_TEMP/account-manager-release.apk" \
             "$aligned"
+      - name: Sign test APK with throwaway debug key
+        if: env.APK_VARIANT == 'test'
+        run: |
+          umask 077
+          keystore="$RUNNER_TEMP/android-test.keystore"
+          aligned="$RUNNER_TEMP/account-manager-aligned.apk"
+          trap 'rm -f "$keystore" "$aligned"' EXIT
+          keytool -genkeypair -v \
+            -keystore "$keystore" \
+            -storepass android -keypass android \
+            -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
+          : "${unsigned:?Missing unsigned APK}"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+            --ks "$keystore" --ks-key-alias androiddebugkey \
+            --ks-pass pass:android --key-pass pass:android \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$RUNNER_TEMP/account-manager-test.apk" \
+            "$aligned"
+          ls -lh "$RUNNER_TEMP/account-manager-test.apk"
       - name: Verify APK signature
         run: |
           apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
