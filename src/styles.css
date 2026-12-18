@@ -15414,3 +15414,109 @@ body.wx-split-dragging {
   gap: 8px;
   font-size: 12px;
 }
+
+/* === Paket tampilan Android (fork koordinatormedia): ringkasan kuota ala
+   NexoraTalk di atas Liquid Glass ldjx7. Hanya .wx-mobile, desktop utuh. === */
+.wx-mobile .mob-quota-summary {
+  margin: 2px 12px 10px;
+  padding: 12px;
+  border-radius: 18px;
+  border: 1px solid var(--glass-border);
+  background: var(--lg-mob-card-bg);
+  box-shadow: var(--lg-mob-card-shadow);
+}
+.wx-mobile .mob-quota-stats {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+}
+.wx-mobile .mob-quota-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 52px;
+  padding: 8px 10px;
+  border-radius: 14px;
+  background: var(--lg-item-bg, rgba(127, 127, 127, 0.08));
+}
+.wx-mobile .mob-quota-stat.is-ready .mob-quota-stat-num { color: #07a653; }
+:root[data-theme="dark"] .wx-mobile .mob-quota-stat.is-ready .mob-quota-stat-num { color: #34d399; }
+.wx-mobile .mob-quota-stat-num {
+  font-size: 20px;
+  font-weight: 750;
+  line-height: 1.1;
+  color: var(--text-main);
+  font-variant-numeric: tabular-nums;
+}
+.wx-mobile .mob-quota-best-name {
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wx-mobile .mob-quota-stat-label {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--text-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wx-mobile .mob-quota-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.wx-mobile .mob-quota-action {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 8px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-surface);
+  color: var(--text-main);
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.wx-mobile .mob-quota-action.primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+.wx-mobile .mob-quota-action:active { transform: scale(0.98); }
+
+/* Kartu akun mobile: bar kuota lebih terbaca, font tidak kebesaran */
+.wx-mobile .wx-quota-bar { width: 64px; height: 6px; }
+.wx-mobile .wx-quota-text { font-size: 11.5px; font-weight: 560; }
+.wx-mobile .wx-quota-reset { font-size: 11px; }
+.wx-mobile .account-alias { font-size: 14px; }
+.wx-mobile .quota-plan-label,
+.wx-mobile .quota-val { font-size: 12px; font-variant-numeric: tabular-nums; }
+.wx-mobile .quota-extra-pill { font-size: 10.5px; }
+
+/* Nav kapsul: label aktif kontras, target sentuh cukup */
+.wx-mobile .mobile-nav-item { min-height: 48px; }
+.wx-mobile .mobile-nav-item.active .mobile-nav-label { font-weight: 750; }
+.wx-mobile .mob-quota-stat.is-best .mob-quota-stat-label {
+  white-space: normal;
+}
+.wx-mobile .account-alias { min-width: 84px; }
+.wx-mobile .account-row .reorder-stack { display: none; }
+.wx-mobile .account-alias-row .proxy-badge,
+.wx-mobile .account-alias-row .proxy-pill,
+.wx-mobile .account-alias-row .quota-warning-badge,
+.wx-mobile .account-alias-row .auth-status-badge {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+.wx-mobile .mob-quota-action { white-space: nowrap; }
+.wx-mobile .account-alias-row { flex-wrap: wrap; row-gap: 3px; }
+.wx-mobile .account-header { align-items: flex-start; }
+.wx-mobile .wx-mob-chat-row .wx-brand-tag { max-width: 118px; }

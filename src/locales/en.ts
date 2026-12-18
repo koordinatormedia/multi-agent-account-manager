@@ -1795,4 +1795,5 @@ export const english = {
   "暖橙": "Warm Orange",
   "霓虹粉": "Neon Pink",
   "极简灰": "Minimal Gray",
+  "额度最多": "Most quota",
 } as const;

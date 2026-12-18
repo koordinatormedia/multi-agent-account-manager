@@ -1,22 +1,36 @@
 import { english } from "./locales/en";
+import { backendIndonesian, indonesian } from "./locales/id";
 
-export type AppLanguage = "zh-CN" | "en";
+export type AppLanguage = "zh-CN" | "en" | "id";
 
 const LANGUAGE_STORAGE_KEY = "maam_language";
-const translations: Readonly<Record<string, string>> = english;
+const translations: Readonly<
+  Record<AppLanguage, Readonly<Record<string, string>>>
+> = {
+  "zh-CN": {},
+  en: english,
+  id: indonesian,
+};
 
 function loadLanguage(): AppLanguage {
   try {
     const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
-    if (saved === "zh-CN" || saved === "en") return saved;
+    if (saved === "zh-CN" || saved === "en" || saved === "id") return saved;
   } catch {
   }
-  return /^zh(?:-|$)/i.test(navigator.language) ? "zh-CN" : "en";
+  // Fork koordinatormedia: Bahasa Indonesia jadi bahasa bawaan.
+  return "id";
+}
+
+function titleFor(lang: AppLanguage): string {
+  if (lang === "id") return "Diehao · Manajer Akun AI";
+  if (lang === "en") return "Diehao · AI Account Manager";
+  return "叠号";
 }
 
 let language = loadLanguage();
 document.documentElement.lang = language;
-document.title = language === "en" ? "Diehao · AI Account Manager" : "叠号";
+document.title = titleFor(language);
 
 export function getLanguage(): AppLanguage {
   return language;
@@ -25,7 +39,7 @@ export function getLanguage(): AppLanguage {
 export function setLanguage(next: AppLanguage): void {
   language = next;
   document.documentElement.lang = next;
-  document.title = next === "en" ? "Diehao · AI Account Manager" : "叠号";
+  document.title = titleFor(next);
   try {
     localStorage.setItem(LANGUAGE_STORAGE_KEY, next);
   } catch {
@@ -51,12 +65,14 @@ function interpolate(message: string, values: MessageValue[]): string {
 }
 
 export function t(source: string, ...values: MessageValue[]): string {
-  const message = language === "en" && Object.hasOwn(translations, source) ? translations[source] : source;
+  const dict = translations[language];
+  const message = Object.hasOwn(dict, source) ? dict[source] : source;
   return interpolate(message, values);
 }
 
 export function tHtml(source: string, ...values: MessageValue[]): string {
-  const message = language === "en" && Object.hasOwn(translations, source) ? escapeHtml(translations[source]) : source;
+  const dict = translations[language];
+  const message = Object.hasOwn(dict, source) ? escapeHtml(dict[source]) : source;
   return interpolate(message, values);
 }
 
@@ -515,13 +531,59 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^已将\s*(\d+)\s*个账号切回网页端模式$/, (_, n) => `Switched ${n} accounts back to web view mode`],
 ];
 
+const BACKEND_PATTERN_RULES_ID: ReadonlyArray<
+  readonly [RegExp, (...args: string[]) => string]
+> = [
+  [/^(.+?)\s*·\s*每日$/, (_, p) => `${tBackend(p)} · Harian`],
+  [/^(.+?)\s*·\s*每月$/, (_, p) => `${tBackend(p)} · Bulanan`],
+  [/^(?:已使用|已用)\s*(\d+(?:\.\d+)?)%$/, (_, pct) => `Terpakai ${pct}%`],
+  [/^已用\s*(.+?)\s*\/\s*(.+)$/, (_, u, total) => `Terpakai ${u} / ${total}`],
+  [/^(\d+(?:\.\d+)?)%（剩余\s*(.+?)）$/, (_, pct, rem) => `${pct}% (sisa ${rem})`],
+  [/^剩余\s*(\d+(?:\.\d+)?)%$/, (_, pct) => `Sisa ${pct}%`],
+  [/^剩余(?:额度)?\s*(.+)$/, (_, rem) => `Sisa ${rem}`],
+  [/^余\s*(.+?)\s*积分$/, (_, rem) => `Sisa ${rem} kredit`],
+  [/^余\s*(.+)$/, (_, rem) => `Sisa ${rem}`],
+  [/^(.+?)\s*积分$/, (_, n) => `${n} kredit`],
+  [/^Credits 余额\s*(.+)$/, (_, bal) => `Kredit: ${bal}`],
+  [/^当前\s*(.+?)\s*\/\s*(.+)$/, (_, cur, max) => `${cur} / ${max}`],
+  [/^今天\s*(.+?)\s*重置$/, (_, tm) => `Reset hari ini ${tm}`],
+  [/^明天\s*(.+?)\s*重置$/, (_, tm) => `Reset besok ${tm}`],
+  [/^(?:将在\s*)?(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*([0-9:]+))?\s*重置$/, (_, y, m, d, tm) => (tm ? `Reset ${y}-${m}-${d} ${tm}` : `Reset ${y}-${m}-${d}`)],
+  [/^(?:将在\s*)?(\d{1,2})月(\d{1,2})日(?:\s*([0-9:]+))?\s*重置$/, (_, m, d, tm) => (tm ? `Reset ${d}/${m} ${tm}` : `Reset ${d}/${m}`)],
+  [/^(?:每周限额将在|周限额重置时间[:：]?|将在)\s*(.+?)\s*重置$/, (_, val) => `Reset ${tBackend(val)}`],
+  [/^(?:每周限额将在|周限额重置时间[:：]?|将在)\s*(.+)$/, (_, val) => `Reset ${tBackend(val)}`],
+  [/^约\s*(\d+)\s*天后重置$/, (_, d) => `Reset ±${d} hari lagi`],
+  [/^约\s*(\d+)\s*小时\s*(\d+)\s*分\s*后重置$/, (_, h, m) => `Reset ±${h} jam ${m} mnt lagi`],
+  [/^约\s*(\d+)\s*小时后重置$/, (_, h) => `Reset ±${h} jam lagi`],
+  [/^约\s*(\d+)\s*分钟后重置$/, (_, m) => `Reset ±${m} mnt lagi`],
+  [/^(.+?)\s*重置$/, (_, tm) => `Reset ${tBackend(tm)}`],
+  [/^周期[:：]\s*(.+)$/, (_, period) => `Periode: ${tBackend(period)}`],
+  [/^有效期至\s*(.+)$/, (_, d) => `Berlaku sampai ${d}`],
+  [/^(.+?)额度$/, (_, name) => `Kuota ${tBackend(name)}`],
+  [/^(.+?)（HTTP\s*(\d+)）$/, (_, msg, code) => `${tBackend(msg)} (HTTP ${code})`],
+  [/^(.+?)\s*\(HTTP\s*(\d+)\)$/, (_, msg, code) => `${tBackend(msg)} (HTTP ${code})`],
+];
+
 export function tBackend(source: string): string {
-  if (language !== "en" || !source || !CJK_RE.test(source)) {
+  if (language === "zh-CN" || !source || !CJK_RE.test(source)) {
     return source;
   }
   const trimmed = source.trim();
-  if (Object.hasOwn(translations, trimmed)) {
-    return translations[trimmed];
+  const dict = translations[language];
+  if (Object.hasOwn(dict, trimmed)) {
+    return dict[trimmed];
+  }
+  if (language === "id") {
+    if (Object.hasOwn(backendIndonesian, trimmed)) {
+      return backendIndonesian[trimmed];
+    }
+    for (const [re, formatter] of BACKEND_PATTERN_RULES_ID) {
+      const match = trimmed.match(re);
+      if (match) {
+        return formatter(...match);
+      }
+    }
+    return source;
   }
   if (Object.hasOwn(BACKEND_EXACT_EN, trimmed)) {
     return BACKEND_EXACT_EN[trimmed];

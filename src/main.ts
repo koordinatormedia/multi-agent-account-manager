@@ -8618,6 +8618,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <label class="setting-row" for="modal-language-select">
         <span class="setting-label">${tHtml("界面语言")}</span>
         <select id="modal-language-select" class="modal-input setting-select">
+          <option value="id" lang="id" ${getLanguage() === "id" ? "selected" : ""}>Bahasa Indonesia</option>
           <option value="zh-CN" lang="zh-CN" ${getLanguage() === "zh-CN" ? "selected" : ""}>简体中文</option>
           <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
         </select>
@@ -12398,6 +12399,55 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   `;
 }
 
+function renderMobileQuotaSummary(state: ManagerSnapshot): string {
+  const accounts = state.accounts;
+  if (accounts.length === 0) return "";
+  const ranked = [...accounts]
+    .filter((a) => scoreAccountAvailability(a, findAccountPageError(state, a)).available)
+    .sort((a, b) => compareAccountAvailability(a, b, state));
+  const readyCount = ranked.length;
+  const best = ranked[0];
+  const bestProvider = best
+    ? state.providers.find((p) => p.id === best.providerId)
+    : undefined;
+  const bestQuota = best
+    ? buildSidebarQuotaSummary(
+        best,
+        resolveAccountPresence(state, best),
+        resolveQuotaState(best)
+      )
+    : null;
+  const bestProviderCount = best
+    ? accounts.filter((a) => a.providerId === best.providerId).length
+    : 0;
+  return `
+    <div class="mob-quota-summary" aria-label="${tHtml("总览")}">
+      <div class="mob-quota-stats">
+        <div class="mob-quota-stat">
+          <span class="mob-quota-stat-num">${accounts.length}</span>
+          <span class="mob-quota-stat-label">${tHtml("总账号")}</span>
+        </div>
+        <div class="mob-quota-stat is-ready">
+          <span class="mob-quota-stat-num">${readyCount}</span>
+          <span class="mob-quota-stat-label">${tHtml("可用账号")}</span>
+        </div>
+        <div class="mob-quota-stat is-best">
+          <span class="mob-quota-stat-num mob-quota-best-name">${best ? escapeHtml(localizeAccountAlias(best.alias)) : "—"}</span>
+          <span class="mob-quota-stat-label">${tHtml("额度最多")}${bestProvider ? ` · ${escapeHtml(localizeProviderShortName(bestProvider))}` : ""}${bestQuota ? ` · ${escapeHtml(bestQuota.wideText)}` : ""}</span>
+        </div>
+      </div>
+      ${
+        best
+          ? `<div class="mob-quota-actions">
+              <button class="mob-quota-action primary" data-smart-switch-provider="${escapeHtml(best.providerId)}" type="button">${ICON_BOLT}<span>${tHtml("智能切号")}</span></button>
+              ${bestProviderCount > 1 ? `<button class="mob-quota-action" data-mobile-sort-quota-provider="${escapeHtml(best.providerId)}" type="button">${ICON_SORT}<span>${tHtml("额度排序")}</span></button>` : ""}
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 function renderMobileContactsTab(state: ManagerSnapshot): string {
   const conflictsHtml = renderConflictsHtml(state);
   const query = mobileContactQuery.trim().toLowerCase();
@@ -12603,6 +12653,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     </div>
     ${conflictsHtml}
     <div class="mobile-im-scroll">
+      ${renderMobileQuotaSummary(state)}
       <div class="qq-group-list">
         ${groupsHtml}
         ${providerSectionsHtml}
@@ -19422,7 +19473,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           {
             label: t("全体成员"),
             sub: t("向全部有效成员转发"),
-            insert: getLanguage() === "en" ? "all" : "全体成员",
+            insert: getLanguage() === "zh-CN" ? "全体成员" : "all",
           },
           ...groupByMemberCategory(
             state,
@@ -19831,7 +19882,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
-    if (value !== "zh-CN" && value !== "en") return;
+    if (value !== "zh-CN" && value !== "en" && value !== "id") return;
     setLanguage(value);
     void syncNativeLanguage();
     rerenderPreservingScroll();
@@ -21953,9 +22004,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelector("#sort-quota-btn")?.addEventListener("click", async () => {
+  const handleSortQuotaProvider = async (targetPid: ProviderId) => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
-    const candidates = state.accounts.filter((a) => a.providerId === provider.id);
+    const candidates = state.accounts.filter((a) => a.providerId === targetPid);
     if (candidates.length <= 1) return;
     const sorted = [...candidates].sort((a, b) => compareAccountAvailability(a, b, state));
     const orderedUuids = sorted.map((a) => a.uuid);
@@ -21971,10 +22022,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return;
     }
     await callCommand("reorder_accounts", {
-      providerId: provider.id,
+      providerId: targetPid,
       orderedUuids,
     });
+  };
+
+  document.querySelector("#sort-quota-btn")?.addEventListener("click", async () => {
+    await handleSortQuotaProvider(provider.id);
   });
+
+  document
+    .querySelectorAll<HTMLElement>("[data-mobile-sort-quota-provider]")
+    .forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const targetPid =
+          (btn.dataset.mobileSortQuotaProvider as ProviderId) || provider.id;
+        await handleSortQuotaProvider(targetPid);
+      });
+    });
 
   const openOfficial = async () => {
     await callCommand("open_official_site", { providerId: provider.id });

@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="id">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <link rel="icon" type="image/svg+xml" href="/logos/app-logo.svg" />
-    <title>叠号</title>
+    <title>Diehao · Manajer Akun AI</title>
     <style>
       html, body {
         margin: 0;
@@ -70,7 +70,7 @@
     <div id="app">
       <div id="maam-boot-shell" class="maam-boot-shell">
         <div class="maam-boot-spinner" aria-hidden="true"></div>
-        <div style="font-size:13px;opacity:0.75;">正在加载叠号… / Loading…</div>
+        <div style="font-size:13px;opacity:0.75;">Memuat Diehao… / Loading…</div>
       </div>
     </div>
     <script>
@@ -82,7 +82,7 @@
           var shell = document.getElementById("maam-boot-shell");
           if (!shell) return;
           var ua = (navigator && navigator.userAgent) ? navigator.userAgent : "";
-          var msg = [reason || "首屏初始化超时", bootErrors.join("\n"), ua ? ("UA: " + ua) : ""]
+          var msg = [reason || "Inisialisasi layar awal kehabisan waktu", bootErrors.join("\n"), ua ? ("UA: " + ua) : ""]
             .filter(Boolean)
             .join("\n\n");
           shell.innerHTML = "";
@@ -91,7 +91,7 @@
           var title = document.createElement("div");
           title.style.fontWeight = "700";
           title.style.marginBottom = "8px";
-          title.textContent = "页面加载受阻 / Page Failed to Render";
+          title.textContent = "Halaman gagal dimuat / Page Failed to Render";
           var pre = document.createElement("pre");
           pre.style.margin = "0";
           pre.style.whiteSpace = "pre-wrap";
@@ -101,7 +101,7 @@
           var btn = document.createElement("button");
           btn.type = "button";
           btn.className = "maam-boot-btn";
-          btn.textContent = "重新加载 / Reload";
+          btn.textContent = "Muat ulang / Reload";
           btn.onclick = function () { location.reload(); };
           box.appendChild(title);
           box.appendChild(pre);
@@ -112,7 +112,7 @@
           if (window.__maamAppMounted) return;
           var text = (ev && ev.message) ? ev.message : "Script error";
           bootErrors.push(text);
-          showFallback("脚本启动异常");
+          showFallback("Skrip gagal dimulai");
         });
         window.addEventListener("unhandledrejection", function (ev) {
           if (window.__maamAppMounted) return;
@@ -120,7 +120,7 @@
           bootErrors.push(r && r.message ? r.message : String(r || "Promise rejected"));
         });
         window.setTimeout(function () {
-          showFallback("首屏初始化超过 12 秒，系统 WebView 可能被省电策略挂起或版本过旧。");
+          showFallback("Inisialisasi layar awal lebih dari 12 detik. WebView sistem mungkin ditangguhkan mode hemat daya atau versinya terlalu lama.");
         }, 12000);
       })();
     </script>
