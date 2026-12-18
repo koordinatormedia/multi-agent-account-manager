@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Diehao ID",
+  "productName": "Remuse-pro",
   "version": "0.9.4",
-  "identifier": "id.koordinatormedia.diehao",
+  "identifier": "id.remuse.pro",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
