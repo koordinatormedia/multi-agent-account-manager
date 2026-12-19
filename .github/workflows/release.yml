@@ -323,23 +323,23 @@ jobs:
       - name: Sign release APK
         if: env.APK_VARIANT == 'release'
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REMUSE_KEYSTORE_BASE64: ${{ secrets.REMUSE_KEYSTORE_BASE64 }}
+          REMUSE_KEYSTORE_PASSWORD: ${{ secrets.REMUSE_KEYSTORE_PASSWORD }}
+          REMUSE_KEY_ALIAS: ${{ secrets.REMUSE_KEY_ALIAS }}
+          REMUSE_KEY_PASSWORD: ${{ secrets.REMUSE_KEY_PASSWORD }}
         run: |
           umask 077
-          : "${ANDROID_KEYSTORE_BASE64:?Missing release keystore}"
+          : "${REMUSE_KEYSTORE_BASE64:?Missing release keystore}"
           keystore="$RUNNER_TEMP/android-release.keystore"
           aligned="$RUNNER_TEMP/account-manager-aligned.apk"
           trap 'rm -f "$keystore" "$aligned"' EXIT
-          printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          printf %s "$REMUSE_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
           : "${unsigned:?Missing unsigned APK}"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
-            --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+            --ks "$keystore" --ks-key-alias "$REMUSE_KEY_ALIAS" \
+            --ks-pass env:REMUSE_KEYSTORE_PASSWORD --key-pass env:REMUSE_KEY_PASSWORD \
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
