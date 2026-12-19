@@ -263,7 +263,7 @@ fn default_translation_engine() -> String {
 }
 
 fn default_translation_target_lang() -> String {
-  "zh-CN".to_string()
+  "id".to_string()
 }
 
 fn default_translation_secondary_lang() -> String {
@@ -1595,26 +1595,26 @@ pub fn default_prompt_templates() -> Vec<PromptTemplate> {
     PromptTemplate {
       id: "builtin-sum".to_string(),
       shortcut: "sum".to_string(),
-      title: "总结核心要点".to_string(),
-      content: "请用条理清晰的分点方式总结以上内容的核心结论、关键数据与待办事项：\n".to_string(),
+      title: "Ringkasan poin utama".to_string(),
+      content: "Ringkas isi di atas dengan poin-poin yang jelas: kesimpulan utama, data penting, dan tindak lanjut:\n".to_string(),
     },
     PromptTemplate {
       id: "builtin-tr".to_string(),
       shortcut: "tr".to_string(),
-      title: "中英专业翻译".to_string(),
-      content: "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n".to_string(),
+      title: "Terjemahan profesional".to_string(),
+      content: "Terjemahkan teks berikut ke Bahasa Indonesia secara alami dan akurat (bila aslinya Indonesia, terjemahkan ke Inggris), pertahankan istilah teknis:\n".to_string(),
     },
     PromptTemplate {
       id: "builtin-code".to_string(),
       shortcut: "code".to_string(),
-      title: "代码审查与优化".to_string(),
-      content: "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n".to_string(),
+      title: "Tinjauan & optimasi kode".to_string(),
+      content: "Tinjau kode atau pesan error berikut, tunjukkan bug dan risiko performa, lalu beri perbaikan yang langsung bisa dijalankan:\n".to_string(),
     },
     PromptTemplate {
       id: "builtin-polish".to_string(),
       shortcut: "polish".to_string(),
-      title: "润色与精简表达".to_string(),
-      content: "请在不改变原意的前提下润色以下文案，使表达更简洁、专业且重点突出：\n".to_string(),
+      title: "Poles & ringkas tulisan".to_string(),
+      content: "Poles teks berikut tanpa mengubah makna, buat lebih ringkas, profesional, dan fokus:\n".to_string(),
     },
   ]
 }
@@ -3455,11 +3455,26 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     .and_then(|v| serde_json::from_value::<Vec<ProxyPool>>(v.clone()).ok())
     .unwrap_or_default();
 
-  let prompt_templates = root
+  let mut prompt_templates = root
     .get("promptTemplates")
     .or_else(|| root.get("prompt_templates"))
     .and_then(|v| serde_json::from_value::<Vec<PromptTemplate>>(v.clone()).ok())
     .unwrap_or_else(default_prompt_templates);
+  // Migrasi templat bawaan Mandarin lama -> Indonesia (hanya yang persis
+  // bawaan lama dan belum diubah pengguna).
+  {
+    let defaults = default_prompt_templates();
+    let legacy_titles = ["总结核心要点", "中英专业翻译", "代码审查与优化", "润色与精简表达"];
+    for tpl in prompt_templates.iter_mut() {
+      if let Some(def) = defaults.iter().find(|d| d.id == tpl.id) {
+        if legacy_titles.contains(&tpl.title.as_str()) {
+          tpl.title = def.title.clone();
+          tpl.content = def.content.clone();
+          dirty = true;
+        }
+      }
+    }
+  }
 
   let mut seen_note_ids = std::collections::HashSet::new();
   let mut notes: Vec<NoteRecord> = root

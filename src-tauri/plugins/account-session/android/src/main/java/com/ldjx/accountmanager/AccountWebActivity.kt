@@ -1729,7 +1729,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val bottomInset = maxOf(sysBars.bottom, ime.bottom)
-            topBar.minimumHeight = dp(52) + sysBars.top
+            topBar.minimumHeight = dp(46) + sysBars.top
             topBar.setPadding(
                 dp(8) + sysBars.left,
                 dp(6) + sysBars.top,
@@ -1936,10 +1936,11 @@ class AccountWebActivity : AppCompatActivity() {
 
     /** Perbarui identitas, domain terkunci, chip kuota cincin, chip perisai proxy. */
     private fun refreshToolbarIdentity(spec: AndroidAccountSessionSpec) {
-        val displayName = spec.alias.ifBlank { spec.providerName }.ifBlank { "Akun" }
-        if (headerTitleView.text.isNullOrBlank()) {
-            headerTitleView.text = displayName
-        }
+        val displayName = AccountSessionLanguage.localizeAlias(
+            spec.alias.ifBlank { spec.providerName }.ifBlank { "Akun" }
+        )
+        // Selalu tulis ulang: judul lama Mandarin tidak boleh menetap.
+        headerTitleView.text = displayName
         selectorAvatarInitial.text = initialsOf(displayName)
         (selectorAvatarInitial.background as? GradientDrawable)?.setColor(avatarColor(displayName))
         val avatar = liveAvatarUrl ?: spec.avatarUrl
@@ -2023,7 +2024,7 @@ class AccountWebActivity : AppCompatActivity() {
             val isCurrent = account.uuid == spec.uuid && account.providerId == spec.providerId
             val quota = if (isCurrent) (liveQuotaPercent ?: account.quotaPercent) else account.quotaPercent
             val avatar = if (isCurrent) (liveAvatarUrl ?: account.avatarUrl) else account.avatarUrl
-            val name = account.alias.ifBlank { account.providerId }
+            val name = AccountSessionLanguage.localizeAlias(account.alias.ifBlank { account.providerId })
             val proxyOn = account.proxyActive == true || (isCurrent && proxyActiveOf(spec))
 
             val avatarWrap = FrameLayout(this).apply {
@@ -2140,7 +2141,7 @@ class AccountWebActivity : AppCompatActivity() {
         lines.add(if (quota != null) "Sisa kuota: $quota%" else "Sisa kuota: belum terbaca")
         lines.add(if (proxyOn) "Proxy: aktif" else "Proxy: tidak aktif")
         AlertDialog.Builder(this)
-            .setTitle(account.alias.ifBlank { account.providerId })
+            .setTitle(AccountSessionLanguage.localizeAlias(account.alias.ifBlank { account.providerId }))
             .setMessage(lines.joinToString("\n"))
             .setPositiveButton("Tutup", null)
             .show()
@@ -2312,7 +2313,7 @@ class AccountWebActivity : AppCompatActivity() {
                     } else {
                         account.quotaPercent
                     }
-                    val name = account.alias.ifBlank { account.providerId }
+                    val name = AccountSessionLanguage.localizeAlias(account.alias.ifBlank { account.providerId })
                     val row = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
@@ -2424,7 +2425,7 @@ class AccountWebActivity : AppCompatActivity() {
         val quota = liveQuotaPercent ?: spec.quotaPercent
         val domain = runCatching { Uri.parse(spec.entryUrl).host.orEmpty() }.getOrDefault("")
         val lines = ArrayList<String>()
-        lines.add("Akun: ${spec.alias.ifBlank { spec.providerName }}")
+        lines.add("Akun: ${AccountSessionLanguage.localizeAlias(spec.alias.ifBlank { spec.providerName })}")
         lines.add("Penyedia: ${spec.providerName.ifBlank { spec.providerId }}")
         if (domain.isNotBlank()) lines.add("Domain terkunci: $domain")
         lines.add(if (quota != null) "Sisa kuota: $quota%" else "Sisa kuota: belum terbaca")
@@ -2734,7 +2735,7 @@ class AccountWebActivity : AppCompatActivity() {
         downloadDirBtn.text = "Folder unduhan"
         liveQuotaPercent = spec.quotaPercent
         liveAvatarUrl = spec.avatarUrl
-        headerTitleView.text = spec.alias.ifBlank { spec.providerName }.ifBlank { "Akun" }
+        headerTitleView.text = AccountSessionLanguage.localizeAlias(spec.alias.ifBlank { spec.providerName }.ifBlank { "Akun" })
         headerStatusView.text = "Memeriksa sesi…"
         refreshToolbarIdentity(spec)
         rebuildAccountDock(spec)

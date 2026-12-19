@@ -1153,6 +1153,13 @@ impl SessionManager {
       }
     }
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
+    // Migrasi nama bawaan lama -> "Akun N" sesuai urutan daftar.
+    for (idx, acc) in loaded.store.accounts.iter_mut().enumerate() {
+      if acc.auto_alias && (acc.alias.trim().is_empty() || acc.alias == "待登录账号") {
+        acc.alias = format!("Akun {}", idx + 1);
+        startup_store_dirty = true;
+      }
+    }
     for acc in &mut loaded.store.accounts {
       if acc.provider_id.is_dot() && !acc.lightweight_chat {
         acc.lightweight_chat = true;

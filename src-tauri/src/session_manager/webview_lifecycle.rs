@@ -4855,11 +4855,12 @@ impl SessionManager {
     locked.cookie_identity_hints.remove(key);
     let cleared_err = locked.account_page_errors.remove(key).is_some();
 
-    let target = locked
+    let target_idx = locked
       .store
       .accounts
-      .iter_mut()
-      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)?;
+      .iter()
+      .position(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)?;
+    let target = &mut locked.store.accounts[target_idx];
 
     let revert_placeholder = target.auto_alias && target.alias == "已登录账号";
     let store_changed = revert_placeholder
@@ -4877,7 +4878,7 @@ impl SessionManager {
     if store_changed {
       target.auth_state = AuthState::LoggedOut;
       if revert_placeholder {
-        target.alias = "待登录账号".to_string();
+        target.alias = format!("Akun {}", target_idx + 1);
       }
       target.quota_detail = None;
       target.quota_text = None;
@@ -5110,7 +5111,12 @@ impl SessionManager {
       } else if let Some(raw_soft) = soft_identity_opt {
         let cleaned = raw_soft.trim();
         if !cleaned.is_empty() && cleaned.len() <= 80 {
+          let is_auto_numbered = target
+            .alias
+            .strip_prefix("Akun ")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
           let should_apply_soft = target.alias == "待登录账号"
+            || is_auto_numbered
             || (cleaned != "已登录账号" && target.alias != cleaned);
           if should_apply_soft {
             target.alias = cleaned.to_string();

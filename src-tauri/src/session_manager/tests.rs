@@ -1270,7 +1270,7 @@
     let mut acc = make_test_account(
       ProviderId::muse(),
       "00000000-0000-4000-8000-000000000903",
-      "待登录账号",
+      "Akun 1",
     );
     acc.auto_alias = true;
     acc.auth_state = AuthState::Unknown;
@@ -1381,14 +1381,14 @@
     assert_eq!(locked.store.accounts[0].alias, "alice@gmail.com");
     assert!(!locked.store.accounts[0].auto_alias);
 
-    // 4. Logout on a soft-fallback placeholder reverts "已登录账号" -> "待登录账号".
+    // 4. Logout on a soft-fallback placeholder reverts "已登录账号" -> "Akun 1".
     locked.store.accounts[0].alias = "已登录账号".to_string();
     locked.store.accounts[0].auto_alias = true;
     let snap_out = SessionManager::apply_logged_out_state_locked(&mut locked, &key, vid)
       .expect("logout should emit snapshot");
     let out_acc = &snap_out.accounts[0];
     assert_eq!(out_acc.auth_state, AuthState::LoggedOut);
-    assert_eq!(out_acc.alias, "待登录账号");
+    assert_eq!(out_acc.alias, "Akun 1");
     assert!(out_acc.auto_alias);
 
     drop(locked);

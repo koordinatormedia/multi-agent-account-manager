@@ -131,7 +131,7 @@ impl SessionManager {
           false,
         )
       } else {
-        ("待登录账号".to_string(), true)
+        (String::new(), true)
       }
     } else {
       (trimmed.to_string(), false)
@@ -214,6 +214,22 @@ impl SessionManager {
         }
       }
 
+      // Akun tanpa nama: "Akun 1", "Akun 2", dst sesuai urutan daftar,
+      // hindari tabrakan dengan nama buatan pengguna yang sama.
+      let alias = if auto_alias && alias.is_empty() {
+        let mut n = locked.store.accounts.len() + 1;
+        while locked
+          .store
+          .accounts
+          .iter()
+          .any(|a| a.alias == format!("Akun {n}"))
+        {
+          n += 1;
+        }
+        format!("Akun {n}")
+      } else {
+        alias
+      };
       let new_record = AccountRecord {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
@@ -341,7 +357,7 @@ impl SessionManager {
           .iter()
           .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
           .map(|a| a.alias.clone())
-          .unwrap_or_else(|| "待登录账号".to_string())
+          .unwrap_or_else(|| "Akun".to_string())
       };
 
       if switch_and_sync {
@@ -367,7 +383,7 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
         .map(|a| a.alias.clone())
-        .unwrap_or_else(|| "待登录账号".to_string())
+        .unwrap_or_else(|| "Akun".to_string())
     };
     if switch_and_sync {
       let snap = self.switch_account_internal(app, created_key.clone(), false).await?;

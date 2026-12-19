@@ -224,13 +224,13 @@ pub async fn subscribe_events(
 }
 
 #[cfg(mobile)]
-pub async fn set_ui_language(app: &AppHandle, english: bool) -> Result<(), String> {
+pub async fn set_ui_language(app: &AppHandle, language: &str) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge
     .0
     .run_mobile_plugin_async::<serde_json::Value>(
       "setUiLanguage",
-      serde_json::json!({ "english": english }),
+      serde_json::json!({ "language": language }),
     )
     .await
     .map(|_| ())

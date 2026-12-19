@@ -18,7 +18,8 @@ function localizeProviderShortName(prov: Pick<ProviderInfo, "shortName"> | null 
 // apa adanya; alias kosong berarti akun belum login.
 function localizeAccountAlias(alias: string | null | undefined): string {
   const clean = (alias ?? "").trim();
-  if (!clean || clean === "待登录账号") return t("待登录账号");
+  // Backend memberi nama "Akun N"; fallback generik saja di sini.
+  if (!clean || clean === "待登录账号") return "Akun";
   if (clean === "已登录账号" || clean === "内置大脑") return t(clean);
   return alias ?? "";
 }
@@ -1693,7 +1694,7 @@ function recordOpenActivity(providerId: string, uuid: string, now: number): void
 // Remuse-pro item 5: dock bawah mobile ramping + bisa sembunyi.
 // Sembunyi manual tersimpan; sembunyi otomatis saat scroll ke bawah
 // bersifat sementara dan kembali saat scroll ke atas / dekat puncak.
-const DOCK_HIDDEN_KEY = "maam_dock_hidden_v1";
+const DOCK_HIDDEN_KEY = "maam_dock_hidden_v2";
 let dockHiddenManual: boolean = (() => {
   try {
     return localStorage.getItem(DOCK_HIDDEN_KEY) === "1";
@@ -2202,7 +2203,6 @@ const ICON_REFRESH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none
 const ICON_EDIT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_TRASH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
 const ICON_USER_PLUS = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>`;
-const ICON_UPDATE = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
 const ICON_SETTINGS = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
 const ICON_THEME_DARK = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
 const ICON_THEME_LIGHT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="6.34"/></svg>`;
@@ -2488,18 +2488,6 @@ function applyTheme(): void {
     mode: themeMode,
     effectiveDark: effective === "dark",
   }).catch(() => {});
-}
-
-function themeLabel(mode: ThemeMode): string {
-  if (mode === "dark") return t("深色");
-  if (mode === "light") return t("浅色");
-  return t("跟随");
-}
-
-function themeIcon(mode: ThemeMode): string {
-  if (mode === "dark") return ICON_THEME_DARK;
-  if (mode === "light") return ICON_THEME_LIGHT;
-  return ICON_THEME_SYSTEM;
 }
 
 // Tema Remuse-pro: Biru terang / Biru gelap / Sistem. Memilih tema juga
@@ -4331,7 +4319,10 @@ function buildSidebarQuotaSummary(
         Boolean(d.extraLabel || d.extraValue || d.extraUsedPercent !== null) &&
         !quotaState.extraDepleted;
       const baseText = t("已用 {0}%", usedPct);
-      const wideText = hasUsableExtra ? `${baseText} · ${t("+额外")}` : baseText;
+      const extraFull = hasUsableExtra
+        ? formatShortExtraText(d, quotaState.extraDepleted)
+        : null;
+      const wideText = extraFull ? `${baseText} · ${extraFull}` : baseText;
       return {
         tone,
         barPct: usedPct,
@@ -4976,9 +4967,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           const acctName = acct?.username?.trim() || "";
           const initial = acctName ? acctName[0].toUpperCase() : "U";
           const isPro = isEffectiveAccountPro(state);
-          if (!loggedIn) {
-            return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册叠号账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
-          }
+          if (!loggedIn) return "";
           return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理叠号账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
         })()}
         <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
@@ -7363,8 +7352,7 @@ function formatShortExtraText(
       : tBackend(parsed.main.replace(/^已使用\s*/, "").trim());
   const rawNote = parsed.note
     ? parsed.note
-        .replace(/个?口令$/, "")
-        .replace(/\s*tokens?$/i, "")
+        .replace(/个?口令$/, " token")
         .trim()
     : "";
   const remMatch = rawNote.match(/^剩余\s*(.+)$/);
@@ -8184,7 +8172,7 @@ function renderUpdateModal(): string {
       </div>
     `;
   } else if (res) {
-    const noteText = res.releaseNotes.trim();
+    const noteText = tBackend(res.releaseNotes.trim());
     if (hasUpdate) {
       bodyHtml += `<div class="update-notes">${escapeHtml(noteText || t("包含稳定性改进与问题修复。"))}</div>`;
       if (!res.downloadUrl) {
@@ -9118,8 +9106,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <label class="setting-row" for="modal-translation-lang">
           <span class="setting-label">${tHtml("接收消息默认译为")}</span>
           <select id="modal-translation-lang" class="modal-input setting-select" ${saving ? "disabled" : ""}>
-            <option value="zh-CN" ${modal.translationTargetLang === "zh-CN" ? "selected" : ""}>简体中文 (zh-CN)</option>
+            <option value="id" ${modal.translationTargetLang === "id" ? "selected" : ""}>Bahasa Indonesia (id)</option>
             <option value="en" ${modal.translationTargetLang === "en" ? "selected" : ""}>English (en)</option>
+            <option value="zh-CN" ${modal.translationTargetLang === "zh-CN" ? "selected" : ""}>简体中文 (zh-CN)</option>
             <option value="ja" ${modal.translationTargetLang === "ja" ? "selected" : ""}>日本語 (ja)</option>
             <option value="ko" ${modal.translationTargetLang === "ko" ? "selected" : ""}>한국어 (ko)</option>
             <option value="es" ${modal.translationTargetLang === "es" ? "selected" : ""}>Español (es)</option>
@@ -9129,6 +9118,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("已是默认语言时互译为（含输入框）")}</span>
           <select id="modal-translation-secondary-lang" class="modal-input setting-select" ${saving ? "disabled" : ""}>
             <option value="en" ${modal.translationSecondaryLang === "en" ? "selected" : ""}>English (en)</option>
+            <option value="id" ${modal.translationSecondaryLang === "id" ? "selected" : ""}>Bahasa Indonesia (id)</option>
             <option value="zh-CN" ${modal.translationSecondaryLang === "zh-CN" ? "selected" : ""}>简体中文 (zh-CN)</option>
             <option value="ja" ${modal.translationSecondaryLang === "ja" ? "selected" : ""}>日本語 (ja)</option>
             <option value="ko" ${modal.translationSecondaryLang === "ko" ? "selected" : ""}>한국어 (ko)</option>
@@ -12137,7 +12127,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       }
     }
     const quickCmds: Array<{ label: string; tag: string; action: string }> = [
-      { label: state.cloudAccount?.loggedIn ? t("管理叠号账号与设备") : t("登录 / 注册叠号账号"), tag: t("账号"), action: "open-account" },
+      ...(state.cloudAccount?.loggedIn
+        ? [{ label: t("管理叠号账号与设备"), tag: t("账号"), action: "open-account" }]
+        : []),
       { label: t("打开外观与毛玻璃设置"), tag: t("设置"), action: "open-appearance" },
       { label: t("切换浅色 / 深色主题"), tag: t("主题"), action: "cycle-theme" },
       { label: t("加入 AI 交流群"), tag: t("社区"), action: "open-community" },
@@ -13432,7 +13424,7 @@ function renderMonitorContent(state: ManagerSnapshot): string {
           const extraText = d
             ? [
                 d.extraLabel ? tBackend(d.extraLabel) : "",
-                d.extraValue ? tBackend(splitQuotaValue(d.extraValue).main) : "",
+                d.extraValue ? tBackend(d.extraValue) : "",
                 extraRemaining !== null ? t("剩余 {0}%", Math.round(extraRemaining)) : "",
                 d.extraSubtext ? tBackend(d.extraSubtext) : "",
               ]
@@ -13754,7 +13746,6 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
 }
 
 function renderMobileMeTab(state: ManagerSnapshot): string {
-  const hasUpdate = Boolean(updateState.result?.hasUpdate);
   const supportsPool = supportsAccountProxy(state.platform);
   const poolCount = (state.proxyPools ?? []).length;
   const extCount = (state.externalAgents ?? []).length;
@@ -13775,15 +13766,18 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           const expMs = acct?.planExpiresAtMs || proLicenseStatus?.expiresAtMs || 0;
           const expLabel = formatAccountExpiryLabel(expMs);
           if (!loggedIn) {
+            // Login cloud hanya untuk sinkronisasi antarperangkat/kontrol
+            // jarak jauh; tidak wajib untuk multi-akun lokal. UI-nya
+            // disembunyikan, diganti ringkasan lokal. Backend tetap ada
+            // bila suatu saat sudah terlanjur login.
             return `
-              <button id="open-account-btn" class="me-profile-card is-clickable" type="button">
+              <div class="me-profile-card">
                 ${renderAppLogoSvg("me-profile-logo")}
                 <div class="me-profile-meta">
-                  <div class="me-profile-name">${tHtml("登录 / 注册叠号账号")}</div>
-                  <div class="me-profile-sub">${tHtml(showProUi ? "{0} 个账号 · {1} 个群聊 · 多端同步与会员权益" : "{0} 个账号 · {1} 个群聊 · 多端云同步与设备管理", state.accounts.length, state.groupChats.length)}</div>
+                  <div class="me-profile-name">Remuse-pro</div>
+                  <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊", state.accounts.length, state.groupChats.length)}</div>
                 </div>
-                <span class="me-login-cta">${tHtml("登录")}</span>
-              </button>
+              </div>
             `;
           }
           return `
@@ -13912,22 +13906,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <span class="me-cell-label">${tHtml("应用设置")}</span>
               <span class="me-cell-sub">${supportsPool ? t("自动审批 · 协议直连 · 代理池") : t("自动审批 · 协议直连")}</span>
             </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="theme-toggle-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${themeIcon(themeMode)}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("外观主题")}</span>
-            </span>
-            <span class="me-cell-val">${themeLabel(themeMode)}</span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="check-update-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_UPDATE}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("检查更新")}</span>
-            </span>
-            ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
             <span class="me-cell-arrow">›</span>
           </button>
         </div>
@@ -20900,7 +20878,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       imWechatQrStatus: null,
       imWechatQrPolling: false,
       translationEngine: state.settings.translationEngine || "free",
-      translationTargetLang: state.settings.translationTargetLang || "zh-CN",
+      translationTargetLang: state.settings.translationTargetLang || "id",
       translationSecondaryLang: state.settings.translationSecondaryLang || "en",
       translationMuseUuids: [...(state.settings.translationMuseUuids ?? [])],
     };
@@ -21212,12 +21190,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         applied += 1;
       }
       const targetLang = str(rawSettings.translationTargetLang);
-      if (targetLang && ["zh-CN", "en", "ja", "ko", "es"].includes(targetLang)) {
+      if (targetLang && ["id", "zh-CN", "en", "ja", "ko", "es"].includes(targetLang)) {
         cur.translationTargetLang = targetLang;
         applied += 1;
       }
       const secondaryLang = str(rawSettings.translationSecondaryLang);
-      if (secondaryLang && ["zh-CN", "en", "ja", "ko", "es"].includes(secondaryLang)) {
+      if (secondaryLang && ["id", "zh-CN", "en", "ja", "ko", "es"].includes(secondaryLang)) {
         cur.translationSecondaryLang = secondaryLang;
         applied += 1;
       }
@@ -24457,38 +24435,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } catch {}
     applyDockHiddenDom();
   });
-  document.querySelectorAll<HTMLElement>(".mobile-im-scroll").forEach((scroller) => {
-    let lastTop: number | null = null;
-    scroller.addEventListener(
-      "scroll",
-      () => {
-        const top = scroller.scrollTop;
-        // Event pertama sesudah render = pemulihan posisi scroll, bukan gestur.
-        if (lastTop === null) {
-          lastTop = top;
-          return;
-        }
-        if (dockHiddenManual) {
-          lastTop = top;
-          return;
-        }
-        const delta = top - lastTop;
-        lastTop = top;
-        if (top < 24 && dockAutoHidden) {
-          dockAutoHidden = false;
-          applyDockHiddenDom();
-        } else if (delta > 10 && top > 90 && !dockAutoHidden) {
-          dockAutoHidden = true;
-          applyDockHiddenDom();
-        } else if (delta < -10 && dockAutoHidden) {
-          dockAutoHidden = false;
-          applyDockHiddenDom();
-        }
-      },
-      { passive: true }
-    );
-  });
-
+  // Auto-hide dock saat scroll DIHAPUS: pemulihan posisi scroll sesudah
+  // render ulang (mis. ganti tema) terpicu sebagai gestur scroll sehingga
+  // menu bawah hilang. Dock hanya sembunyi lewat tombol manual.
   document.querySelectorAll<HTMLButtonElement>("[data-monitor-open-uuid]").forEach((button) => {
     button.addEventListener("click", async () => {
       const uuid = button.dataset.monitorOpenUuid;

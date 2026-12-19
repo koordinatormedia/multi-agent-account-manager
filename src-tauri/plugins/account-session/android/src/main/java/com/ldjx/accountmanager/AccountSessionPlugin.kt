@@ -46,42 +46,62 @@ import kotlin.concurrent.thread
 internal object AccountSessionLanguage {
     private const val PREFS_NAME = "maam_ui_prefs"
     private const val PREF_ENGLISH_KEY = "ui_english"
+    private const val PREF_LANGUAGE_KEY = "ui_language"
 
     @Volatile
-    var english = Locale.getDefault().language != "zh"
+    var language: String = "id"
+
+    // String native lama hanya zh/en; id memakai jalur non-Mandarin.
+    val english: Boolean get() = language != "zh-CN"
 
     fun init(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        english = if (prefs.contains(PREF_ENGLISH_KEY)) {
-            prefs.getBoolean(PREF_ENGLISH_KEY, english)
-        } else {
-            Locale.getDefault().language != "zh"
-        }
+        language = prefs.getString(PREF_LANGUAGE_KEY, null)
+            ?: if (prefs.contains(PREF_ENGLISH_KEY)) {
+                if (prefs.getBoolean(PREF_ENGLISH_KEY, true)) "id" else "zh-CN"
+            } else {
+                "id"
+            }
     }
 
-    fun setEnglish(context: Context, value: Boolean) {
-        english = value
+    fun setLanguage(context: Context, value: String) {
+        language = when (value) {
+            "en", "zh-CN" -> value
+            else -> "id"
+        }
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(PREF_ENGLISH_KEY, value)
+            .putString(PREF_LANGUAGE_KEY, language)
             .apply()
     }
 
     fun text(chinese: String, english: String): String = if (this.english) english else chinese
 
     fun localizeTitle(raw: String): String {
-        if (!this.english) return raw
-        return raw
-            .replace("小豆 · 豆包", "Xiaodou · Doubao")
-            .replace("小豆", "Xiaodou")
-            .replace("已登录账号", "Signed-in account")
+        // Remuse-pro: bawaan Indonesia; english=true hanya bila UI English.
+        // Alias bawaan backend Mandarin tidak boleh tampil mentah.
+        return if (language == "en") {
+            raw
+                .replace("待登录账号", "Account")
+                .replace("已登录账号", "Signed-in account")
+                .replace("小豆 · 豆包", "Xiaodou · Doubao")
+                .replace("小豆", "Xiaodou")
+        } else {
+            raw
+                .replace("待登录账号", "Akun")
+                .replace("已登录账号", "Akun sudah login")
+                .replace("小豆 · 豆包", "Xiaodou · Doubao")
+                .replace("小豆", "Xiaodou")
+        }
     }
+
+    fun localizeAlias(raw: String): String = localizeTitle(raw.trim())
 }
 
 @InvokeArg
 class UiLanguageArgs {
-    var english: Boolean = false
+    var language: String = "id"
 }
 
 @InvokeArg
@@ -286,7 +306,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun setUiLanguage(invoke: Invoke) {
-        AccountSessionLanguage.setEnglish(activity, invoke.parseArgs(UiLanguageArgs::class.java).english)
+        AccountSessionLanguage.setLanguage(activity, invoke.parseArgs(UiLanguageArgs::class.java).language)
         invoke.resolve(JSObject())
     }
 

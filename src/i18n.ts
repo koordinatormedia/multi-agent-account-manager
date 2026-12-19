@@ -68,13 +68,24 @@ function interpolate(message: string, values: MessageValue[]): string {
 
 export function t(source: string, ...values: MessageValue[]): string {
   const dict = translations[language];
-  const message = Object.hasOwn(dict, source) ? dict[source] : source;
+  // Kunci baru sebagian masuk backendIndonesian; t() wajib ikut membacanya,
+  // kalau tidak teks Mandarin bocor ke UI (placeholder diagnostik, update).
+  const message = Object.hasOwn(dict, source)
+    ? dict[source]
+    : language === "id" && Object.hasOwn(backendIndonesian, source)
+      ? backendIndonesian[source]
+      : source;
   return interpolate(message, values);
 }
 
 export function tHtml(source: string, ...values: MessageValue[]): string {
   const dict = translations[language];
-  const message = Object.hasOwn(dict, source) ? escapeHtml(dict[source]) : source;
+  const raw = Object.hasOwn(dict, source)
+    ? dict[source]
+    : language === "id" && Object.hasOwn(backendIndonesian, source)
+      ? backendIndonesian[source]
+      : null;
+  const message = raw !== null ? escapeHtml(raw) : source;
   return interpolate(message, values);
 }
 
