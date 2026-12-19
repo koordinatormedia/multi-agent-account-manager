@@ -271,10 +271,10 @@ jobs:
                   'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true',
                   1,
               )
-          if "useLegacyPackaging = true" not in txt:
+          if "useLegacyPackaging = false" not in txt:
               txt = txt.replace(
                   "    compileOptions {",
-                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n    compileOptions {",
+                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n    compileOptions {",
                   1,
               )
           p.write_text(txt, encoding="utf-8")
@@ -340,7 +340,7 @@ jobs:
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
             --ks "$keystore" --ks-key-alias "$REMUSE_KEY_ALIAS" \
             --ks-pass env:REMUSE_KEYSTORE_PASSWORD --key-pass env:REMUSE_KEY_PASSWORD \
-            --v1-signing-enabled true \
+            --v1-signing-enabled false \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
             --out "$RUNNER_TEMP/account-manager-release.apk" \
@@ -364,7 +364,7 @@ jobs:
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
             --ks "$keystore" --ks-key-alias androiddebugkey \
             --ks-pass pass:android --key-pass pass:android \
-            --v1-signing-enabled true \
+            --v1-signing-enabled false \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
             --out "$RUNNER_TEMP/account-manager-test.apk" \
@@ -375,9 +375,9 @@ jobs:
           apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
           : "${apk:?Missing built APK}"
           if [ "$APK_VARIANT" = "release" ]; then
-            verify_out=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --min-sdk-version 23 --verbose "$apk")
+            verify_out=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --min-sdk-version 24 --verbose "$apk")
             echo "$verify_out"
-            echo "$verify_out" | grep -q "Verified using v1 scheme (JAR signing): true"
+            echo "$verify_out" | grep -q "Verified using v1 scheme (JAR signing): false"
             echo "$verify_out" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
             echo "$verify_out" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
           else
