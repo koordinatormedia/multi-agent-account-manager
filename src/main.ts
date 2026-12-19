@@ -6192,7 +6192,7 @@ function renderDesktopDetailDrawer(
           }
           ${
             acc.providerId === "gemini"
-              ? `<button id="gemini-open-browser-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("在外部浏览器打开")}</button>
+              ? `<button id="gemini-open-browser-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("在应用内打开登录")}</button>
                  <button id="gemini-toggle-paste-btn" class="wx-drawer-btn" type="button">${tHtml("导入 / 更新 Cookie")}</button>
                  <button id="gemini-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
               : ""
@@ -14961,7 +14961,7 @@ function renderNativeDirectStageCard(
             <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie 请求头（__Secure-1PSID=...; __Secure-1PSIDTS=...）、Netscape cookies.txt 或 JSON 数组...")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
             <div class="cue-stage-actions">
               <button id="gemini-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("导入 Cookie 并验证")}</button>
-              ${isMobile ? `<button id="gemini-open-browser-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("在外部浏览器打开 Gemini")}</button>` : ""}
+              ${isMobile ? `<button id="gemini-open-browser-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("在应用内打开 Gemini 登录")}</button>` : ""}
             </div>
           </div>
         `
@@ -24030,10 +24030,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     document.querySelector("#gemini-open-browser-btn")?.addEventListener("click", () => {
-      void invoke("open_external_url", { url: "https://gemini.google.com/app" }).catch((err) => {
-        cueStageError = String(err);
-        rerenderPreservingScroll();
-      });
+      // Remuse-pro: buka akun di WebView dalam aplikasi, bukan browser eksternal.
+      void callCommand("switch_account", { providerId: "gemini", uuid: activeCueUuid });
     });
 
     document.querySelector("#gemini-toggle-paste-btn")?.addEventListener("click", () => {

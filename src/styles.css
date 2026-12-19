@@ -16200,3 +16200,11 @@ body.wx-split-dragging {
   .rp-dock-toggle { bottom: calc(env(safe-area-inset-bottom, 0px) + 42px); }
   .rp-dock-toggle.is-dock-hidden { bottom: calc(env(safe-area-inset-bottom, 0px) + 8px); }
 }
+
+/* Menu bawah mobile: posisi awal tetap, tidak melayang/memanjang. */
+.wx-mobile .mobile-bottom-nav {
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+  height: fit-content;
+  max-height: 76px;
+  align-items: center;
+}

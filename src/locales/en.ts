@@ -1,4 +1,6 @@
 export const english = {
+  "在应用内打开登录": "Open sign-in in app",
+  "在应用内打开 Gemini 登录": "Open Gemini sign-in in app",
   "界面语言": "Language",
   "跟随系统": "System",
   "纽约": "New York",
@@ -1948,4 +1950,12 @@ export const english = {
   "按剩余额度从多到少排序。数据来自最近一次快照，打开账号可刷新额度。": "Sorted by remaining quota, most first. Data is from the latest snapshot; open an account to refresh its quota.",
   "隐藏底栏": "Hide bottom dock",
   "显示底栏": "Show bottom dock",
+  "{0} 个账号 · {1} 个群聊": "{0} accounts · {1} groups",
+  "拆分到两侧": "Split to both sides",
+  "拆分到两侧（左 AI / 右社交）": "Split to both sides (AI left / social right)",
+  "收归到左侧栏": "Merge into left sidebar",
+  "收归到左侧栏（合并双侧栏）": "Merge into left sidebar (merge both sidebars)",
+  "粘贴 Cookie 请求头（__Secure-1PSID=...; __Secure-1PSIDTS=...）、Netscape cookies.txt 或 JSON 数组...": "Paste Cookie header (__Secure-1PSID=...; __Secure-1PSIDTS=...), Netscape cookies.txt, or JSON array...",
+  "粘贴包含 __Secure-1PSID / __Secure-1PSIDTS 的 Cookie（Header / Netscape / JSON）": "Paste Cookie containing __Secure-1PSID / __Secure-1PSIDTS (Header / Netscape / JSON)",
+  "补充遇到的问题简述（选填，例如：macOS 切号闪退 / 群聊报 TLS 错误）": "Briefly describe the problem (optional, e.g. macOS crash when switching accounts / TLS error in group chat)",
 } as const;

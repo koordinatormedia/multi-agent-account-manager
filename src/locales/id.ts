@@ -3,6 +3,8 @@
 // basis 0.9.4 yang belum ada di sana. Kunci adalah teks sumber Mandarin,
 // sama seperti locales/en.ts.
 export const indonesian = {
+  "在应用内打开登录": "Buka login di aplikasi",
+  "在应用内打开 Gemini 登录": "Buka login Gemini di aplikasi",
   "界面语言": "Bahasa",
   "跟随系统": "Sistem",
   "纽约": "New York",
@@ -2297,4 +2299,11 @@ export const backendIndonesian: Readonly<Record<string, string>> = {
   "控制队列：空闲": "Antrean Kontrol: Diam",
   "控制队列：执行中 {0} ({1}) · 排队 {2}": "Antrean Kontrol: Berjalan {0} ({1}) · Menunggu {2}",
   "刷新队列": "Muat Ulang Antrean",
+  "{0} 个账号 · {1} 个群聊": "{0} akun · {1} grup",
+  "拆分到两侧": "Pisah ke dua sisi",
+  "拆分到两侧（左 AI / 右社交）": "Pisah ke dua sisi (kiri AI / kanan sosial)",
+  "收归到左侧栏": "Satukan ke sidebar kiri",
+  "收归到左侧栏（合并双侧栏）": "Satukan ke sidebar kiri (gabung dua sidebar)",
+  "粘贴 Cookie 请求头（__Secure-1PSID=...; __Secure-1PSIDTS=...）、Netscape cookies.txt 或 JSON 数组...": "Tempel header Cookie (__Secure-1PSID=...; __Secure-1PSIDTS=...), Netscape cookies.txt, atau array JSON...",
+  "粘贴包含 __Secure-1PSID / __Secure-1PSIDTS 的 Cookie（Header / Netscape / JSON）": "Tempel Cookie berisi __Secure-1PSID / __Secure-1PSIDTS (Header / Netscape / JSON)",
 };

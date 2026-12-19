@@ -3609,7 +3609,11 @@ class AccountWebActivity : AppCompatActivity() {
             }
             return true
         }
-        if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !spec.allowedHosts.any { it == "*" }) {
+        // Remuse-pro: login Google tetap di WebView akun ini bila host auth
+        // termasuk allowedHosts penyedia; jangan lempar ke browser eksternal.
+        if (AccountSessionCoordinator.isGoogleOAuthHost(uri) &&
+            !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+        ) {
             if (isPopup) destroyPopupWebView()
             AccountSessionCoordinator.emitExternalAuthUnavailable(
                 spec.switchSeq,
