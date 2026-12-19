@@ -71,6 +71,7 @@ mod direct_chat;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
+mod google_drive;
 mod group_execution;
 mod media_cache;
 mod notes_desktop_tools;

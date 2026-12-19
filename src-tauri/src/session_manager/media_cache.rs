@@ -769,7 +769,10 @@ impl SessionManager {
     if has_handoff_attachment {
       return false;
     }
-    if hop_depth == 0 {
+    // Ruang saling chat: lampiran pengguna DAN media gambar/video hasil
+    // akun sebelumnya diteruskan ke giliran berikutnya (semua hop).
+    let _ = hop_depth;
+    if true {
       return true;
     }
     if hop_depth == 1 {
@@ -885,7 +888,32 @@ impl SessionManager {
       let Some(um) = grp.messages.iter().find(|m| m.id == user_msg_id && m.role == "user") else {
         return Vec::new();
       };
-      (locked.app_data_dir.clone(), um.media.clone())
+      let mut items = um.media.clone();
+      // Media gambar/video dari jawaban akun sebelumnya dalam putaran yang
+      // sama ikut diteruskan agar akun berikutnya benar-benar melihatnya.
+      // Batas jujur: hanya media yang sudah ter-cache lokal; video hanya
+      // diteruskan bila jalur penyedia penerima menerima lampiran video,
+      // bila ditolak penyedia, teks konteks tetap sampai.
+      for m in grp.messages.iter().filter(|m| {
+        m.role != "user"
+          && m.task.as_ref().is_some_and(|t| t.user_msg_id == user_msg_id)
+          && !m.media.is_empty()
+      }) {
+        for att in &m.media {
+          let mime = att.mime_type.as_deref().unwrap_or("");
+          let kind = att.kind.as_str();
+          let is_visual = mime.starts_with("image/")
+            || mime.starts_with("video/")
+            || matches!(kind, "image" | "video" | "photo");
+          if is_visual
+            && !items.iter().any(|x| x.local_path.is_some() && x.local_path == att.local_path)
+          {
+            items.push(att.clone());
+          }
+        }
+      }
+      items.truncate(8);
+      (locked.app_data_dir.clone(), items)
     };
     Self::load_cached_attachments_from_media(&app_data_dir, &items)
   }
@@ -1014,6 +1042,103 @@ impl SessionManager {
       data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
       text_content,
     })
+  }
+
+
+  fn dir_stats(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64; let mut count = 0usize;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+      for ent in rd.flatten() {
+        if let Ok(m) = ent.metadata() { if m.is_file() { bytes += m.len(); count += 1; } }
+      }
+    }
+    (bytes, count)
+  }
+
+  pub async fn storage_report(&self) -> serde_json::Value {
+    let (app_data_dir, referenced, msg_count, old_count) = {
+      let locked = self.inner.lock().await;
+      let mut referenced = std::collections::HashSet::new();
+      let mut msg_count = 0usize; let mut old_count = 0usize;
+      let cutoff = crate::storage::now_ms().saturating_sub(90 * 24 * 3600 * 1000);
+      for g in &locked.store.group_chats {
+        for m in &g.messages {
+          msg_count += 1;
+          if m.created_at_ms > 0 && m.created_at_ms < cutoff { old_count += 1; }
+          for att in &m.media { if let Some(lp) = &att.local_path { referenced.insert(lp.clone()); } }
+        }
+      }
+      (locked.app_data_dir.clone(), referenced, msg_count, old_count)
+    };
+    let cache_dir = app_data_dir.join("media_cache");
+    let (media_bytes, media_count) = Self::dir_stats(&cache_dir);
+    let mut unref_bytes = 0u64; let mut unref_count = 0usize;
+    if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+      for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if !referenced.contains(&name) {
+          if let Ok(m) = ent.metadata() { if m.is_file() { unref_bytes += m.len(); unref_count += 1; } }
+        }
+      }
+    }
+    let log_bytes: u64 = ["diagnostics.log", "diagnostics.log.1"].iter()
+      .filter_map(|n| std::fs::metadata(app_data_dir.join(n)).ok()).map(|m| m.len()).sum();
+    serde_json::json!({
+      "mediaCacheBytes": media_bytes, "mediaCacheCount": media_count,
+      "unreferencedBytes": unref_bytes, "unreferencedCount": unref_count,
+      "logBytes": log_bytes, "groupMessageCount": msg_count, "oldGroupMessageCount": old_count
+    })
+  }
+
+  /// Pembersihan terpilih pengguna. Tidak menyentuh akun/sesi/profil.
+  pub async fn cleanup_storage(
+    &self,
+    unreferenced_media: bool,
+    all_media: bool,
+    logs: bool,
+    old_group_messages: bool,
+  ) -> Result<serde_json::Value, String> {
+    let (app_data_dir, referenced) = {
+      let mut locked = self.inner.lock().await;
+      let mut referenced = std::collections::HashSet::new();
+      if old_group_messages {
+        let cutoff = crate::storage::now_ms().saturating_sub(90 * 24 * 3600 * 1000);
+        for g in locked.store.group_chats.iter_mut() {
+          g.messages.retain(|m| m.created_at_ms == 0 || m.created_at_ms >= cutoff);
+        }
+        locked.persist_or_notify(MessageWrites::All);
+      }
+      for g in &locked.store.group_chats {
+        for m in &g.messages {
+          for att in &m.media { if let Some(lp) = &att.local_path { referenced.insert(lp.clone()); } }
+        }
+      }
+      (locked.app_data_dir.clone(), referenced)
+    };
+    let mut freed = 0u64; let mut removed = 0usize;
+    let cache_dir = app_data_dir.join("media_cache");
+    if all_media || unreferenced_media {
+      if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+        for ent in rd.flatten() {
+          let name = ent.file_name().to_string_lossy().to_string();
+          if !all_media && referenced.contains(&name) { continue; }
+          if let Ok(m) = ent.metadata() {
+            if m.is_file() && std::fs::remove_file(ent.path()).is_ok() {
+              freed += m.len(); removed += 1;
+            }
+          }
+        }
+      }
+    }
+    if logs {
+      for n in ["diagnostics.log", "diagnostics.log.1"] {
+        let path = app_data_dir.join(n);
+        if let Ok(m) = std::fs::metadata(&path) {
+          if std::fs::remove_file(&path).is_ok() { freed += m.len(); removed += 1; }
+        }
+      }
+    }
+    Ok(serde_json::json!({ "freedBytes": freed, "removedCount": removed }))
   }
 
   pub async fn save_cached_media_to_downloads(

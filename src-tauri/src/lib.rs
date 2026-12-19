@@ -2815,6 +2815,60 @@ async fn load_chat_history(
   mgr.load_chat_history(owner, before).await
 }
 
+
+#[tauri::command]
+async fn storage_report(mgr: State<'_, Arc<SessionManager>>) -> Result<serde_json::Value, String> {
+  Ok(mgr.storage_report().await)
+}
+
+#[tauri::command]
+async fn cleanup_storage(
+  mgr: State<'_, Arc<SessionManager>>,
+  unreferenced_media: bool,
+  all_media: bool,
+  logs: bool,
+  old_group_messages: bool,
+) -> Result<serde_json::Value, String> {
+  mgr.cleanup_storage(unreferenced_media, all_media, logs, old_group_messages).await
+}
+
+#[tauri::command]
+async fn drive_status(mgr: State<'_, Arc<SessionManager>>) -> Result<serde_json::Value, String> {
+  Ok(mgr.drive_status().await)
+}
+
+#[tauri::command]
+async fn drive_set_mode(mgr: State<'_, Arc<SessionManager>>, mode: String) -> Result<serde_json::Value, String> {
+  mgr.drive_set_mode(mode).await
+}
+
+#[tauri::command]
+async fn drive_connect(app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview, client_id: String, client_secret: String) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" { return Err("Hanya halaman utama yang bisa menghubungkan Drive".to_string()); }
+  mgr.drive_connect(&app, client_id, client_secret).await
+}
+
+#[tauri::command]
+async fn drive_disconnect(mgr: State<'_, Arc<SessionManager>>) -> Result<serde_json::Value, String> {
+  mgr.drive_disconnect().await
+}
+
+#[tauri::command]
+async fn drive_upload_media(mgr: State<'_, Arc<SessionManager>>, delete_local: bool) -> Result<serde_json::Value, String> {
+  mgr.drive_upload_media(delete_local).await
+}
+
+#[tauri::command]
+async fn drive_download_media(mgr: State<'_, Arc<SessionManager>>) -> Result<serde_json::Value, String> {
+  mgr.drive_download_media().await
+}
+
+#[tauri::command]
+async fn drive_upload_backup(app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview, passphrase: String) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" { return Err("Hanya halaman utama yang bisa backup ke Drive".to_string()); }
+  mgr.drive_upload_backup(&app, passphrase).await
+}
+
 #[tauri::command]
 async fn load_cached_media(
   app: AppHandle,
@@ -3677,6 +3731,15 @@ pub fn run() {
       retry_group_message,
       resolve_group_approval,
       load_cached_media,
+      storage_report,
+      cleanup_storage,
+      drive_status,
+      drive_set_mode,
+      drive_connect,
+      drive_disconnect,
+      drive_upload_media,
+      drive_download_media,
+      drive_upload_backup,
       load_chat_history,
       save_cached_media_to_downloads,
       sync_group_message_reply,

@@ -155,6 +155,15 @@ async function requestNotificationPermissionUi(
 }
 let settingsCardsInitFor: object | null = null;
 let settingsImportMessage = "";
+let storageReport: { mediaCacheBytes:number; mediaCacheCount:number; unreferencedBytes:number; unreferencedCount:number; logBytes:number; groupMessageCount:number; oldGroupMessageCount:number } | null = null;
+let storageMessage = "";
+let storageBusy = false;
+let driveStatus: { mode: string; connected: boolean; email: string; hasClientId: boolean; uploadedCount: number } | null = null;
+let driveBusy = false;
+let driveMessage = "";
+async function refreshDriveStatus(): Promise<void> {
+  try { driveStatus = await invoke<typeof driveStatus>("drive_status"); } catch { driveStatus = null; }
+}
 
 function trackFeature(feature: string): void {
   const clean = feature.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "_").slice(0, 64);
@@ -7784,7 +7793,7 @@ function rerenderPreservingScroll(): void {
   render();
 }
 
-function formatBytes(bytes: number): string {
+function formatStorageBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
   let idx = 0;
@@ -7803,9 +7812,9 @@ function formatProgressSummary(evt: UpdateProgressEvent): string {
   if (evt.stage === "needs_permission") return t("待授权");
   const pct = typeof evt.percent === "number" ? `${evt.percent}%` : "";
   const transferred = evt.total
-    ? `${formatBytes(evt.downloaded)} / ${formatBytes(evt.total)}`
+    ? `${formatStorageBytes(evt.downloaded)} / ${formatStorageBytes(evt.total)}`
     : evt.downloaded > 0
-      ? formatBytes(evt.downloaded)
+      ? formatStorageBytes(evt.downloaded)
       : "";
   if (pct && transferred) return `${pct} · ${transferred}`;
   return pct || transferred;
@@ -8189,7 +8198,7 @@ function renderUpdateModal(): string {
             ? `<span>→</span><span class="update-version-pill latest">${tHtml("最新 v{0}", escapeHtml(res.latestVersion))}</span>`
             : ""
         }
-        ${res.size ? `<span class="update-size-label">${escapeHtml(formatBytes(res.size))}</span>` : ""}
+        ${res.size ? `<span class="update-size-label">${escapeHtml(formatStorageBytes(res.size))}</span>` : ""}
       </div>
     `
     : `<div class="modal-desc">${tHtml("正在连接 GitHub Releases 检查版本信息...")}</div>`;
@@ -9790,7 +9799,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="modal-desc">Sinkron &amp; backup akun</span>
           <button id="settings-open-sync-btn" class="btn mini-test-btn primary" type="button">Buka Sinkron</button>
         </div>
-        <div class="modal-hint">Backup terenkripsi (.maam), WebDAV, dan sinkron antarperangkat diatur di halaman Sinkron.</div>
+        <div class="modal-hint">Backup terenkripsi (.maam) berisi akun + sesi login, grup, dan konfigurasi aplikasi, dilindungi kata sandi yang kamu buat — tanpa kata sandi itu backup tidak bisa dibuka. Ekspor/impor, WebDAV, dan sinkron antarperangkat diatur di halaman Sinkron.</div>
       </div>
       <div class="setting-field">
         <div class="setting-field-head">
@@ -9806,6 +9815,43 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
 
+
+    const penyimpananHtml = `
+      <div class="setting-field">
+        <div class="setting-field-head"><span class="modal-desc">Cache &amp; data lama</span>
+        <button id="rp-storage-refresh-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>Hitung ukuran</button></div>
+        <div class="modal-hint">${storageReport ? `Cache media ${formatStorageBytes(storageReport.mediaCacheBytes)} (${storageReport.mediaCacheCount} file, ${formatStorageBytes(storageReport.unreferencedBytes)} tidak terpakai) · log ${formatStorageBytes(storageReport.logBytes)} · pesan grup ${storageReport.groupMessageCount} (${storageReport.oldGroupMessageCount} lebih dari 90 hari).` : "Ketuk Hitung ukuran untuk melihat pemakaian penyimpanan. Akun, sesi login, dan profil tidak pernah dihapus dari sini."}</div>
+        <label class="setting-row"><span class="setting-label">Cache media tidak terpakai<small class="rp-setting-sub">Aman: file yang tidak lagi dirujuk pesan mana pun.</small></span><input id="rp-clean-unref" class="setting-checkbox" type="checkbox" checked /></label>
+        <label class="setting-row"><span class="setting-label">Log diagnostik</span><input id="rp-clean-logs" class="setting-checkbox" type="checkbox" checked /></label>
+        <label class="setting-row"><span class="setting-label">Semua cache media<small class="rp-setting-sub">Peringatan: gambar/video lama di grup tidak bisa ditampilkan lagi.</small></span><input id="rp-clean-all-media" class="setting-checkbox" type="checkbox" /></label>
+        <label class="setting-row"><span class="setting-label">Pesan grup lebih dari 90 hari<small class="rp-setting-sub">Peringatan: riwayat lama terhapus permanen. Backup dulu bila perlu.</small></span><input id="rp-clean-old-msgs" class="setting-checkbox" type="checkbox" /></label>
+        <div class="preset-chips"><button id="rp-storage-clean-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>${storageBusy?"Membersihkan…":"Bersihkan yang dipilih"}</button></div>
+        ${storageMessage?`<div class="modal-hint" role="status">${escapeHtml(storageMessage)}</div>`:""}
+      </div>
+      <div class="setting-field">
+        <div class="setting-field-head"><span class="modal-desc">Penyimpanan media</span></div>
+        <div class="preset-chips" role="radiogroup" aria-label="Penyimpanan media">
+          <button id="rp-media-local-btn" class="btn mini-test-btn${!driveStatus || driveStatus.mode !== "drive" ? " primary" : ""}" type="button" ${driveBusy?"disabled":""}>Lokal (bawaan)</button>
+          <button id="rp-media-drive-btn" class="btn mini-test-btn${driveStatus?.mode === "drive" ? " primary" : ""}" type="button" ${driveBusy?"disabled":""}>Google Drive</button>
+        </div>
+        <div class="modal-hint">${driveStatus?.connected ? `Terhubung ke Google Drive${driveStatus.email ? ` (${escapeHtml(driveStatus.email)})` : ""} · folder khusus Remuse-pro · ${driveStatus.uploadedCount} media sudah di Drive. Akun Drive ini melekat ke akun Google yang kamu hubungkan sendiri, bukan ke akun Muse/Gemini/ChatGPT.` : "Belum terhubung. Lokal tetap bawaan: media gambar/video antar akun tersimpan di perangkat. Pilih Google Drive supaya media dan backup tersimpan di Drive-mu dan memori perangkat ringan; membuka media lama butuh internet."}</div>
+        ${driveStatus?.connected ? `
+        <div class="preset-chips">
+          <button id="rp-drive-upload-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Memproses…":"Unggah media ke Drive"}</button>
+          <button id="rp-drive-download-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Unduh media dari Drive</button>
+          <button id="rp-drive-disconnect-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Putus / ganti akun</button>
+        </div>
+        <label class="setting-row"><span class="setting-label">Hapus media lokal sesudah unggah<small class="rp-setting-sub">Hanya berlaku mode Google Drive; media bisa diunduh kembali.</small></span><input id="rp-drive-delete-local" class="setting-checkbox" type="checkbox" checked /></label>
+        <div class="proxy-input-row">
+          <input id="rp-drive-backup-pass" class="modal-input" type="password" autocomplete="off" placeholder="Kata sandi backup .maam" ${driveBusy?"disabled":""} />
+          <button id="rp-drive-backup-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Backup ke Drive</button>
+        </div>` : `
+        <div class="modal-hint">Cara menghubungkan: buat OAuth Client ID sendiri (tipe Desktop app) di Google Cloud Console, aktifkan Google Drive API, lalu tempel di bawah. Aplikasi ini tidak membawa Client ID bawaan. Login membuka browser sistem; di HP jangan tutup aplikasi selama login.</div>
+        <input id="rp-drive-client-id" class="modal-input" autocomplete="off" spellcheck="false" placeholder="OAuth Client ID Google" ${driveBusy?"disabled":""} />
+        <input id="rp-drive-client-secret" class="modal-input" type="password" autocomplete="off" placeholder="OAuth Client Secret" ${driveBusy?"disabled":""} />
+        <div class="preset-chips"><button id="rp-drive-connect-btn" class="btn mini-test-btn primary" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Menunggu login Google…":"Hubungkan Google Drive"}</button></div>`}
+        ${driveMessage?`<div class="modal-hint" role="status">${escapeHtml(driveMessage)}</div>`:""}
+      </div>`;
     const pembaruanHtml = `
       <div class="setting-field">
         <div class="setting-field-head">
@@ -9831,6 +9877,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { id: "akun-proxy", title: "Akun & Proxy", sub: "Proxy satu pintu di dialog akun, kolam proxy", body: akunProxyHtml },
       { id: "kuota", title: "Kuota & Monitor", sub: "Sisa kuota, reset, token ekstra", body: kuotaHtml },
       { id: "sinkron", title: "Sinkron & Backup", sub: "Backup .maam, WebDAV, ekspor pengaturan", body: sinkronHtml },
+      { id: "penyimpanan", title: "Penyimpanan", sub: "Cache media, log, data lama", body: penyimpananHtml },
       { id: "notifikasi", title: "Notifikasi", sub: "Pemberitahuan & bunyi balasan", body: notificationsTabHtml },
       { id: "pembaruan", title: "Pembaruan & Tentang", sub: "Versi dan pembaruan Remuse-pro", body: pembaruanHtml },
       { id: "lanjutan", title: "Lanjutan", sub: "Protokol, statistik, integrasi, debug", body: lanjutanHtml },
@@ -21120,6 +21167,63 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     settingsImportMessage = "Pengaturan diekspor ke remusepro-pengaturan.json (tanpa cookie/sesi/kata sandi/token).";
     rerenderPreservingScroll();
   });
+
+
+  document.querySelector("#rp-storage-refresh-btn")?.addEventListener("click", async () => {
+    storageBusy = true; rerenderPreservingScroll();
+    try { storageReport = await invoke("storage_report"); storageMessage = ""; }
+    catch (e) { storageMessage = `Gagal menghitung: ${String(e)}`; }
+    storageBusy = false; rerenderPreservingScroll();
+  });
+  document.querySelector("#rp-storage-clean-btn")?.addEventListener("click", async () => {
+    const unref = document.querySelector<HTMLInputElement>("#rp-clean-unref")?.checked ?? false;
+    const logs = document.querySelector<HTMLInputElement>("#rp-clean-logs")?.checked ?? false;
+    const allMedia = document.querySelector<HTMLInputElement>("#rp-clean-all-media")?.checked ?? false;
+    const oldMsgs = document.querySelector<HTMLInputElement>("#rp-clean-old-msgs")?.checked ?? false;
+    if (!unref && !logs && !allMedia && !oldMsgs) { storageMessage = "Tidak ada yang dipilih."; rerenderPreservingScroll(); return; }
+    if ((allMedia || oldMsgs) && !window.confirm("Peringatan: pilihan ini menghapus permanen. Gambar/video lama tidak bisa ditampilkan lagi dan/atau riwayat grup lama hilang. Lanjutkan?")) return;
+    storageBusy = true; rerenderPreservingScroll();
+    try {
+      const res = await invoke<{ freedBytes: number; removedCount: number }>("cleanup_storage", {
+        unreferencedMedia: unref, allMedia, logs, oldGroupMessages: oldMsgs,
+      });
+      storageReport = await invoke("storage_report");
+      storageMessage = `Selesai: ${formatStorageBytes(res.freedBytes)} dibebaskan (${res.removedCount} file).`;
+    } catch (e) { storageMessage = `Gagal membersihkan: ${String(e)}`; }
+    storageBusy = false; rerenderPreservingScroll();
+  });
+
+  if (!driveStatus) { void refreshDriveStatus().then(() => rerenderPreservingScroll()); }
+  const driveRun = async (fn: () => Promise<string>) => {
+    driveBusy = true; driveMessage = ""; rerenderPreservingScroll();
+    try { driveMessage = await fn(); await refreshDriveStatus(); }
+    catch (e) { driveMessage = String(e); }
+    driveBusy = false; rerenderPreservingScroll();
+  };
+  document.querySelector("#rp-media-local-btn")?.addEventListener("click", () => void driveRun(async () => { await invoke("drive_set_mode", { mode: "local" }); return "Penyimpanan media: Lokal."; }));
+  document.querySelector("#rp-media-drive-btn")?.addEventListener("click", () => void driveRun(async () => { await invoke("drive_set_mode", { mode: "drive" }); return "Penyimpanan media: Google Drive. Unggah media supaya tersimpan di Drive."; }));
+  document.querySelector("#rp-drive-connect-btn")?.addEventListener("click", () => void driveRun(async () => {
+    const clientId = document.querySelector<HTMLInputElement>("#rp-drive-client-id")?.value ?? "";
+    const clientSecret = document.querySelector<HTMLInputElement>("#rp-drive-client-secret")?.value ?? "";
+    await invoke("drive_connect", { clientId, clientSecret });
+    return "Google Drive terhubung. Pilih mode Google Drive di atas.";
+  }));
+  document.querySelector("#rp-drive-disconnect-btn")?.addEventListener("click", () => void driveRun(async () => { await invoke("drive_disconnect"); return "Akun Google Drive diputus; penyimpanan kembali Lokal. File di Drive tidak dihapus."; }));
+  document.querySelector("#rp-drive-upload-btn")?.addEventListener("click", () => void driveRun(async () => {
+    const deleteLocal = document.querySelector<HTMLInputElement>("#rp-drive-delete-local")?.checked ?? false;
+    const res = await invoke<{ uploaded: number; skipped: number; freedBytes: number }>("drive_upload_media", { deleteLocal });
+    storageReport = await invoke<typeof storageReport>("storage_report").catch(() => storageReport);
+    return `Selesai: ${res.uploaded} media diunggah, ${res.skipped} sudah ada${res.freedBytes ? `, ${formatStorageBytes(res.freedBytes)} lokal dibebaskan` : ""}.`;
+  }));
+  document.querySelector("#rp-drive-download-btn")?.addEventListener("click", () => void driveRun(async () => {
+    const res = await invoke<{ downloaded: number }>("drive_download_media");
+    return `Selesai: ${res.downloaded} media diunduh kembali ke perangkat.`;
+  }));
+  document.querySelector("#rp-drive-backup-btn")?.addEventListener("click", () => void driveRun(async () => {
+    const passphrase = document.querySelector<HTMLInputElement>("#rp-drive-backup-pass")?.value ?? "";
+    const res = await invoke<{ name: string }>("drive_upload_backup", { passphrase });
+    return `Backup terenkripsi tersimpan di Drive: ${res.name}. Tanpa kata sandi backup tidak bisa dibuka.`;
+  }));
 
   const settingsImportFile = document.querySelector<HTMLInputElement>("#rp-settings-import-file");
   document.querySelector("#rp-settings-import-btn")?.addEventListener("click", () => {
