@@ -14,29 +14,70 @@ import android.widget.Toast
 object SharedTextStore {
     private const val PREFS_NAME = "maam_shared_text"
     private const val KEY_TEXT = "shared_text"
+    private const val KEY_QUEUE = "shared_text_queue"
     private const val KEY_TS = "shared_text_ts"
     private const val MAX_CHARS = 20_000
+    private const val MAX_QUEUED = 5
+
+    private fun readQueue(prefs: android.content.SharedPreferences): MutableList<String> {
+        val queue = ArrayList<String>()
+        // Format lama satu teks tetap dibaca agar share yang menunggu
+        // dari versi sebelumnya tidak hilang.
+        prefs.getString(KEY_TEXT, null)?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { queue.add(it) }
+        val raw = prefs.getString(KEY_QUEUE, null)
+        if (!raw.isNullOrEmpty()) {
+            runCatching {
+                val array = org.json.JSONArray(raw)
+                for (i in 0 until array.length()) {
+                    array.optString(i).trim().takeIf { it.isNotEmpty() }
+                        ?.let { queue.add(it) }
+                }
+            }
+        }
+        return queue
+    }
+
+    private fun writeQueue(
+        prefs: android.content.SharedPreferences,
+        queue: List<String>,
+    ) {
+        val editor = prefs.edit().remove(KEY_TEXT)
+        if (queue.isEmpty()) {
+            editor.remove(KEY_QUEUE).remove(KEY_TS)
+        } else {
+            editor.putString(KEY_QUEUE, org.json.JSONArray(queue).toString())
+            editor.putLong(KEY_TS, System.currentTimeMillis())
+        }
+        editor.apply()
+    }
 
     fun save(context: Context, text: String) {
         val clean = text.trim().take(MAX_CHARS)
         if (clean.isEmpty()) return
-        context.applicationContext
+        val prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_TEXT, clean)
-            .putLong(KEY_TS, System.currentTimeMillis())
-            .apply()
+        synchronized(this) {
+            val queue = readQueue(prefs)
+            // Share berikutnya tidak menimpa teks yang belum diambil;
+            // antrean dibatasi, yang paling lama dibuang bila penuh.
+            queue.add(clean)
+            while (queue.size > MAX_QUEUED) queue.removeAt(0)
+            writeQueue(prefs, queue)
+        }
     }
 
-    /** Ambil teks tersimpan lalu hapus. Mengembalikan null bila tidak ada. */
+    /** Ambil teks tertua lalu hapus dari antrean. Null bila kosong. */
     fun take(context: Context): String? {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val text = prefs.getString(KEY_TEXT, null)?.trim()?.takeIf { it.isNotEmpty() }
-        if (text != null) {
-            prefs.edit().remove(KEY_TEXT).remove(KEY_TS).apply()
+        synchronized(this) {
+            val queue = readQueue(prefs)
+            if (queue.isEmpty()) return null
+            val text = queue.removeAt(0)
+            writeQueue(prefs, queue)
+            return text
         }
-        return text
     }
 }
 

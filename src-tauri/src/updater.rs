@@ -216,8 +216,23 @@ fn validate_download_url(raw: &str) -> Result<Url, String> {
     return Err("仅允许通过 HTTPS 下载更新包".to_string());
   }
   let host = parsed.host_str().ok_or_else(|| "更新地址缺少主机名".to_string())?;
-  if !is_allowed_github_host(host) && !is_allowed_server_host(host) {
+  if is_allowed_server_host(host) || is_allowed_http_loopback(&parsed) {
+    return Ok(parsed);
+  }
+  if !is_allowed_github_host(host) {
     return Err(format!("不支持的更新源主机: {host}"));
+  }
+  // Host GitHub saja tidak cukup: paket harus dari rilis repo
+  // Remuse-pro sendiri, bukan repo GitHub mana pun yang URL-nya
+  // ditempel/dikirim ke perintah instal.
+  let lower_host = host.to_ascii_lowercase();
+  let path = parsed.path();
+  let from_own_release = lower_host == "github.com"
+    && path
+      .to_ascii_lowercase()
+      .starts_with("/koordinatormedia/multi-agent-account-manager/releases/download/");
+  if !from_own_release {
+    return Err("Paket update hanya diterima dari rilis GitHub Remuse-pro.".to_string());
   }
   Ok(parsed)
 }
@@ -897,8 +912,19 @@ pub async fn download_and_install_update(
   req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
   let validated_url = validate_download_url(&req.download_url)?;
+  // Paket tanpa SHA-256 tidak pernah dipasang: manifest latest.json
+  // dan GitHub API sama-sama menyediakan digest-nya.
+  if extract_sha256_digest(req.sha256.as_deref()).is_none() {
+    return Err("Paket update tidak memiliki SHA-256 yang valid, instal dibatalkan.".to_string());
+  }
   let _guard = UpdateLockGuard::try_acquire()?;
   let current_version = app.package_info().version.to_string();
+  if is_newer_version(&req.version, &current_version) {
+    return Err(format!(
+      "Versi paket {} lebih lama dari versi terpasang {current_version}; downgrade dibatalkan.",
+      clean_version(&req.version)
+    ));
+  }
   let user_agent = format!("multi-agent-account-manager/{current_version}");
   let fallback_name = default_filename_for_platform(&req.version, validated_url.as_str());
   let filename = sanitize_filename(req.filename.as_deref(), &fallback_name);
@@ -1608,7 +1634,7 @@ mod tests {
     assert_eq!(resolve_thanks_avatar_url(&cfg.binance[0], false), None);
 
     let fb = fallback_special_thanks();
-    assert_eq!(fb.title, "特别感谢");
+    assert_eq!(fb.title, "Komunitas Remuse-pro");
     assert_eq!(fb.source, "fallback");
 
     let wrapped = serde_json::json!({
@@ -1629,5 +1655,28 @@ mod tests {
     let flat: serde_json::Value = serde_json::from_str(raw).expect("flat json");
     let parsed_flat = parse_remote_thanks_config(flat).expect("parse flat thanks");
     assert_eq!(parsed_flat.wechat.len(), 1);
+  }
+
+  #[test]
+  fn update_download_url_only_from_own_github_release() {
+    assert!(validate_download_url(
+      "https://github.com/koordinatormedia/multi-agent-account-manager/releases/download/v1.0.3/account-manager-android-universal-release.apk"
+    )
+    .is_ok());
+    // Repo GitHub lain, host unduhan langsung, dan http ditolak.
+    assert!(validate_download_url(
+      "https://github.com/penyerang/repo/releases/download/v9/setup.exe"
+    )
+    .is_err());
+    assert!(validate_download_url(
+      "https://objects.githubusercontent.com/github-production-release-asset/1/setup.exe"
+    )
+    .is_err());
+    assert!(validate_download_url(
+      "http://github.com/koordinatormedia/multi-agent-account-manager/releases/download/v1.0.3/setup.exe"
+    )
+    .is_err());
+    assert!(is_newer_version("1.0.2", "1.0.3"));
+    assert!(!is_newer_version("1.0.3", "1.0.2"));
   }
 }

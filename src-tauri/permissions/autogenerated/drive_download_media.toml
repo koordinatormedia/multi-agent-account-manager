@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drive-download-media"
+description = "Enables the drive_download_media command without any pre-configured scope."
+commands.allow = ["drive_download_media"]
+
+[[permission]]
+identifier = "deny-drive-download-media"
+description = "Denies the drive_download_media command without any pre-configured scope."
+commands.deny = ["drive_download_media"]

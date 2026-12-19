@@ -3278,12 +3278,14 @@ impl SessionManager {
             1,
           )
         } else {
+          // Mode template: pertahankan batas lama 2 target eksplisit;
+          // cabang kedua antre di kunci giliran, tidak paralel.
           Self::select_a2a_relay_targets(
             &reply_text,
             &actual_key,
             &eligible_members,
             &visited,
-            1,
+            2,
             allow_return,
             max_revisits,
           )
@@ -3673,13 +3675,34 @@ impl SessionManager {
           break;
         }
         self.emit_snapshot(&app, &snap);
-        // Lanjut dalam loop yang sama (kunci giliran tetap dipegang),
-        // bukan spawn paralel: satu target, satu akun aktif.
+        // Target pertama lanjut dalam loop yang sama (kunci giliran
+        // tetap dipegang): satu akun aktif pada satu waktu. Cabang
+        // tambahan (mode template bisa membuat >1 pesan antre) tidak
+        // boleh ditinggal: spawn chain-nya, ia antre di kunci giliran
+        // yang sama dan berhenti bila pengguna menekan stop selama
+        // menunggu (stop_ver dibaca sebelum menunggu kunci).
+        let mut spawned_iter = spawned.into_iter();
         let Some((target_key, new_msg_id, relay_prompt, next_hop_opt)) =
-          spawned.into_iter().next()
+          spawned_iter.next()
         else {
           break;
         };
+        for (extra_key, extra_msg_id, extra_prompt, extra_hop_opt) in spawned_iter {
+          let mgr_extra = Arc::clone(self);
+          let app_extra = app.clone();
+          let gid_extra = group_id.clone();
+          let uid_extra = user_msg_id.clone();
+          tauri::async_runtime::spawn(mgr_extra.run_group_a2a_chain(
+            app_extra,
+            gid_extra,
+            extra_key,
+            extra_msg_id,
+            uid_extra,
+            extra_prompt,
+            extra_hop_opt.unwrap_or(hop_depth + 1),
+            None,
+          ));
+        }
         member_key = target_key;
         msg_id = new_msg_id;
         raw_user_content = relay_prompt;

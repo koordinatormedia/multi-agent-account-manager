@@ -52,6 +52,18 @@ class GroupRelayForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    /**
+     * Android 15+ membatasi foreground service dataSync (maks ~6 jam
+     * per 24 jam); sistem memanggil ini sebelum menghentikan paksa.
+     * Berhenti sendiri dengan bersih; Rust akan menyalakan lagi dari
+     * snapshot berikutnya bila grup masih aktif dan batas sistem
+     * mengizinkan.
+     */
+    override fun onTimeout(startId: Int) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()

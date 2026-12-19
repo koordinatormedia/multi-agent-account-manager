@@ -167,6 +167,22 @@ const APP_COMMANDS: &[&str] = &[
   "test_mcp_server",
   "pick_local_attachment_files",
   "stop_group_relay",
+  "measure_muse_ping",
+  "storage_report",
+  "cleanup_storage",
+  "drive_status",
+  "drive_set_mode",
+  "drive_connect",
+  "drive_disconnect",
+  "drive_upload_media",
+  "drive_download_media",
+  "drive_upload_backup",
+  "get_desktop_queue_status",
+  "record_telemetry_feature",
+  "record_client_diagnostic_log",
+  "build_diagnostic_preview",
+  "export_diagnostic_bundle",
+  "submit_diagnostic_report",
 ];
 
 fn inject_local_build_env() {

@@ -3,4 +3,7 @@
     <files-path name="app_downloads" path="Download/" />
     <external-files-path name="external_app_downloads" path="Download/" />
     <external-path name="public_downloads" path="Download/" />
+    <!-- APK update otomatis di cacheDir/updates, dibuka installer sistem
+         lewat authority downloadprovider milik aplikasi sendiri. -->
+    <cache-path name="app_updates" path="updates/" />
 </paths>

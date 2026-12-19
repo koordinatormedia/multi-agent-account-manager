@@ -672,6 +672,265 @@ impl AccountStorage {
     Ok(messages)
   }
 
+  /// Nama file media_cache yang masih dirujuk pesan mana pun
+  /// (grup + direct + topik arsip, termasuk riwayat dingin di DB
+  /// yang tidak ada di jendela memori), plus jumlah pesan grup dan
+  /// yang lebih tua dari `cutoff_ms`. `complete=false` berarti DB
+  /// tidak terbaca sehingga daftar rujukan tidak boleh dipakai
+  /// untuk menghapus media "tak terpakai".
+  pub fn referenced_media_and_group_stats(
+    &self,
+    store: &AccountsStoreFile,
+    cutoff_ms: u64,
+  ) -> (HashSet<String>, usize, usize, bool) {
+    let mut referenced = HashSet::new();
+    let mut collect = |messages: &[GroupChatMessage], referenced: &mut HashSet<String>| {
+      for message in messages {
+        for att in &message.media {
+          if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            referenced.insert(lp.to_string());
+          }
+        }
+      }
+    };
+    for group in &store.group_chats {
+      collect(&group.messages, &mut referenced);
+    }
+    for chat in &store.cue_direct_chats {
+      collect(&chat.messages, &mut referenced);
+      for topic in &chat.archived_topics {
+        collect(&topic.messages, &mut referenced);
+      }
+    }
+    let in_memory_group_count: usize =
+      store.group_chats.iter().map(|g| g.messages.len()).sum();
+    let in_memory_old_count: usize = store
+      .group_chats
+      .iter()
+      .flat_map(|g| &g.messages)
+      .filter(|m| m.created_at_ms > 0 && m.created_at_ms < cutoff_ms)
+      .count();
+
+    let Some(database) = &self.database else {
+      // Mode legacy: store di memori adalah seluruh data.
+      return (referenced, in_memory_group_count, in_memory_old_count, self.error.is_none());
+    };
+    let Ok(database) = database.lock() else {
+      return (referenced, in_memory_group_count, in_memory_old_count, false);
+    };
+    let Ok(mut statement) = database
+      .connection
+      .prepare("SELECT owner,payload FROM messages")
+    else {
+      return (referenced, in_memory_group_count, in_memory_old_count, false);
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+      return (referenced, in_memory_group_count, in_memory_old_count, false);
+    };
+    let mut group_count = 0usize;
+    let mut old_count = 0usize;
+    for row in rows {
+      let Ok((owner, payload)) = row else {
+        return (referenced, in_memory_group_count, in_memory_old_count, false);
+      };
+      let Ok(message) = serde_json::from_str::<GroupChatMessage>(&payload) else {
+        continue;
+      };
+      collect(std::slice::from_ref(&message), &mut referenced);
+      if owner.starts_with("group:") {
+        group_count += 1;
+        if message.created_at_ms > 0 && message.created_at_ms < cutoff_ms {
+          old_count += 1;
+        }
+      }
+    }
+    (referenced, group_count, old_count, true)
+  }
+
+  /// Hapus pesan grup yang lebih tua dari `cutoff_ms`, termasuk
+  /// riwayat dingin di DB (bukan hanya jendela memori), lalu tulis
+  /// ulang posisi thread agar tetap berurutan. Pesan yang masih
+  /// aktif (antre/kirim/streaming/menunggu persetujuan) dipertahankan.
+  /// Mengembalikan jumlah pesan terhapus; `store` diganti hasil muat
+  /// ulang dari DB agar indeks dan jendela memori konsisten.
+  pub fn prune_old_group_messages(
+    &mut self,
+    store: &mut AccountsStoreFile,
+    cutoff_ms: u64,
+  ) -> Result<usize, String> {
+    let keep = |message: &GroupChatMessage| {
+      message.created_at_ms == 0
+        || message.created_at_ms >= cutoff_ms
+        || matches!(
+          message.status,
+          GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::WaitingApproval
+        )
+    };
+    if self.database.is_none() {
+      if let Some(legacy) = &self.legacy {
+        let mut removed = 0usize;
+        for group in &mut store.group_chats {
+          let before = group.messages.len();
+          group.messages.retain(&keep);
+          removed += before - group.messages.len();
+        }
+        save_store_atomic(legacy, store)?;
+        return Ok(removed);
+      }
+      return Err(self.error.clone().unwrap_or_else(|| "本地存储不可用".to_string()));
+    }
+
+    let database = self
+      .database
+      .as_mut()
+      .expect("database checked above")
+      .get_mut()
+      .map_err(|_| "数据库状态异常".to_string())?;
+    // Flush keadaan memori dulu agar yang ditulis ulang adalah data
+    // terbaru, bukan salinan DB yang tertinggal.
+    database
+      .save(store, MessageWrites::All)
+      .map_err(|error| format!("保存本地数据失败：{error}"))?;
+
+    let removed = {
+      let transaction = database
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+      let owners: Vec<String> = {
+        let mut statement = transaction
+          .prepare("SELECT owner FROM threads WHERE owner LIKE 'group:%'")
+          .map_err(|error| error.to_string())?;
+        let rows = statement
+          .query_map([], |row| row.get::<_, String>(0))
+          .map_err(|error| error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+          .map_err(|error| error.to_string())?
+      };
+      let mut removed_total = 0usize;
+      for owner in &owners {
+        let messages: Vec<GroupChatMessage> = {
+          let mut statement = transaction
+            .prepare(
+              "SELECT m.payload,t.payload FROM messages m
+               LEFT JOIN tasks t ON m.owner=t.owner AND m.id=t.id
+               WHERE m.owner=?1 ORDER BY m.position",
+            )
+            .map_err(|error| error.to_string())?;
+          let rows = statement
+            .query_map([owner], |row| {
+              Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|error| error.to_string())?;
+          let mut parsed = Vec::new();
+          for row in rows {
+            let (payload, task) = row.map_err(|error| error.to_string())?;
+            let mut message: GroupChatMessage =
+              serde_json::from_str(&payload).map_err(|error| error.to_string())?;
+            message.task = task
+              .as_deref()
+              .map(serde_json::from_str)
+              .transpose()
+              .map_err(|error| error.to_string())?;
+            parsed.push(message);
+          }
+          parsed
+        };
+        let retained: Vec<GroupChatMessage> =
+          messages.into_iter().filter(&keep).collect();
+        let removed_here = {
+          // Jumlah awal dihitung dari baris DB sebelum filter.
+          let count: usize = transaction
+            .query_row(
+              "SELECT COUNT(*) FROM messages WHERE owner=?1",
+              [owner],
+              |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+          count - retained.len()
+        };
+        if removed_here == 0 {
+          continue;
+        }
+        removed_total += removed_here;
+        transaction
+          .execute("DELETE FROM tasks WHERE owner=?1", [owner])
+          .map_err(|error| error.to_string())?;
+        transaction
+          .execute("DELETE FROM messages WHERE owner=?1", [owner])
+          .map_err(|error| error.to_string())?;
+        if retained.is_empty() {
+          transaction
+            .execute("DELETE FROM threads WHERE owner=?1", [owner])
+            .map_err(|error| error.to_string())?;
+          continue;
+        }
+        for (position, message) in retained.iter().enumerate() {
+          if let Some(task) = &message.task {
+            let mut body = message.clone();
+            body.task = None;
+            transaction
+              .execute(
+                "INSERT INTO messages(owner,id,position,payload) VALUES(?1,?2,?3,?4)",
+                params![
+                  owner,
+                  message.id,
+                  position,
+                  serde_json::to_string(&body).map_err(|error| error.to_string())?
+                ],
+              )
+              .map_err(|error| error.to_string())?;
+            transaction
+              .execute(
+                "INSERT INTO tasks(owner,id,payload) VALUES(?1,?2,?3)",
+                params![
+                  owner,
+                  message.id,
+                  serde_json::to_string(task).map_err(|error| error.to_string())?
+                ],
+              )
+              .map_err(|error| error.to_string())?;
+          } else {
+            transaction
+              .execute(
+                "INSERT INTO messages(owner,id,position,payload) VALUES(?1,?2,?3,?4)",
+                params![
+                  owner,
+                  message.id,
+                  position,
+                  serde_json::to_string(message).map_err(|error| error.to_string())?
+                ],
+              )
+              .map_err(|error| error.to_string())?;
+          }
+        }
+        let first_live = cache_start(&retained, GROUP_WINDOW);
+        transaction
+          .execute(
+            "INSERT INTO threads(owner,first_live) VALUES(?1,?2)
+             ON CONFLICT(owner) DO UPDATE SET first_live=excluded.first_live",
+            params![owner, first_live],
+          )
+          .map_err(|error| error.to_string())?;
+      }
+      transaction.commit().map_err(|error| error.to_string())?;
+      removed_total
+    };
+
+    if removed > 0 {
+      let (loaded, index) = Reader::load(&database.connection, false)
+        .map_err(|error| format!("保存本地数据失败：{error}"))?;
+      database.index = index;
+      *store = loaded;
+    }
+    Ok(removed)
+  }
+
   pub fn save(&mut self, store: &mut AccountsStoreFile, messages: MessageWrites<'_>) -> Result<(), String> {
     if let Some(database) = &mut self.database {
       return database.get_mut().map_err(|_| "数据库状态异常".to_string())?
@@ -893,6 +1152,70 @@ mod tests {
       Some("deadbeef1234")
     );
     assert!(storage.find_sync_blob_sha256("missing.png").is_none());
+  }
+
+  #[test]
+  fn prune_old_group_messages_removes_cold_history_and_referenced_media_is_seen() {
+    let dir = TempDir::new("prune");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+
+    // 130 pesan: 20 pertama tua (di riwayat dingin sesudah jendela
+    // 120), sisanya baru. Pesan tertua membawa media terujuk.
+    let mut msgs: Vec<GroupChatMessage> = (0..130)
+      .map(|i| {
+        let mut msg = make_msg(
+          &format!("m{i}"),
+          "user",
+          &format!("msg-{i}"),
+          GroupReplyStatus::Done,
+        );
+        msg.created_at_ms = if i < 20 { 1_000 } else { 2_000_000 };
+        msg
+      })
+      .collect();
+    msgs[0].media.push(GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: String::new(),
+      mime_type: Some("image/png".to_string()),
+      name: Some("a.png".to_string()),
+      local_path: Some("cold_ref.png".to_string()),
+      text_preview: None,
+      size_bytes: Some(10),
+      sync_blob_sha256: None,
+    });
+    store.group_chats.push(make_group("g1", msgs));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert_eq!(store.group_chats[0].messages.len(), GROUP_WINDOW);
+
+    let (referenced, group_count, old_count, complete) =
+      storage.referenced_media_and_group_stats(&store, 1_000_000);
+    assert!(complete);
+    assert_eq!(group_count, 130);
+    assert_eq!(old_count, 20);
+    assert!(referenced.contains("cold_ref.png"));
+
+    let removed = storage
+      .prune_old_group_messages(&mut store, 1_000_000)
+      .unwrap();
+    assert_eq!(removed, 20);
+    assert_eq!(store.group_chats[0].messages.len(), 110);
+    assert_eq!(store.group_chats[0].messages[0].id, "m20");
+
+    // Sesudah prune, simpan + buka ulang tetap konsisten (posisi
+    // thread ditulis ulang, tidak ada celah).
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    drop(storage);
+    let (reopened, restored, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_none());
+    assert!(reopened.error().is_none());
+    assert_eq!(restored.group_chats[0].messages.len(), 110);
+    assert_eq!(restored.group_chats[0].messages[0].id, "m20");
+    let (_, group_count, old_count, complete) =
+      reopened.referenced_media_and_group_stats(&restored, 1_000_000);
+    assert!(complete);
+    assert_eq!(group_count, 110);
+    assert_eq!(old_count, 0);
   }
 
   #[test]

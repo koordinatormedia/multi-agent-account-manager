@@ -2,8 +2,13 @@
   "identifier": "manager-local-only",
   "description": "Grant account management commands strictly to the local manager webview",
   "local": true,
-  "windows": ["main", "manager"],
-  "webviews": ["manager"],
+  "windows": [
+    "main",
+    "manager"
+  ],
+  "webviews": [
+    "manager"
+  ],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -178,6 +183,22 @@
     "allow-delete-mcp-server",
     "allow-test-mcp-server",
     "allow-pick-local-attachment-files",
-    "allow-stop-group-relay"
+    "allow-stop-group-relay",
+    "allow-measure-muse-ping",
+    "allow-storage-report",
+    "allow-cleanup-storage",
+    "allow-drive-status",
+    "allow-drive-set-mode",
+    "allow-drive-connect",
+    "allow-drive-disconnect",
+    "allow-drive-upload-media",
+    "allow-drive-download-media",
+    "allow-drive-upload-backup",
+    "allow-get-desktop-queue-status",
+    "allow-record-telemetry-feature",
+    "allow-record-client-diagnostic-log",
+    "allow-build-diagnostic-preview",
+    "allow-export-diagnostic-bundle",
+    "allow-submit-diagnostic-report"
   ]
 }

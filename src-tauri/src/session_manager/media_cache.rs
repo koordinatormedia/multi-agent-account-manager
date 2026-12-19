@@ -1058,16 +1058,12 @@ impl SessionManager {
   pub async fn storage_report(&self) -> serde_json::Value {
     let (app_data_dir, referenced, msg_count, old_count) = {
       let locked = self.inner.lock().await;
-      let mut referenced = std::collections::HashSet::new();
-      let mut msg_count = 0usize; let mut old_count = 0usize;
       let cutoff = crate::storage::now_ms().saturating_sub(90 * 24 * 3600 * 1000);
-      for g in &locked.store.group_chats {
-        for m in &g.messages {
-          msg_count += 1;
-          if m.created_at_ms > 0 && m.created_at_ms < cutoff { old_count += 1; }
-          for att in &m.media { if let Some(lp) = &att.local_path { referenced.insert(lp.clone()); } }
-        }
-      }
+      // Rujukan media + hitungan pesan mencakup riwayat dingin DB
+      // dan direct chat, bukan hanya jendela grup di memori.
+      let (referenced, msg_count, old_count, _complete) = locked
+        .storage
+        .referenced_media_and_group_stats(&locked.store, cutoff);
       (locked.app_data_dir.clone(), referenced, msg_count, old_count)
     };
     let cache_dir = app_data_dir.join("media_cache");
@@ -1076,6 +1072,7 @@ impl SessionManager {
     if let Ok(rd) = std::fs::read_dir(&cache_dir) {
       for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().to_string();
+        if name.contains(".dl-") { continue; }
         if !referenced.contains(&name) {
           if let Ok(m) = ent.metadata() { if m.is_file() { unref_bytes += m.len(); unref_count += 1; } }
         }
@@ -1098,29 +1095,36 @@ impl SessionManager {
     logs: bool,
     old_group_messages: bool,
   ) -> Result<serde_json::Value, String> {
-    let (app_data_dir, referenced) = {
+    let (app_data_dir, referenced, referenced_complete, removed_messages) = {
       let mut locked = self.inner.lock().await;
-      let mut referenced = std::collections::HashSet::new();
+      let cutoff = crate::storage::now_ms().saturating_sub(90 * 24 * 3600 * 1000);
+      let mut removed_messages = 0usize;
       if old_group_messages {
-        let cutoff = crate::storage::now_ms().saturating_sub(90 * 24 * 3600 * 1000);
-        for g in locked.store.group_chats.iter_mut() {
-          g.messages.retain(|m| m.created_at_ms == 0 || m.created_at_ms >= cutoff);
-        }
-        locked.persist_or_notify(MessageWrites::All);
+        // Hapus juga riwayat dingin DB; store dimuat ulang dari DB
+        // oleh prune agar posisi thread tetap konsisten.
+        let InnerState { storage, store, .. } = &mut *locked;
+        removed_messages = storage.prune_old_group_messages(store, cutoff)?;
+        locked.notice = None;
       }
-      for g in &locked.store.group_chats {
-        for m in &g.messages {
-          for att in &m.media { if let Some(lp) = &att.local_path { referenced.insert(lp.clone()); } }
-        }
-      }
-      (locked.app_data_dir.clone(), referenced)
+      let (referenced, _msg_count, _old_count, complete) = locked
+        .storage
+        .referenced_media_and_group_stats(&locked.store, cutoff);
+      (locked.app_data_dir.clone(), referenced, complete, removed_messages)
     };
+    if unreferenced_media && !all_media && !referenced_complete {
+      return Err(
+        "Daftar media yang masih dipakai tidak bisa dibaca lengkap, jadi pembersihan media tak terpakai dibatalkan agar tidak menghapus media yang masih dirujuk."
+          .to_string(),
+      );
+    }
     let mut freed = 0u64; let mut removed = 0usize;
     let cache_dir = app_data_dir.join("media_cache");
     if all_media || unreferenced_media {
       if let Ok(rd) = std::fs::read_dir(&cache_dir) {
         for ent in rd.flatten() {
           let name = ent.file_name().to_string_lossy().to_string();
+          // Unduhan yang sedang berjalan bukan media utuh.
+          if name.contains(".dl-") { continue; }
           if !all_media && referenced.contains(&name) { continue; }
           if let Ok(m) = ent.metadata() {
             if m.is_file() && std::fs::remove_file(ent.path()).is_ok() {
@@ -1138,7 +1142,10 @@ impl SessionManager {
         }
       }
     }
-    Ok(serde_json::json!({ "freedBytes": freed, "removedCount": removed }))
+    Ok(serde_json::json!({
+      "freedBytes": freed, "removedCount": removed,
+      "removedMessages": removed_messages
+    }))
   }
 
   pub async fn save_cached_media_to_downloads(

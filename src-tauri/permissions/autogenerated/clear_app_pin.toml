@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clear-app-pin"
+description = "Enables the clear_app_pin command without any pre-configured scope."
+commands.allow = ["clear_app_pin"]
+
+[[permission]]
+identifier = "deny-clear-app-pin"
+description = "Denies the clear_app_pin command without any pre-configured scope."
+commands.deny = ["clear_app_pin"]

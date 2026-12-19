@@ -2983,41 +2983,23 @@ impl SessionManager {
     });
 
     // OAuth ChatGPT di DALAM aplikasi, bukan browser sistem/Custom
-    // Tab. Mobile: halaman authorize dibuka di WebView akun Dot;
-    // redirect http://localhost:1455/... diizinkan khusus di
-    // AccountWebActivity agar callback sampai ke listener lokal ini.
+    // Tab. Mobile dan desktop: halaman authorize dibuka di WebView
+    // akun Dot; redirect http://localhost:1455/... diizinkan khusus
+    // (AccountWebActivity di Android, on_navigation desktop) agar
+    // callback sampai ke listener lokal ini.
     // Catatan jujur: OpenAI/Google dapat menolak login di WebView
     // (disallowed_useragent/Cloudflare); jalur utama cadangan adalah
     // tempel callback/token di dialog akun (dalam aplikasi).
-    #[cfg(mobile)]
-    {
-      return self
-        .open_account_login_in_app(
-          app,
-          AccountKey {
-            provider_id: ProviderId::dot(),
-            uuid,
-          },
-          Some(auth_url),
-        )
-        .await;
-    }
-    #[cfg(desktop)]
-    {
-      let _ = auth_url;
-      // Desktop tidak membuka browser sistem lagi. Listener tetap
-      // menunggu callback yang ditempel manual; beri tahu pengguna.
-      let snap = {
-        let mut locked = self.inner.lock().await;
-        locked.notice = Some(
-          "OAuth ChatGPT di desktop tidak membuka browser sistem. Tempel Access Token, atau tempel URL callback, pada kotak manual di dialog akun ini."
-            .to_string(),
-        );
-        Self::snapshot_from_locked(&locked)
-      };
-      self.emit_snapshot(app, &snap);
-      Ok(snap)
-    }
+    self
+      .open_account_login_in_app(
+        app,
+        AccountKey {
+          provider_id: ProviderId::dot(),
+          uuid,
+        },
+        Some(auth_url),
+      )
+      .await
   }
 
   pub async fn cancel_dot_browser_login(

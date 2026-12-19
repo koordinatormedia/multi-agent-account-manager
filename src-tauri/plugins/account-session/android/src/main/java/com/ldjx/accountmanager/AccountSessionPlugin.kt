@@ -759,11 +759,14 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https 外部链接", "Only http/https external URLs are allowed"))
                     return@runOnUiThread
                 }
-                // Gemini tidak pernah dibuka di browser eksternal;
-                // login/impor cookie di dalam aplikasi.
+                // Gemini/ChatGPT tidak pernah dibuka di browser
+                // eksternal; login/impor cookie di dalam aplikasi.
                 val host = uri.host?.lowercase() ?: ""
-                if (host == "gemini.google.com" || host.endsWith(".gemini.google.com")) {
-                    invoke.reject("Gemini dibuka di dalam aplikasi, bukan browser eksternal.")
+                if (host == "gemini.google.com" || host.endsWith(".gemini.google.com") ||
+                    host == "chatgpt.com" || host.endsWith(".chatgpt.com") ||
+                    host == "auth.openai.com"
+                ) {
+                    invoke.reject("Gemini/ChatGPT dibuka di dalam aplikasi, bukan browser eksternal.")
                     return@runOnUiThread
                 }
                 val intent = Intent(Intent.ACTION_VIEW, uri).apply {
@@ -790,8 +793,11 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     return@runOnUiThread
                 }
                 val host = uri.host?.lowercase() ?: ""
-                if (host == "gemini.google.com" || host.endsWith(".gemini.google.com")) {
-                    invoke.reject("Gemini dibuka di dalam aplikasi, bukan browser eksternal.")
+                if (host == "gemini.google.com" || host.endsWith(".gemini.google.com") ||
+                    host == "chatgpt.com" || host.endsWith(".chatgpt.com") ||
+                    host == "auth.openai.com"
+                ) {
+                    invoke.reject("Gemini/ChatGPT dibuka di dalam aplikasi, bukan browser eksternal.")
                     return@runOnUiThread
                 }
                 val customTabPkg = runCatching {
@@ -1080,7 +1086,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
 
                         val apkUri = FileProvider.getUriForFile(
                             activity,
-                            "${activity.packageName}.fileprovider",
+                            "${activity.packageName}.downloadprovider",
                             targetFile,
                         )
                         val installIntent = Intent(Intent.ACTION_VIEW).apply {

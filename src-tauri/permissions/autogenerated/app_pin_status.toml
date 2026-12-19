@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-pin-status"
+description = "Enables the app_pin_status command without any pre-configured scope."
+commands.allow = ["app_pin_status"]
+
+[[permission]]
+identifier = "deny-app-pin-status"
+description = "Denies the app_pin_status command without any pre-configured scope."
+commands.deny = ["app_pin_status"]

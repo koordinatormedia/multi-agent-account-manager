@@ -58,7 +58,20 @@ function maskedAccountName(acc: { providerId: string; uuid: string }): string {
 }
 
 function displayAccountName(acc: { providerId: string; uuid: string; alias: string }): string {
-  return privacyMaskEnabled ? maskedAccountName(acc) : localizeAccountAlias(acc.alias);
+  if (privacyMaskEnabled) return maskedAccountName(acc);
+  const clean = (acc.alias ?? "").trim();
+  // Akun tanpa nama wajib tampil "Akun N" (urutan daftar, sama seperti
+  // penamaan backend), bukan "Akun"/"Akun yang masuk" yang sama untuk
+  // semua akun. Alias generik bisa muncul dari data lama/sinkronisasi
+  // sebelum migrasi backend berjalan.
+  if (!clean || clean === "待登录账号" || clean === "已登录账号") {
+    const idx =
+      snapshot?.accounts.findIndex(
+        (a) => a.providerId === acc.providerId && a.uuid === acc.uuid
+      ) ?? -1;
+    return idx >= 0 ? `Akun ${idx + 1}` : "Akun";
+  }
+  return localizeAccountAlias(acc.alias);
 }
 
 function downloadTextFile(filename: string, content: string, mime = "text/plain;charset=utf-8"): void {
@@ -7414,29 +7427,44 @@ function formatShortExtraText(
       : detail.extraLabel && /周|weekly/i.test(detail.extraLabel)
         ? t("周")
         : t("额外");
-  if (extraDepleted) {
-    return t("{0} 100% · 已耗尽", prefix);
-  }
   const parsed = splitQuotaValue(detail.extraValue ?? "");
+  // Angka utuh kuota ekstra (mis. "12,345 token tersisa") tidak boleh
+  // hilang hanya karena persen terpakai juga tersedia: persen dan angka
+  // utuh ditampilkan bersama. Nilai utama yang cuma persen yang sama
+  // dengan extraUsedPercent tidak diduplikat.
+  const mainClean = parsed.main
+    .replace(/^(?:已使用|已用)\s*/, "")
+    .replace(/\s*个?口令/g, " token")
+    .trim();
+  const mainIsPercent = /^\d+(?:\.\d+)?%$/.test(mainClean);
+  const valuePart =
+    mainClean && /\d/.test(mainClean) && !mainIsPercent
+      ? tBackend(mainClean)
+      : "";
   const pctPart =
     typeof detail.extraUsedPercent === "number"
       ? `${detail.extraUsedPercent}%`
-      : tBackend(parsed.main.replace(/^已使用\s*/, "").trim());
+      : mainIsPercent
+        ? mainClean
+        : "";
   const rawNote = parsed.note
     ? parsed.note
-        .replace(/个?口令$/, " token")
+        .replace(/\s*个?口令/g, " token")
         .trim()
     : "";
   const remMatch = rawNote.match(/^剩余\s*(.+)$/);
   const notePart = remMatch ? t("余 {0}", remMatch[1].trim()) : tBackend(rawNote);
-  if (pctPart && notePart) {
-    return `${prefix} ${pctPart} · ${notePart}`;
+  if (extraDepleted) {
+    const depletedParts = [valuePart, notePart].filter(Boolean);
+    const base = t("{0} 100% · 已耗尽", prefix);
+    return depletedParts.length > 0 ? `${base} · ${depletedParts.join(" · ")}` : base;
   }
-  if (notePart) {
-    return `${prefix} · ${notePart}`;
+  const parts = [pctPart, valuePart, notePart].filter(Boolean);
+  if (parts.length > 0) {
+    return `${prefix} ${parts.join(" · ")}`;
   }
-  if (pctPart) {
-    return `${prefix} ${pctPart}`;
+  if (mainClean) {
+    return `${prefix} ${tBackend(mainClean)}`;
   }
   return detail.extraLabel ? tBackend(detail.extraLabel) : t("额外额度");
 }
@@ -8197,7 +8225,24 @@ async function callCommand(
       restoreScrollPosition();
     }
   }
-  if (busy) return false;
+  if (busy) {
+    // Jangan gagal diam-diam (mis. klik "Buat dan buka" saat perintah
+    // lain masih jalan): beri tahu pengguna agar mencoba lagi.
+    const busyMessage =
+      "Operasi lain masih berjalan. Tunggu sebentar, lalu coba lagi.";
+    if (
+      modal.kind === "add" ||
+      modal.kind === "rename" ||
+      modal.kind === "settings" ||
+      modal.kind === "group"
+    ) {
+      modal.error = busyMessage;
+    } else if (snapshot) {
+      snapshot = { ...snapshot, notice: busyMessage };
+    }
+    render();
+    return false;
+  }
   busy = true;
   saveScrollPosition();
   if (optimisticTarget) {
@@ -13239,13 +13284,35 @@ const MONITOR_PROVIDER_IDS = new Set(["muse", "gemini", "dot"]);
 
 function monitorRemainingPercent(acc: AccountRecord): number | null {
   const d = acc.quotaDetail;
-  if (d && typeof d.planUsedPercent === "number") {
-    return Math.max(0, Math.min(100, 100 - d.planUsedPercent));
+  const clamp = (v: number) => Math.max(0, Math.min(100, v));
+  const planRemaining =
+    d && typeof d.planUsedPercent === "number"
+      ? clamp(100 - d.planUsedPercent)
+      : typeof acc.quotaPercent === "number"
+        ? clamp(acc.quotaPercent)
+        : null;
+  const extraRemaining =
+    d && typeof d.extraUsedPercent === "number"
+      ? clamp(100 - d.extraUsedPercent)
+      : null;
+  if (d && extraRemaining !== null) {
+    const extraIsCap = Boolean(
+      d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel)
+    );
+    if (extraIsCap) {
+      // Cap bulanan/mingguan membatasi plan: sisa efektif adalah yang
+      // terkecil, bukan sisa plan saja.
+      return planRemaining !== null
+        ? Math.min(planRemaining, extraRemaining)
+        : extraRemaining;
+    }
+    if (planRemaining === 0 && resolveQuotaState(acc).status === "extra") {
+      // Plan habis tetapi token ekstra masih bisa dipakai: urutan dan
+      // rata-rata Monitor mengikuti sisa ekstra, bukan 0%.
+      return extraRemaining;
+    }
   }
-  if (typeof acc.quotaPercent === "number") {
-    return Math.max(0, Math.min(100, acc.quotaPercent));
-  }
-  return null;
+  return planRemaining;
 }
 
 // --- Performa & Koneksi: ping terukur ke muse.ai ---
@@ -13299,7 +13366,14 @@ function monitorPingTexts(): { value: string; status: string; meta: string } {
     return {
       value: `${ms} ms`,
       status: label,
-      meta: t("3 次样本 {0} ms · 测量于 {1}", samples, at),
+      // Jumlah sampel sebenarnya: native/fallback bisa menghasilkan
+      // 1-2 sampel bila sebagian percobaan gagal.
+      meta: t(
+        "{0} 次样本 {1} ms · 测量于 {2}",
+        monitorPing.samplesMs.length,
+        samples,
+        at
+      ),
     };
   }
   return { value: "—", status: t("尚未测量"), meta: t("打开此页会自动测量，也可手动重新测量。") };
@@ -13576,13 +13650,15 @@ function renderMonitorContent(state: ManagerSnapshot): string {
           const tone =
             acc.authState === "logged_out"
               ? "offline"
-              : quotaState.status === "critical" || (remaining !== null && remaining <= 5)
+              : quotaState.status === "critical"
                 ? "critical"
                 : quotaState.status === "extra"
                   ? "extra"
-                  : remaining !== null && remaining <= 20
-                    ? "low"
-                    : "normal";
+                  : remaining !== null && remaining <= 5
+                    ? "critical"
+                    : remaining !== null && remaining <= 20
+                      ? "low"
+                      : "normal";
           const resetText = formatShortResetText(d?.planSubtext ?? null);
           const extraRemaining =
             d && typeof d.extraUsedPercent === "number"
@@ -15530,7 +15606,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
         <div class="stage-logo-tile">${renderProviderLogo(provider)}</div>
         <div class="placeholder-title">${escapeHtml(localizeProviderName(provider))}</div>
         <div class="placeholder-desc">${tHtml("从左侧选择一个账号进入对话，或新建账号开启独立隔离登录。")}</div>
-        <button id="stage-add-btn" class="btn primary" type="button">${tHtml("+ 新增 {0} 账号", escapeHtml(localizeProviderShortName(provider)))}</button>
+        ${isAddableProvider(provider) ? `<button id="stage-add-btn" class="btn primary" type="button">${tHtml("+ 新增 {0} 账号", escapeHtml(localizeProviderShortName(provider)))}</button>` : ""}
       </div>
     </main>
   `;
@@ -17219,6 +17295,8 @@ function render(): void {
   const focusedInput = document.activeElement;
   const preservedInputIds = new Set([
     "modal-alias-input",
+    "modal-cookie-import-input",
+    "modal-batch-cookie-input",
     "modal-proxy-input",
     "modal-timezone-input",
     "modal-shortcut-input",
@@ -23630,6 +23708,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   const openAddModal = async () => {
+    // Sama seperti jalur quick-add: provider lama hanya ditampilkan,
+    // tidak bisa ditambah akun baru.
+    if (!isAddableProvider(provider)) return;
     await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "" });
   };
   document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
@@ -24467,7 +24548,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     dismissDesktopNoticeNow();
   });
 
-  const topToastEl = document.querySelector("#wx-top-toast");
+  const topToastEl = document.querySelector<HTMLElement>("#wx-top-toast");
   if (topToastEl) {
     topToastEl.addEventListener("mouseenter", () => {
       desktopNoticeHovering = true;
@@ -24476,8 +24557,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     topToastEl.addEventListener("mouseleave", () => {
       desktopNoticeHovering = false;
       const cur = snapshot?.notice?.trim();
-      if (cur) {
+      if (cur && !topToastEl.classList.contains("is-expanded")) {
         scheduleDesktopNoticeDismiss(cur);
+      }
+    });
+    // Teks toast panjang terpotong ellipsis; ketuk/klik untuk membaca
+    // utuh (di ponsel tidak ada hover/title). Ketuk lagi untuk menutup
+    // tampilan penuh dan melanjutkan hitung mundur hilang.
+    topToastEl.addEventListener("click", (ev) => {
+      if ((ev.target as HTMLElement | null)?.closest("#dismiss-notice-btn")) return;
+      const expanded = topToastEl.classList.toggle("is-expanded");
+      if (expanded) {
+        desktopNoticeHovering = true;
+        clearDesktopNoticeTimer();
+      } else {
+        desktopNoticeHovering = false;
+        const cur = snapshot?.notice?.trim();
+        if (cur) scheduleDesktopNoticeDismiss(cur);
       }
     });
   }
@@ -24666,7 +24762,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           render();
         }
       } else if (modal.kind === "monitor") {
-        await closeCurrentModal();
+        // Buka akun harus menampilkan akunnya, bukan kembali ke modal
+        // induk (Pengaturan) yang menutupi stage.
+        modalReturnStack = [];
+        await setModal({ kind: "none" });
       }
     });
   });
@@ -25502,9 +25601,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.enableProtocolTransport = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
-  document.querySelector<HTMLInputElement>("#modal-reply-notification-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings") {
-      modal.replyNotificationEnabled = (ev.currentTarget as HTMLInputElement).checked;
+  document.querySelector<HTMLInputElement>("#modal-reply-notification-checkbox")?.addEventListener("change", async (ev) => {
+    if (modal.kind !== "settings") return;
+    const currentModal = modal;
+    currentModal.replyNotificationEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    if (currentModal.replyNotificationEnabled) {
+      // Aplikasi sedang di depan: minta izin sekarang, jangan tunggu
+      // notifikasi pertama gagal diam-diam di latar belakang.
+      await requestNotificationPermissionUi(currentModal);
+      if (!currentModal.replyNotificationEnabled) {
+        currentModal.notificationPermissionWarning = null;
+      }
+      if (modal === currentModal) rerenderPreservingScroll();
+    } else {
+      currentModal.notificationPermissionWarning = null;
     }
   });
   document.querySelector<HTMLInputElement>("#modal-reply-sound-checkbox")?.addEventListener("change", (ev) => {
@@ -25646,6 +25756,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const currentModal = modal;
     if (currentModal.kind !== "settings" || currentModal.saving) return;
     currentModal.error = undefined;
+    if (!currentModal.replyNotificationEnabled && !currentModal.replySoundEnabled) {
+      currentModal.error =
+        "Aktifkan popup notifikasi atau bunyi balasan dulu, lalu tes lagi.";
+      render();
+      return;
+    }
     if (currentModal.replySoundEnabled) {
       ensureNotifyAudioContext();
       playReplyNotificationSound(true, {
@@ -25669,6 +25785,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         enablePopup: currentModal.replyNotificationEnabled,
         enableSound: false,
       });
+      if (modal === currentModal) {
+        showInlineNotice(
+          currentModal.replyNotificationEnabled
+            ? "Tes notifikasi terkirim. Periksa popup notifikasi Remuse-pro."
+            : "Tes bunyi balasan diputar."
+        );
+      }
     } catch (err) {
       if (modal === currentModal) {
         currentModal.error = String(err);

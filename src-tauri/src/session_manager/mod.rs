@@ -1979,7 +1979,32 @@ impl SessionManager {
   pub(crate) fn sync_group_relay_background(app: &AppHandle, snap: &ManagerSnapshot) {
     #[cfg(target_os = "android")]
     {
-      static LAST_DESIRED: AtomicBool = AtomicBool::new(false);
+      // Keadaan yang benar-benar sudah diterapkan di native. Kegagalan
+      // start (mis. ForegroundServiceStartNotAllowed saat aplikasi di
+      // latar) TIDAK dicatat sebagai berhasil: snapshot berikutnya
+      // mencoba lagi (maks 1x/30 dtk untuk desired yang sama), dan
+      // start/stop diserialkan + diberi nomor generasi agar tugas lama
+      // tidak menimpa keputusan yang lebih baru.
+      struct FgsSyncState {
+        applied: Option<bool>,
+        failed_desired: Option<bool>,
+        failed_at_ms: u64,
+      }
+      static FGS_STATE: tokio::sync::Mutex<FgsSyncState> =
+        tokio::sync::Mutex::const_new(FgsSyncState {
+          applied: None,
+          failed_desired: None,
+          failed_at_ms: 0,
+        });
+      static FGS_GENERATION: AtomicU64 = AtomicU64::new(0);
+      static FGS_APPLIED: AtomicBool = AtomicBool::new(false);
+      static FGS_HAS_APPLIED: AtomicBool = AtomicBool::new(false);
+      // Desired terakhir yang diminta (0/1, 2 = belum ada) dan waktu
+      // spawn terakhir: snapshot berulang dengan desired sama tidak
+      // boleh membatalkan tugas yang sedang berjalan (generasi hanya
+      // naik saat desired berubah) dan tidak spawn beruntun.
+      static FGS_LAST_DESIRED: AtomicU64 = AtomicU64::new(2);
+      static FGS_LAST_SPAWN_MS: AtomicU64 = AtomicU64::new(0);
       let desired = snap.settings.group_relay_background_enabled
         && snap.group_chats.iter().any(|g| {
           g.workflow_mode == GroupWorkflowMode::A2aRelay
@@ -1992,13 +2017,45 @@ impl SessionManager {
               )
             })
         });
-      if LAST_DESIRED.swap(desired, Ordering::SeqCst) == desired {
+      let desired_code = u64::from(desired);
+      let prev_desired = FGS_LAST_DESIRED.swap(desired_code, Ordering::SeqCst);
+      let generation = if prev_desired != desired_code {
+        FGS_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+      } else {
+        FGS_GENERATION.load(Ordering::SeqCst)
+      };
+      if FGS_HAS_APPLIED.load(Ordering::SeqCst)
+        && FGS_APPLIED.load(Ordering::SeqCst) == desired
+      {
         return;
       }
+      let now = now_ms();
+      if prev_desired == desired_code
+        && now.saturating_sub(FGS_LAST_SPAWN_MS.load(Ordering::SeqCst)) < 30_000
+      {
+        return;
+      }
+      FGS_LAST_SPAWN_MS.store(now, Ordering::SeqCst);
       let app_h = app.clone();
       tauri::async_runtime::spawn(async move {
+        let mut state = FGS_STATE.lock().await;
+        if FGS_GENERATION.load(Ordering::SeqCst) != generation {
+          return;
+        }
+        if state.applied == Some(desired) {
+          return;
+        }
+        if state.failed_desired == Some(desired)
+          && now_ms().saturating_sub(state.failed_at_ms) < 30_000
+        {
+          return;
+        }
         match crate::platform::mobile::set_group_relay_background(&app_h, desired).await {
           Ok(notification_granted) => {
+            state.applied = Some(desired);
+            state.failed_desired = None;
+            FGS_APPLIED.store(desired, Ordering::SeqCst);
+            FGS_HAS_APPLIED.store(true, Ordering::SeqCst);
             if desired && !notification_granted {
               Self::warn_notification_permission(
                 &app_h,
@@ -2007,6 +2064,8 @@ impl SessionManager {
             }
           }
           Err(err) => {
+            state.failed_desired = Some(desired);
+            state.failed_at_ms = now_ms();
             crate::observability::log_event(
               "WARN",
               "background",

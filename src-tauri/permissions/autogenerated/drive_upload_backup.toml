@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drive-upload-backup"
+description = "Enables the drive_upload_backup command without any pre-configured scope."
+commands.allow = ["drive_upload_backup"]
+
+[[permission]]
+identifier = "deny-drive-upload-backup"
+description = "Denies the drive_upload_backup command without any pre-configured scope."
+commands.deny = ["drive_upload_backup"]

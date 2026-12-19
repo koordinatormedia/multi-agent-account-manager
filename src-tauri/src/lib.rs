@@ -2817,28 +2817,45 @@ async fn load_chat_history(
 
 
 #[tauri::command]
-async fn storage_report(mgr: State<'_, Arc<SessionManager>>) -> Result<serde_json::Value, String> {
+async fn storage_report(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melihat laporan penyimpanan".to_string());
+  }
   Ok(mgr.storage_report().await)
 }
 
 #[tauri::command]
 async fn cleanup_storage(
   mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
   unreferenced_media: bool,
   all_media: bool,
   logs: bool,
   old_group_messages: bool,
 ) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa membersihkan penyimpanan".to_string());
+  }
   mgr.cleanup_storage(unreferenced_media, all_media, logs, old_group_messages).await
 }
 
 #[tauri::command]
-async fn drive_status(mgr: State<'_, Arc<SessionManager>>) -> Result<serde_json::Value, String> {
+async fn drive_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melihat status Drive".to_string());
+  }
   Ok(mgr.drive_status().await)
 }
 
 #[tauri::command]
-async fn drive_set_mode(mgr: State<'_, Arc<SessionManager>>, mode: String) -> Result<serde_json::Value, String> {
+async fn drive_set_mode(mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview, mode: String) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" { return Err("Hanya halaman utama yang bisa mengubah penyimpanan Drive".to_string()); }
   mgr.drive_set_mode(mode).await
 }
 
@@ -2849,17 +2866,20 @@ async fn drive_connect(app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webv
 }
 
 #[tauri::command]
-async fn drive_disconnect(mgr: State<'_, Arc<SessionManager>>) -> Result<serde_json::Value, String> {
+async fn drive_disconnect(mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" { return Err("Hanya halaman utama yang bisa memutuskan Drive".to_string()); }
   mgr.drive_disconnect().await
 }
 
 #[tauri::command]
-async fn drive_upload_media(mgr: State<'_, Arc<SessionManager>>, delete_local: bool) -> Result<serde_json::Value, String> {
+async fn drive_upload_media(mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview, delete_local: bool) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" { return Err("Hanya halaman utama yang bisa mengunggah media ke Drive".to_string()); }
   mgr.drive_upload_media(delete_local).await
 }
 
 #[tauri::command]
-async fn drive_download_media(mgr: State<'_, Arc<SessionManager>>) -> Result<serde_json::Value, String> {
+async fn drive_download_media(mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" { return Err("Hanya halaman utama yang bisa mengunduh media dari Drive".to_string()); }
   mgr.drive_download_media().await
 }
 

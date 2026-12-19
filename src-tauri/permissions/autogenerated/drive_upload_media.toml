@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drive-upload-media"
+description = "Enables the drive_upload_media command without any pre-configured scope."
+commands.allow = ["drive_upload_media"]
+
+[[permission]]
+identifier = "deny-drive-upload-media"
+description = "Denies the drive_upload_media command without any pre-configured scope."
+commands.deny = ["drive_upload_media"]

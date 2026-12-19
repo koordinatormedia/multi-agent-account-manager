@@ -95,10 +95,41 @@
   fn builtin_provider_navigation_policy() {
     let muse = resolve_provider(&ProviderId::muse()).unwrap();
     let google_oauth = Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
+    // Login Google Muse/Gemini/ChatGPT tetap di dalam aplikasi.
     assert_eq!(
       classify_top_level_url(&muse, &google_oauth, false),
+      NavigationDecision::AllowHttps
+    );
+    for provider in [ProviderId::gemini(), ProviderId::dot()] {
+      let spec = resolve_provider(&provider).unwrap();
+      assert_eq!(
+        classify_top_level_url(&spec, &google_oauth, false),
+        NavigationDecision::AllowHttps,
+        "login Google {provider:?} harus di dalam aplikasi"
+      );
+    }
+    // Penyedia lain (Hark) tetap jalur OAuth eksternal khusus.
+    let hark = resolve_provider(&ProviderId::hark()).unwrap();
+    assert_eq!(
+      classify_top_level_url(&hark, &google_oauth, false),
       NavigationDecision::ExternalGoogleOAuth
     );
+    // Callback OAuth Dot hanya loopback port/path yang tepat.
+    assert!(crate::providers::is_dot_oauth_callback_url(
+      &Url::parse("http://localhost:1455/auth/callback?code=x&state=y").unwrap()
+    ));
+    assert!(crate::providers::is_dot_oauth_callback_url(
+      &Url::parse("http://127.0.0.1:1457/auth/callback?code=x").unwrap()
+    ));
+    assert!(!crate::providers::is_dot_oauth_callback_url(
+      &Url::parse("http://localhost:9999/auth/callback?code=x").unwrap()
+    ));
+    assert!(!crate::providers::is_dot_oauth_callback_url(
+      &Url::parse("http://localhost:1455/other?code=x").unwrap()
+    ));
+    assert!(!crate::providers::is_dot_oauth_callback_url(
+      &Url::parse("https://localhost:1455/auth/callback?code=x").unwrap()
+    ));
     let http_url = Url::parse("http://muse.ai/").unwrap();
     assert_eq!(
       classify_top_level_url(&muse, &http_url, false),

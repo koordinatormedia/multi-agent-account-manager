@@ -1929,6 +1929,7 @@ export const indonesian = {
   "一般": "Sedang",
   "较慢": "Lambat",
   "3 次样本 {0} ms · 测量于 {1}": "3 sampel: {0} ms · diukur pukul {1}",
+  "{0} 次样本 {1} ms · 测量于 {2}": "{0} sampel: {1} ms · diukur pukul {2}",
   "尚未测量": "Belum diukur",
   "打开此页会自动测量，也可手动重新测量。": "Otomatis diukur saat halaman dibuka; bisa diukur ulang manual.",
   "muse.ai 响应（fetch no-cors，中位数）": "Respons muse.ai (median 3 sampel)",

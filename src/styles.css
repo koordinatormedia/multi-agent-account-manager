@@ -10025,6 +10025,24 @@ body,
   white-space: nowrap;
 }
 
+.wx-desktop > .wx-top-toast.is-expanded,
+.wx-mobile > .wx-top-toast.is-expanded {
+  height: auto;
+  min-height: 32px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+  border-radius: 16px;
+  align-items: flex-start;
+}
+
+.wx-top-toast.is-expanded .wx-top-toast-text {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
 .wx-top-toast-close {
   width: 18px;
   height: 18px;

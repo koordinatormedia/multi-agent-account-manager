@@ -1743,6 +1743,13 @@ impl SessionManager {
         });
         return false;
       }
+      // Callback OAuth ChatGPT ke listener lokal harus lolos, kalau
+      // tidak login Dot desktop berhenti di redirect terakhir.
+      if key_for_nav.provider_id.is_dot()
+        && crate::providers::is_dot_oauth_callback_url(url)
+      {
+        return true;
+      }
       let can_blank = allow_blank_nav.load(Ordering::SeqCst);
       match classify_top_level_url(&spec_for_nav, url, can_blank) {
         NavigationDecision::AllowBlank => true,
@@ -1795,7 +1802,13 @@ impl SessionManager {
           return tauri::webview::NewWindowResponse::Deny;
         }
       }
-      let decision = classify_top_level_url(&spec_for_popup, &url, true);
+      let decision = if key_for_popup.provider_id.is_dot()
+        && crate::providers::is_dot_oauth_callback_url(&url)
+      {
+        NavigationDecision::AllowHttps
+      } else {
+        classify_top_level_url(&spec_for_popup, &url, true)
+      };
       match decision {
         NavigationDecision::ExternalGoogleOAuth => {
           let mgr_ext = Arc::clone(&mgr_for_popup);
@@ -1938,6 +1951,11 @@ impl SessionManager {
             mgr_cb.handle_cue_desktop_callback(&app_cb, &cb_url).await;
           });
           return false;
+        }
+        if key_popup_nav.provider_id.is_dot()
+          && crate::providers::is_dot_oauth_callback_url(nav_url)
+        {
+          return true;
         }
         match classify_top_level_url(&spec_popup_nav, nav_url, true) {
           NavigationDecision::AllowBlank => true,
@@ -4156,9 +4174,9 @@ impl SessionManager {
     }
   }
 
-  /// Buka halaman login akun di WebView DALAM aplikasi (mobile),
-  /// melewati pintasan tahap protokol native. Dipakai login Gemini
-  /// dan OAuth ChatGPT Dot; tidak pernah ke browser eksternal /
+  /// Buka halaman login akun di WebView DALAM aplikasi (mobile dan
+  /// desktop), melewati pintasan tahap protokol native. Dipakai login
+  /// Gemini dan OAuth ChatGPT Dot; tidak pernah ke browser eksternal /
   /// Custom Tab. entry_override = URL authorize Dot bila ada.
   pub(super) async fn open_account_login_in_app(
     self: &Arc<Self>,
@@ -4195,19 +4213,58 @@ impl SessionManager {
         .open_mobile_session(app, account_record, next_seq, view_instance_id, false)
         .await
     }
-    #[cfg(not(mobile))]
+    #[cfg(desktop)]
+    {
+      // Desktop: Gemini/Dot biasanya tahap protokol native tanpa
+      // WebView, jadi login harus membuka WebView akun secara
+      // eksplisit (profil terisolasi yang sama) dan menavigasikannya
+      // ke entry/URL authorize lewat pending_open_urls, yang
+      // dikonsumsi navigate_desktop_account. Impor cookie/token di
+      // dialog tetap tersedia sebagai cadangan.
+      let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+      let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
+      let (account_record, app_data_dir) = {
+        let mut locked = self.inner.lock().await;
+        let Some(acc) = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .cloned()
+        else {
+          return Err("Akun tidak ditemukan".to_string());
+        };
+        platform::parse_account_proxy(acc.proxy_url.as_deref().unwrap_or_default())?;
+        locked.active_group_id = None;
+        locked.selected_provider_id = key.provider_id.clone();
+        locked.notice = None;
+        if let Some(url) = entry_override {
+          locked.pending_open_urls.insert(key.clone(), url);
+        }
+        self.hide_foreground_slot(app, next_seq, &mut locked).await;
+        (acc, locked.app_data_dir.clone())
+      };
+      self
+        .open_desktop_session(
+          app,
+          account_record,
+          app_data_dir,
+          next_seq,
+          view_instance_id,
+          false,
+        )
+        .await
+    }
+    #[cfg(not(any(mobile, desktop)))]
     {
       let _ = (app, key, entry_override);
-      Err(
-        "Login lewat jendela dalam aplikasi hanya tersedia di Android/iOS. Di desktop, gunakan Impor Cookie / tempel token pada dialog akun ini."
-          .to_string(),
-      )
+      Err("Login dalam aplikasi tidak tersedia di platform ini.".to_string())
     }
   }
 
-  /// Login Gemini di dalam aplikasi. Mobile: WebView akun Gemini
-  /// (cookie sesi yang sama dipanen protokol saat halaman ditutup).
-  /// Desktop: impor cookie di dialog adalah jalur utama.
+  /// Login Gemini di dalam aplikasi: WebView akun Gemini di mobile
+  /// dan desktop (cookie sesi yang sama dipanen protokol sesudahnya);
+  /// impor cookie di dialog tetap jalur cadangan.
   pub async fn open_gemini_login_in_app(
     self: &Arc<Self>,
     app: &AppHandle,

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drive-set-mode"
+description = "Enables the drive_set_mode command without any pre-configured scope."
+commands.allow = ["drive_set_mode"]
+
+[[permission]]
+identifier = "deny-drive-set-mode"
+description = "Denies the drive_set_mode command without any pre-configured scope."
+commands.deny = ["drive_set_mode"]

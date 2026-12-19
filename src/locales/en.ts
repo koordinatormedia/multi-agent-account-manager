@@ -1915,6 +1915,7 @@ export const english = {
   "一般": "Moderate",
   "较慢": "Slow",
   "3 次样本 {0} ms · 测量于 {1}": "3 samples: {0} ms · measured at {1}",
+  "{0} 次样本 {1} ms · 测量于 {2}": "{0} samples: {1} ms · measured at {2}",
   "尚未测量": "Not measured yet",
   "打开此页会自动测量，也可手动重新测量。": "Measured automatically when this page opens; you can re-measure manually.",
   "muse.ai 响应（fetch no-cors，中位数）": "muse.ai response (median of 3 samples)",

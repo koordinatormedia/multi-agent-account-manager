@@ -524,7 +524,21 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
     return NavigationDecision::Deny;
   };
   if host_matches(host, "accounts.google.com") {
-    return NavigationDecision::ExternalGoogleOAuth;
+    // Remuse-pro: login Google untuk Muse/Gemini/ChatGPT tetap di
+    // WebView akun dalam aplikasi (host ini memang ada di allowed_hosts
+    // ketiganya). Jalur eksternal hanya untuk penyedia lain (mis. Hark
+    // dengan URL sintetis __maam_hark_external_oauth, yang allowed_hosts
+    // -nya tidak memuat accounts.google.com).
+    let in_app_google_login = (spec.info.id.is_muse()
+      || spec.info.id.is_gemini()
+      || spec.info.id.is_dot())
+      && spec
+        .allowed_hosts
+        .iter()
+        .any(|allowed| host_matches(host, allowed));
+    if !in_app_google_login {
+      return NavigationDecision::ExternalGoogleOAuth;
+    }
   }
   if spec
     .allowed_hosts
@@ -536,6 +550,19 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
   } else {
     NavigationDecision::Deny
   }
+}
+
+/// Callback OAuth ChatGPT (Dot) ke listener lokal Rust:
+/// `http://localhost:1455|1457/auth/callback?...`. Satu-satunya URL
+/// http loopback yang boleh dinavigasi WebView akun Dot; selain itu
+/// semua navigasi top-level wajib https host yang diizinkan.
+pub fn is_dot_oauth_callback_url(url: &Url) -> bool {
+  url.scheme() == "http"
+    && url
+      .host_str()
+      .is_some_and(|host| host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1")
+    && matches!(url.port(), Some(1455) | Some(1457))
+    && url.path().starts_with("/auth/callback")
 }
 
 pub fn is_verified_callback_origin(spec: &ProviderSpec, url: &Url) -> bool {

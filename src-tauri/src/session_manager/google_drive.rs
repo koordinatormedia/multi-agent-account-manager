@@ -44,15 +44,35 @@ impl SessionManager {
   }
 
   fn save_drive_config(app_data_dir: &Path, cfg: &DriveConfig) -> Result<(), String> {
+    // Atomik: file ini memuat refresh token + peta media terunggah.
+    // Tulis ke file sementara (izin 0600 sejak awal di Unix) lalu
+    // rename, supaya crash di tengah tulis tidak merusak konfigurasi
+    // dan menghilangkan koneksi/peta media.
+    std::fs::create_dir_all(app_data_dir)
+      .map_err(|e| format!("Gagal menyiapkan folder data: {e}"))?;
     let path = Self::drive_config_path(app_data_dir);
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| format!("Gagal menyimpan konfigurasi Drive: {e}"))?;
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let tmp_path = app_data_dir.join(format!(
+      ".google_drive.json.tmp-{}-{}",
+      std::process::id(),
+      now_ms()
+    ));
+    let write_tmp = || -> Result<(), String> {
+      std::fs::write(&tmp_path, &json)
+        .map_err(|e| format!("Gagal menyimpan konfigurasi Drive: {e}"))?;
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+      }
+      std::fs::rename(&tmp_path, &path)
+        .map_err(|e| format!("Gagal menyimpan konfigurasi Drive: {e}"))
+    };
+    let result = write_tmp();
+    if result.is_err() {
+      let _ = std::fs::remove_file(&tmp_path);
     }
-    Ok(())
+    result
   }
 
   pub async fn drive_status(&self) -> serde_json::Value {
@@ -61,7 +81,9 @@ impl SessionManager {
     serde_json::json!({
       "mode": if cfg.mode == "drive" { "drive" } else { "local" },
       "connected": !cfg.refresh_token.is_empty(),
-      "email": cfg.email,
+      // Email hanya ditampilkan saat terhubung; saat terputus ia
+      // dipertahankan di file sebagai penanda pemilik peta `uploaded`.
+      "email": if cfg.refresh_token.is_empty() { String::new() } else { cfg.email.clone() },
       "hasClientId": !cfg.client_id.is_empty(),
       "uploadedCount": cfg.uploaded.len(),
     })
@@ -82,7 +104,9 @@ impl SessionManager {
     let app_data_dir = self.app_data_dir().await;
     let mut cfg = Self::load_drive_config(&app_data_dir);
     cfg.refresh_token.clear();
-    cfg.email.clear();
+    // email + uploaded sengaja dipertahankan: bila nanti terhubung
+    // lagi ke akun yang sama peta media tetap valid; bila akunnya
+    // berbeda, drive_connect membersihkan peta itu.
     cfg.folder_id.clear();
     cfg.mode = "local".to_string();
     Self::save_drive_config(&app_data_dir, &cfg)?;
@@ -165,15 +189,19 @@ impl SessionManager {
           body
         );
         let _ = socket.write_all(resp.as_bytes()).await;
-        if !got_error.is_empty() {
-          return Err(format!("Login Google ditolak: {got_error}"));
+        // Request nyasar ke loopback (favicon.ico, prefetch, probe
+        // lokal lain) tidak membawa code/error: abaikan dan tetap
+        // menunggu callback asli, jangan batalkan login.
+        if got_code.is_empty() && got_error.is_empty() {
+          continue;
         }
         if got_state != state {
           return Err("State login Google tidak cocok, coba lagi.".to_string());
         }
-        if !got_code.is_empty() {
-          return Ok::<String, String>(got_code);
+        if !got_error.is_empty() {
+          return Err(format!("Login Google ditolak: {got_error}"));
         }
+        return Ok::<String, String>(got_code);
       }
     })
     .await
@@ -217,11 +245,21 @@ impl SessionManager {
 
     let app_data_dir = self.app_data_dir().await;
     let mut cfg = Self::load_drive_config(&app_data_dir);
+    let new_email = Self::drive_fetch_email(&client, &access_token)
+      .await
+      .unwrap_or_default();
+    // Peta `uploaded` hanya valid untuk akun pemiliknya. Bila akun
+    // berganti (atau email baru tidak terbaca sehingga kesamaan akun
+    // tidak terbukti), bersihkan peta agar media tidak dianggap sudah
+    // terunggah ke Drive akun lain / diunduh dengan fileId akun lama.
+    if !cfg.email.is_empty() && cfg.email != new_email {
+      cfg.uploaded.clear();
+    }
     cfg.client_id = client_id;
     cfg.client_secret = client_secret;
     cfg.refresh_token = refresh_token;
     cfg.folder_id.clear();
-    cfg.email = Self::drive_fetch_email(&client, &access_token).await.unwrap_or_default();
+    cfg.email = new_email;
     Self::save_drive_config(&app_data_dir, &cfg)?;
     Ok(self.drive_status().await)
   }
@@ -276,7 +314,28 @@ impl SessionManager {
     cfg: &mut DriveConfig,
   ) -> Result<String, String> {
     if !cfg.folder_id.is_empty() {
-      return Ok(cfg.folder_id.clone());
+      // Folder tersimpan bisa sudah dihapus/di-trash pengguna atau
+      // milik akun sebelumnya; validasi dulu agar unggahan tidak
+      // gagal selamanya memakai id basi.
+      let resp = client
+        .get(format!(
+          "https://www.googleapis.com/drive/v3/files/{}?fields=id,trashed,mimeType",
+          cfg.folder_id
+        ))
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+      if resp.status().is_success() {
+        let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let trashed = json.get("trashed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_folder = json.get("mimeType").and_then(|v| v.as_str())
+          == Some("application/vnd.google-apps.folder");
+        if !trashed && is_folder {
+          return Ok(cfg.folder_id.clone());
+        }
+      }
+      cfg.folder_id.clear();
     }
     let query = format!(
       "name='{}' and mimeType='application/vnd.google-apps.folder' and trashed=false",
@@ -289,7 +348,13 @@ impl SessionManager {
       .send()
       .await
       .map_err(|e| e.to_string())?;
+    let status = resp.status();
     let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+      return Err(format!(
+        "Drive menolak pencarian folder {DRIVE_FOLDER_NAME} ({status}). Hubungkan ulang akun Drive bila token kedaluwarsa."
+      ));
+    }
     if let Some(id) = json.pointer("/files/0/id").and_then(|v| v.as_str()) {
       cfg.folder_id = id.to_string();
       return Ok(cfg.folder_id.clone());
@@ -325,6 +390,19 @@ impl SessionManager {
     mime: &str,
     bytes: Vec<u8>,
   ) -> Result<String, String> {
+    // Multipart Drive dibatasi 5 MB; media video antar akun hampir
+    // selalu lebih besar, jadi file besar wajib resumable upload.
+    if bytes.len() > 5 * 1024 * 1024 {
+      return Self::drive_upload_bytes_resumable(
+        client,
+        access_token,
+        folder_id,
+        name,
+        mime,
+        &bytes,
+      )
+      .await;
+    }
     let boundary = format!("remusepro{}", now_ms());
     let metadata = serde_json::json!({ "name": name, "parents": [folder_id] }).to_string();
     let mut body = Vec::new();
@@ -350,6 +428,87 @@ impl SessionManager {
       .ok_or_else(|| "Drive tidak memberi id file.".to_string())
   }
 
+  /// Resumable upload Drive untuk file > 5 MB, dikirim per potongan
+  /// 8 MiB (kelipatan 256 KiB sesuai protokol Drive). Offset mengikuti
+  /// header Range balasan 308 bila server hanya menerima sebagian.
+  async fn drive_upload_bytes_resumable(
+    client: &reqwest::Client,
+    access_token: &str,
+    folder_id: &str,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+  ) -> Result<String, String> {
+    let total = bytes.len() as u64;
+    let resp = client
+      .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id")
+      .bearer_auth(access_token)
+      .header("Content-Type", "application/json; charset=UTF-8")
+      .header("X-Upload-Content-Type", mime)
+      .header("X-Upload-Content-Length", total.to_string())
+      .json(&serde_json::json!({ "name": name, "parents": [folder_id] }))
+      .send()
+      .await
+      .map_err(|e| format!("Gagal memulai unggahan {name} ke Drive: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+      return Err(format!("Drive menolak memulai unggahan {name} ({status})."));
+    }
+    let session_url = resp
+      .headers()
+      .get(reqwest::header::LOCATION)
+      .and_then(|v| v.to_str().ok())
+      .map(|s| s.to_string())
+      .ok_or_else(|| "Drive tidak memberi sesi unggahan resumable.".to_string())?;
+
+    const CHUNK: usize = 8 * 1024 * 1024;
+    let mut offset = 0usize;
+    loop {
+      let end = (offset + CHUNK).min(bytes.len());
+      let chunk = bytes[offset..end].to_vec();
+      let resp = client
+        .put(&session_url)
+        .header("Content-Length", chunk.len().to_string())
+        .header(
+          "Content-Range",
+          format!("bytes {}-{}/{}", offset, end - 1, total),
+        )
+        .body(chunk)
+        .send()
+        .await
+        .map_err(|e| format!("Gagal mengunggah {name} ke Drive: {e}"))?;
+      let status = resp.status();
+      if status.as_u16() == 308 {
+        // Server menerima sebagian: lanjut dari byte sesudah Range.
+        let next_offset = resp
+          .headers()
+          .get(reqwest::header::RANGE)
+          .and_then(|v| v.to_str().ok())
+          .and_then(|range| range.rsplit('-').next())
+          .and_then(|last| last.trim().parse::<usize>().ok())
+          .map(|last| last + 1)
+          .unwrap_or(end);
+        if next_offset <= offset || next_offset > bytes.len() {
+          return Err(format!("Drive memberi offset unggahan tidak valid untuk {name}."));
+        }
+        offset = next_offset;
+        if offset >= bytes.len() {
+          return Err(format!("Unggahan {name} ke Drive tidak terkonfirmasi selesai."));
+        }
+        continue;
+      }
+      let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+      if !status.is_success() {
+        return Err(format!("Drive menolak unggahan {name} ({status})."));
+      }
+      return json
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "Drive tidak memberi id file.".to_string());
+    }
+  }
+
   /// Unggah media cache (gambar/video antar akun) yang belum ada di Drive.
   /// Bila `delete_local` dan mode Drive, file lokal yang berhasil diunggah
   /// dihapus supaya memori HP ringan; media bisa diunduh kembali dari Drive.
@@ -363,11 +522,16 @@ impl SessionManager {
     let mut uploaded = 0usize;
     let mut skipped = 0usize;
     let mut freed = 0u64;
+    let mut failures: Vec<String> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&cache_dir) {
       for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().to_string();
         let Ok(meta) = ent.metadata() else { continue };
         if !meta.is_file() {
+          continue;
+        }
+        // File sementara unduhan yang sedang berjalan bukan media utuh.
+        if name.contains(".dl-") || Self::validate_media_cache_filename(&name).is_err() {
           continue;
         }
         if cfg.uploaded.contains_key(&name) {
@@ -377,18 +541,53 @@ impl SessionManager {
           }
           continue;
         }
-        let bytes = std::fs::read(ent.path()).map_err(|e| e.to_string())?;
+        let bytes = match std::fs::read(ent.path()) {
+          Ok(bytes) => bytes,
+          Err(err) => {
+            failures.push(format!("{name}: {err}"));
+            continue;
+          }
+        };
         let mime = Self::mime_from_cache_filename(&name);
-        let file_id =
-          Self::drive_upload_bytes(&client, &access_token, &folder_id, &name, mime, bytes).await?;
-        cfg.uploaded.insert(name, file_id);
+        let file_id = match Self::drive_upload_bytes(
+          &client,
+          &access_token,
+          &folder_id,
+          &name,
+          mime,
+          bytes,
+        )
+        .await
+        {
+          Ok(file_id) => file_id,
+          Err(err) => {
+            // Satu file gagal tidak membatalkan file lain, dan peta
+            // file yang sudah berhasil tetap tersimpan di bawah.
+            failures.push(err);
+            continue;
+          }
+        };
+        cfg.uploaded.insert(name.clone(), file_id);
         uploaded += 1;
+        // Simpan peta SEBELUM menghapus file lokal: bila proses mati
+        // sesudah hapus, media harus tetap bisa ditemukan di Drive.
+        if let Err(err) = Self::save_drive_config(&app_data_dir, &cfg) {
+          failures.push(format!("{name}: {err}"));
+          continue;
+        }
         if delete_local && cfg.mode == "drive" && std::fs::remove_file(ent.path()).is_ok() {
           freed += meta.len();
         }
       }
     }
     Self::save_drive_config(&app_data_dir, &cfg)?;
+    if !failures.is_empty() {
+      return Err(format!(
+        "{uploaded} media terunggah, {} gagal. Pertama: {}",
+        failures.len(),
+        failures[0]
+      ));
+    }
     Ok(serde_json::json!({ "uploaded": uploaded, "skipped": skipped, "freedBytes": freed }))
   }
 
@@ -401,6 +600,7 @@ impl SessionManager {
     let cache_dir = app_data_dir.join("media_cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
     let mut downloaded = 0usize;
+    let mut failures: Vec<String> = Vec::new();
     for (name, file_id) in &cfg.uploaded {
       let safe = match Self::validate_media_cache_filename(name) {
         Ok(s) => s.to_string(),
@@ -410,18 +610,89 @@ impl SessionManager {
       if dest.is_file() {
         continue;
       }
-      let resp = client
+      let mut resp = match client
         .get(format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"))
         .bearer_auth(&access_token)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+      {
+        Ok(resp) => resp,
+        Err(err) => {
+          failures.push(format!("{safe}: {err}"));
+          continue;
+        }
+      };
       if !resp.status().is_success() {
+        failures.push(format!("{safe}: Drive HTTP {}", resp.status().as_u16()));
         continue;
       }
-      let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-      std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
-      downloaded += 1;
+      // Streaming ke file sementara dengan batas ukuran media cache
+      // (50 MB): unduhan terputus tidak meninggalkan file setengah
+      // yang dianggap utuh pada percobaan berikutnya.
+      const MAX_MEDIA_BYTES: u64 = 50 * 1024 * 1024;
+      if resp.content_length().is_some_and(|len| len > MAX_MEDIA_BYTES) {
+        failures.push(format!("{safe}: file di Drive melebihi 50 MB"));
+        continue;
+      }
+      let tmp_path = cache_dir.join(format!("{safe}.dl-{}", now_ms()));
+      let mut written = 0u64;
+      let mut write_result: Result<(), String> = Ok(());
+      {
+        use std::io::Write;
+        let mut file = match std::fs::File::create(&tmp_path) {
+          Ok(file) => file,
+          Err(err) => {
+            failures.push(format!("{safe}: {err}"));
+            continue;
+          }
+        };
+        loop {
+          match resp.chunk().await {
+            Ok(Some(chunk)) => {
+              written = written.saturating_add(chunk.len() as u64);
+              if written > MAX_MEDIA_BYTES {
+                write_result = Err("file di Drive melebihi 50 MB".to_string());
+                break;
+              }
+              if let Err(err) = file.write_all(&chunk) {
+                write_result = Err(err.to_string());
+                break;
+              }
+            }
+            Ok(None) => break,
+            Err(err) => {
+              write_result = Err(err.to_string());
+              break;
+            }
+          }
+        }
+        if write_result.is_ok() {
+          if let Err(err) = file.flush() {
+            write_result = Err(err.to_string());
+          }
+        }
+        drop(file);
+      }
+      match write_result {
+        Ok(()) => match std::fs::rename(&tmp_path, &dest) {
+          Ok(()) => downloaded += 1,
+          Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            failures.push(format!("{safe}: {err}"));
+          }
+        },
+        Err(err) => {
+          let _ = std::fs::remove_file(&tmp_path);
+          failures.push(format!("{safe}: {err}"));
+        }
+      }
+    }
+    if !failures.is_empty() {
+      return Err(format!(
+        "{downloaded} media terunduh, {} gagal. Pertama: {}",
+        failures.len(),
+        failures[0]
+      ));
     }
     Ok(serde_json::json!({ "downloaded": downloaded }))
   }
@@ -435,10 +706,19 @@ impl SessionManager {
     if passphrase.trim().is_empty() {
       return Err("Isi kata sandi backup dulu.".to_string());
     }
+    // Backup harus bisa memulihkan keadaan penuh: riwayat, proxy,
+    // dan konfigurasi aplikasi ikut (semuanya di dalam bundle
+    // terenkripsi kata sandi pengguna).
     let (payload, _cookie_count) = self
-      .build_sync_bundle_payload(app, false, None, true, false)
+      .build_sync_bundle_payload(app, true, None, true, true)
       .await?;
     let bundle_json = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
+    if bundle_json.len() > crate::sync_bundle::MAX_SYNC_BODY_BYTES {
+      return Err(
+        "Backup terenkripsi melebihi batas impor 16 MB, jadi tidak diunggah agar tidak menyimpan backup yang tidak bisa dipulihkan. Kurangi riwayat/media atau ekspor per akun."
+          .to_string(),
+      );
+    }
     let app_data_dir = self.app_data_dir().await;
     let mut cfg = Self::load_drive_config(&app_data_dir);
     let access_token = Self::drive_access_token(&cfg).await?;

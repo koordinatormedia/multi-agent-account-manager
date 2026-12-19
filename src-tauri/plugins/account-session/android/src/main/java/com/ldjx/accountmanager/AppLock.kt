@@ -141,7 +141,9 @@ object AppLock {
         val p = prefs(context)
         val saltB64 = p.getString(KEY_SALT, null) ?: return false
         val hashB64 = p.getString(KEY_HASH, null) ?: return false
-        val iterations = p.getInt(KEY_ITERATIONS, ITERATIONS).coerceAtLeast(1)
+        // Batas atas agar nilai prefs yang rusak/diubah tidak membuat
+        // verifikasi PIN menggantung sangat lama.
+        val iterations = p.getInt(KEY_ITERATIONS, ITERATIONS).coerceIn(1, 1_000_000)
         val salt = runCatching { Base64.decode(saltB64, Base64.NO_WRAP) }.getOrNull() ?: return false
         val expected = runCatching { Base64.decode(hashB64, Base64.NO_WRAP) }.getOrNull() ?: return false
         val actual = derive(pin, salt, iterations)
@@ -150,7 +152,21 @@ object AppLock {
 
     fun clearPin(context: Context, pin: String): Status {
         if (!isEnabled(context)) return status(context)
+        // Jalur perintah ini ikut lockout yang sama dengan layar kunci,
+        // supaya PIN tidak bisa ditebak berulang lewat invoke.
+        val now = SystemClock.elapsedRealtime()
+        if (now < lockoutUntilElapsedMs) {
+            val waitSec = ((lockoutUntilElapsedMs - now) + 999) / 1000
+            throw IllegalStateException(
+                "Terlalu banyak percobaan. Coba lagi dalam $waitSec detik.",
+            )
+        }
         if (!verifyPin(context, pin)) {
+            failedAttempts += 1
+            if (failedAttempts >= MAX_FAILED_ATTEMPTS) {
+                failedAttempts = 0
+                lockoutUntilElapsedMs = now + LOCKOUT_MS
+            }
             throw IllegalStateException("PIN salah. Kunci aplikasi belum dimatikan.")
         }
         prefs(context).edit().clear().apply()
