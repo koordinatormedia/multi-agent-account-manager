@@ -13,9 +13,14 @@ function localizeProviderShortName(prov: Pick<ProviderInfo, "shortName"> | null 
   return raw ? t(raw) : "";
 }
 
+// Nama bawaan dari backend (alias otomatis) tidak boleh tampil mentah dalam
+// Mandarin: tampilkan sesuai bahasa antarmuka. Nama buatan pengguna diteruskan
+// apa adanya; alias kosong berarti akun belum login.
 function localizeAccountAlias(alias: string | null | undefined): string {
   const clean = (alias ?? "").trim();
-  return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
+  if (!clean || clean === "待登录账号") return t("待登录账号");
+  if (clean === "已登录账号" || clean === "内置大脑") return t(clean);
+  return alias ?? "";
 }
 
 // Remuse-pro: mode privasi samarkan nama & foto akun (tersimpan lokal).
@@ -179,6 +184,7 @@ import type {
   AppPinStatus,
   AccountRecord,
   AiReplyNotificationPayload,
+  AccountLayout,
   AppearanceConfig,
   AppearanceDensity,
   BrowserBridgeStatus,
@@ -251,6 +257,7 @@ import type {
   SyncImportSummary,
   ThemeMode,
   UpdateCheckResult,
+  WallpaperId,
   UpdateProgressEvent,
 } from "./types";
 
@@ -981,7 +988,7 @@ async function extractPdfTextFromBytes(bytes: Uint8Array): Promise<string> {
             .replace(/\s+/g, " ")
             .trim();
           if (line) {
-            const part = `--- 第 ${pageNum} 页 ---\n${line}`;
+            const part = `${t("--- 第 {0} 页 ---", pageNum)}\n${line}`;
             chunks.push(part);
             totalLen += part.length;
             if (totalLen >= 50_000) break;
@@ -991,7 +998,7 @@ async function extractPdfTextFromBytes(bytes: Uint8Array): Promise<string> {
         }
       }
       if (pdf.numPages > maxPages && chunks.length > 0) {
-        chunks.push(`...（PDF 共 ${pdf.numPages} 页，已提取前 ${maxPages} 页）`);
+        chunks.push(t("...（PDF 共 {0} 页，已提取前 {1} 页）", pdf.numPages, maxPages));
       }
       return chunks.join("\n\n").slice(0, 50_000);
     } finally {
@@ -1628,10 +1635,90 @@ function toggleFavoriteAccount(providerId: string, uuid: string): void {
 }
 
 function markAccountOpened(providerId: string, uuid: string): void {
-  lastOpenedAccounts[accountFavKey(providerId, uuid)] = Date.now();
+  const now = Date.now();
+  lastOpenedAccounts[accountFavKey(providerId, uuid)] = now;
   try {
     localStorage.setItem(LAST_OPENED_ACCOUNTS_KEY, JSON.stringify(lastOpenedAccounts));
   } catch {}
+  recordOpenActivity(providerId, uuid, now);
+}
+
+// Remuse-pro item 3: riwayat buka akun lokal untuk Aktivitas 7 Hari di
+// Monitor. Dicatat mulai sekarang di perangkat ini saja. Data lama hanya
+// punya "terakhir dibuka" per akun, jadi sekali saja nilai itu dipakai
+// sebagai titik awal (satu catatan per akun) — bukan jumlah buka karangan.
+const OPEN_ACTIVITY_KEY = "maam_open_activity_v1";
+type OpenActivityEvent = { k: string; t: number };
+
+function loadOpenActivity(): OpenActivityEvent[] {
+  try {
+    const raw = localStorage.getItem(OPEN_ACTIVITY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (e): e is OpenActivityEvent =>
+            Boolean(e) &&
+            typeof (e as OpenActivityEvent).k === "string" &&
+            typeof (e as OpenActivityEvent).t === "number" &&
+            (e as OpenActivityEvent).t > 0
+        );
+      }
+      return [];
+    }
+  } catch {}
+  // Belum pernah ada log: semai dari terakhir-dibuka yang memang tercatat.
+  const seeded = Object.entries(lastOpenedAccounts).map(([k, t]) => ({ k, t }));
+  try {
+    localStorage.setItem(OPEN_ACTIVITY_KEY, JSON.stringify(seeded));
+  } catch {}
+  return seeded;
+}
+
+let openActivity: OpenActivityEvent[] = loadOpenActivity();
+
+function recordOpenActivity(providerId: string, uuid: string, now: number): void {
+  const key = accountFavKey(providerId, uuid);
+  const last = openActivity[openActivity.length - 1];
+  // Klik ganda / jalur buka ganda dalam 1,5 detik = satu kali buka.
+  if (last && last.k === key && now - last.t < 1500) return;
+  openActivity.push({ k: key, t: now });
+  const cutoff = now - 35 * 24 * 60 * 60 * 1000;
+  openActivity = openActivity.filter((e) => e.t >= cutoff).slice(-1000);
+  try {
+    localStorage.setItem(OPEN_ACTIVITY_KEY, JSON.stringify(openActivity));
+  } catch {}
+}
+
+// Remuse-pro item 5: dock bawah mobile ramping + bisa sembunyi.
+// Sembunyi manual tersimpan; sembunyi otomatis saat scroll ke bawah
+// bersifat sementara dan kembali saat scroll ke atas / dekat puncak.
+const DOCK_HIDDEN_KEY = "maam_dock_hidden_v1";
+let dockHiddenManual: boolean = (() => {
+  try {
+    return localStorage.getItem(DOCK_HIDDEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+})();
+let dockAutoHidden = false;
+
+function dockIsHidden(): boolean {
+  return dockHiddenManual || dockAutoHidden;
+}
+
+function applyDockHiddenDom(): void {
+  const nav = document.querySelector<HTMLElement>(".mobile-bottom-nav");
+  const toggle = document.querySelector<HTMLButtonElement>("#rp-dock-toggle");
+  const hidden = dockIsHidden();
+  nav?.classList.toggle("is-hidden", hidden);
+  if (toggle) {
+    toggle.classList.toggle("is-dock-hidden", hidden);
+    toggle.setAttribute("aria-expanded", hidden ? "false" : "true");
+    const label = hidden ? t("显示底栏") : t("隐藏底栏");
+    toggle.setAttribute("aria-label", label);
+    toggle.title = label;
+  }
 }
 
 function sortAccountsFavoriteRecent<T extends { providerId: string; uuid: string }>(accs: T[]): T[] {
@@ -2141,8 +2228,6 @@ const ICON_PANEL_RIGHT_OPEN = `<svg width="15" height="15" viewBox="0 0 24 24" f
 const ICON_PANEL_RIGHT_CLOSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="15" y1="3" x2="15" y2="21"/><polyline points="10 9 13 12 10 15"/></svg>`;
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
-const ICON_COMMUNITY = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v7h-6"/></svg>`;
-const ICON_SPONSOR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-4.5-9.2-8.5C1 9.1 2.7 5 6.5 5c2.2 0 4 1.2 5.5 3 1.5-1.8 3.3-3 5.5-3C21.3 5 23 9.1 21.2 12.5 19 16.5 12 21 12 21z"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
 const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>`;
@@ -2233,7 +2318,7 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
         groupId: g.id,
         msgId: m.id,
         title: g.name,
-        badge: m.senderName || (m.role === "user" ? t("我") : t("群聊")),
+        badge: m.senderName ? localizeAccountAlias(m.senderName) : m.role === "user" ? t("我") : t("群聊"),
         snippet: makeSearchSnippet(m.content, q),
         createdAtMs: m.createdAtMs,
       });
@@ -2245,8 +2330,8 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
     const acc = accMap.get(`${pid}:${dc.accountUuid}`);
     const ext = extMap.get(dc.accountUuid);
     const prov = provMap.get(pid);
-    const title = acc?.alias || ext?.name || dc.accountUuid;
-    const badge = prov?.shortName || pid;
+    const title = acc ? displayAccountName(acc) : ext ? localizeAccountAlias(ext.name) : dc.accountUuid;
+    const badge = prov ? localizeProviderShortName(prov) : pid;
 
     for (let i = dc.messages.length - 1; i >= 0; i -= 1) {
       const m = dc.messages[i];
@@ -2417,14 +2502,24 @@ function themeIcon(mode: ThemeMode): string {
   return ICON_THEME_SYSTEM;
 }
 
-function cycleThemeMode(): void {
-  themeMode = themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
+// Tema Remuse-pro: Biru terang / Biru gelap / Sistem. Memilih tema juga
+// mengembalikan warna aksen ke biru supaya labelnya benar-benar biru.
+const BLUE_ACCENT = "#2563eb";
+function setThemeMode(mode: ThemeMode): void {
+  themeMode = mode;
   try {
     localStorage.setItem(THEME_STORAGE_KEY, themeMode);
   } catch {
     // ignore storage errors
   }
   applyTheme();
+  if (appearanceConfig.accent.toLowerCase() !== BLUE_ACCENT) {
+    updateAppearanceConfig({ accent: BLUE_ACCENT }, false);
+  }
+}
+
+function cycleThemeMode(): void {
+  setThemeMode(themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system");
   rerenderPreservingScroll();
 }
 
@@ -2447,7 +2542,47 @@ const DEFAULT_APPEARANCE: AppearanceConfig = {
   glassBlurPx: 28,
   reduceMotion: false,
   performanceMode: false,
+  // Bawaan = tampilan yang sudah berjalan: latar Aurora, daftar baris,
+  // Liquid Glass menyala. Pengguna lama tidak berubah tampilannya.
+  wallpaper: "aurora",
+  accountLayout: "list",
+  liquidGlass: true,
 };
+
+const WALLPAPER_IDS: readonly WallpaperId[] = [
+  "plain",
+  "aurora",
+  "senja",
+  "hutan",
+  "laut",
+  "custom",
+];
+
+// Wallpaper galeri disimpan terpisah dari konfigurasi tampilan supaya
+// ekspor pengaturan tetap kecil dan tidak membawa gambar pengguna.
+const CUSTOM_WALLPAPER_STORAGE_KEY = "remusepro_wallpaper_custom_v1";
+const CUSTOM_WALLPAPER_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+let customWallpaperDataUrl: string | null = loadCustomWallpaper();
+let wallpaperMessage = "";
+
+function loadCustomWallpaper(): string | null {
+  try {
+    const raw = localStorage.getItem(CUSTOM_WALLPAPER_STORAGE_KEY);
+    if (raw && CUSTOM_WALLPAPER_RE.test(raw)) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function resolveWallpaper(value: unknown): WallpaperId {
+  const id = WALLPAPER_IDS.includes(value as WallpaperId)
+    ? (value as WallpaperId)
+    : DEFAULT_APPEARANCE.wallpaper;
+  // Wallpaper galeri tanpa gambar tersimpan (mis. hasil impor dari
+  // perangkat lain) jatuh kembali ke Aurora, bukan latar kosong.
+  return id === "custom" && !customWallpaperDataUrl ? "aurora" : id;
+}
 
 function loadAppearanceConfig(): AppearanceConfig {
   try {
@@ -2468,6 +2603,9 @@ function loadAppearanceConfig(): AppearanceConfig {
       glassBlurPx,
       reduceMotion: Boolean(parsed.reduceMotion),
       performanceMode: Boolean(parsed.performanceMode),
+      wallpaper: resolveWallpaper(parsed.wallpaper),
+      accountLayout: parsed.accountLayout === "grid" ? "grid" : "list",
+      liquidGlass: parsed.liquidGlass !== false,
     };
   } catch {
     return { ...DEFAULT_APPEARANCE };
@@ -2504,6 +2642,14 @@ function applyAppearance(): void {
   rootEl.dataset.density = appearanceConfig.density;
   rootEl.dataset.reduceMotion = appearanceConfig.reduceMotion ? "true" : "false";
   rootEl.dataset.perfMode = appearanceConfig.performanceMode ? "true" : "false";
+  rootEl.dataset.wallpaper = resolveWallpaper(appearanceConfig.wallpaper);
+  rootEl.dataset.accountLayout = appearanceConfig.accountLayout;
+  rootEl.dataset.liquidGlass = appearanceConfig.liquidGlass ? "true" : "false";
+  if (rootEl.dataset.wallpaper === "custom" && customWallpaperDataUrl) {
+    rootEl.style.setProperty("--rp-wallpaper-image", `url("${customWallpaperDataUrl}")`);
+  } else {
+    rootEl.style.removeProperty("--rp-wallpaper-image");
+  }
 }
 
 function updateAppearanceConfig(patch: Partial<AppearanceConfig>, rerender = true): void {
@@ -2527,6 +2673,104 @@ function updateAppearanceConfig(patch: Partial<AppearanceConfig>, rerender = tru
 }
 
 applyAppearance();
+
+// Perkecil gambar galeri sebelum disimpan: localStorage terbatas (±5 MB),
+// jadi sisi terpanjang dibatasi dan disimpan sebagai JPEG.
+async function decodeWallpaperImage(
+  file: File
+): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    return {
+      source: bitmap,
+      width: bitmap.width,
+      height: bitmap.height,
+      close: () => bitmap.close(),
+    };
+  } catch {
+    // Cadangan untuk WebView lama tanpa createImageBitmap(Blob).
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("image decode failed"));
+        img.src = url;
+      });
+      return {
+        source: img,
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        close: () => URL.revokeObjectURL(url),
+      };
+    } catch (err) {
+      URL.revokeObjectURL(url);
+      throw err;
+    }
+  }
+}
+
+async function downscaleWallpaper(file: File, maxSide: number, quality: number): Promise<string> {
+  const decoded = await decodeWallpaperImage(file);
+  try {
+    if (!decoded.width || !decoded.height) throw new Error("image decode failed");
+    const scale = Math.min(1, maxSide / Math.max(decoded.width, decoded.height));
+    const width = Math.max(1, Math.round(decoded.width * scale));
+    const height = Math.max(1, Math.round(decoded.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("canvas unavailable");
+    // JPEG tidak punya transparansi: beri alas sesuai tema aktif.
+    ctx.fillStyle = effectiveTheme() === "dark" ? "#0b1220" : "#f4f8ff";
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(decoded.source, 0, 0, width, height);
+    return canvas.toDataURL("image/jpeg", quality);
+  } finally {
+    decoded.close();
+  }
+}
+
+async function saveCustomWallpaper(file: File): Promise<boolean> {
+  if (!file.type.startsWith("image/")) {
+    wallpaperMessage = t("请选择图片文件");
+    return false;
+  }
+  for (const [maxSide, quality] of [
+    [1600, 0.82],
+    [1024, 0.7],
+  ] as const) {
+    try {
+      const dataUrl = await downscaleWallpaper(file, maxSide, quality);
+      localStorage.setItem(CUSTOM_WALLPAPER_STORAGE_KEY, dataUrl);
+      customWallpaperDataUrl = dataUrl;
+      wallpaperMessage = t("壁纸已更新");
+      updateAppearanceConfig({ wallpaper: "custom" });
+      return true;
+    } catch {
+      // Coba ukuran lebih kecil; kegagalan terakhir dilaporkan di bawah.
+    }
+  }
+  wallpaperMessage = t("壁纸保存失败");
+  return false;
+}
+
+function removeCustomWallpaper(): void {
+  try {
+    localStorage.removeItem(CUSTOM_WALLPAPER_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  customWallpaperDataUrl = null;
+  wallpaperMessage = "";
+  if (appearanceConfig.wallpaper === "custom") {
+    updateAppearanceConfig({ wallpaper: "aurora" });
+  } else {
+    applyAppearance();
+    rerenderPreservingScroll();
+  }
+}
 
 systemDarkQuery.addEventListener("change", () => {
   if (themeMode === "system") {
@@ -4347,7 +4591,7 @@ async function openSpecialThanksModal(force = false): Promise<void> {
 }
 
 function renderAppLogoSvg(className: string): string {
-  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="Remuse-pro" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
+  return `<img class="${className}" src="/logos/app-logo.png" alt="Remuse-pro" />`;
 }
 
 function normalizeCloudProviderUi(provider?: CloudSyncProvider | null): "self_hosted" | "webdav" {
@@ -4567,12 +4811,6 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
                </button>`
             : ""
         }
-        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
-          ${ICON_COMMUNITY}
-        </button>
-        <button id="sponsor-btn" class="wx-rail-util-btn" title="${tHtml("Token 赞助 · 支持项目持续维护")}" type="button">
-          ${ICON_SPONSOR}
-        </button>
         <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
           ${ICON_SETTINGS}
           ${state.globalShortcutError || updateState.result?.hasUpdate ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
@@ -4718,7 +4956,6 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           <button class="lg-topbar-chip ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" type="button">${tHtml("代理池")}</button>
           <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
           ${extTabsHtml}
-          <button id="topbar-thanks-btn" class="lg-topbar-chip thanks-chip ${modal.kind === "thanks" ? "active" : ""}" title="${tHtml("特别感谢 · 赞赏支持名单")}" type="button">♥ ${tHtml("特别感谢")}</button>
           ${splitModeControlHtml}
         </div>
         ${remoteCount > 0 ? `<span class="wx-stage-route-pill">💻 ${remoteCount}</span>` : ""}
@@ -4947,9 +5184,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const lastTs = latestGroupTs || (lastMsg?.createdAtMs ?? g.createdAtMs);
     const rawPreview = lastMsg
       ? lastMsg.content.trim()
-        ? `${lastMsg.senderName || (lastMsg.role === "user" ? t("我") : "AI")}: ${lastMsg.content.trim()}`
+        ? `${lastMsg.senderName ? localizeAccountAlias(lastMsg.senderName) : lastMsg.role === "user" ? t("我") : "AI"}: ${lastMsg.content.trim()}`
         : lastMsg.media && lastMsg.media.length > 0
-          ? t("{0}: [附件 {1}]", lastMsg.senderName || "AI", lastMsg.media.length)
+          ? t("{0}: [附件 {1}]", lastMsg.senderName ? localizeAccountAlias(lastMsg.senderName) : "AI", lastMsg.media.length)
           : t("{0} 位成员协同", g.members.length)
       : t("{0} 个 AI 成员 · 点击进入协同", g.members.length);
     const active = viewMode === "groups" && state.activeGroupId === g.id;
@@ -5111,13 +5348,13 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       html: `
         <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar wx-ext-avatar">
-            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+            <span>${escapeHtml(Array.from(localizeAccountAlias(ext.name).trim())[0] || "A")}</span>
             ${active ? `<span class="wx-online-pip"></span>` : ""}
             ${renderUnreadBadgeHtml(unread)}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(ext.name))}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
               ${renderExternalAgentLocationBadges(state, ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -5504,7 +5741,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
                         bound.length > 0
                           ? `<div class="wx-pool-accounts">${bound
                               .slice(0, 4)
-                              .map((a) => `<span class="wx-pool-acc-chip">${escapeHtml(a.alias)}</span>`)
+                              .map((a) => `<span class="wx-pool-acc-chip">${escapeHtml(displayAccountName(a))}</span>`)
                               .join("")}${bound.length > 4 ? `<span class="wx-pool-acc-chip">+${bound.length - 4}</span>` : ""}</div>`
                           : ""
                       }
@@ -5715,7 +5952,7 @@ function renderDesktopDetailDrawer(
           ? `<div class="wx-task-deliverables">${(card.deliverables ?? [])
               .map(
                 (d) =>
-                  `<button class="wx-deliv-pill" data-copy-deliverable="${escapeHtml(d.pathOrUrl)}" title="${escapeHtml(`${d.pathOrUrl}（点击复制路径/链接）`)}" type="button">${d.kind === "image" ? "🖼" : d.kind === "url" ? "🔗" : "📄"} ${escapeHtml(d.label || d.pathOrUrl)}</button>`
+                  `<button class="wx-deliv-pill" data-copy-deliverable="${escapeHtml(d.pathOrUrl)}" title="${escapeHtml(`${d.pathOrUrl}（${t("点击复制路径/链接")}）`)}" type="button">${d.kind === "image" ? "🖼" : d.kind === "url" ? "🔗" : "📄"} ${escapeHtml(d.label || d.pathOrUrl)}</button>`
               )
               .join("")}</div>`
           : "";
@@ -5850,7 +6087,7 @@ function renderDesktopDetailDrawer(
         <div class="wx-drawer-body">
           <div class="wx-drawer-card">
             <div class="wx-drawer-title-row">
-              <span class="wx-drawer-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-drawer-name">${escapeHtml(localizeAccountAlias(ext.name))}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "OpenAI API" : t("本地 CLI")}</span>
             </div>
             ${
@@ -6361,7 +6598,7 @@ function resolveLocalBrainTarget(
       providerId,
       uuid: ext.id,
       tag: providerId === "cli" ? "CLI" : "API",
-      label: ext.name,
+      label: localizeAccountAlias(ext.name),
     };
   }
   const acc = state.accounts.find(
@@ -6584,7 +6821,7 @@ function resolveMemberMeta(
       key,
       isExternal: true,
       ext,
-      alias: ext?.name ?? key.uuid.slice(0, 6),
+      alias: ext ? localizeAccountAlias(ext.name) : key.uuid.slice(0, 6),
       providerShort: key.providerId === "api" ? "API" : "CLI",
       loggedOut: !ext,
       pageError: null,
@@ -6596,7 +6833,7 @@ function resolveMemberMeta(
   const loggedOut = !acc || (!isCustomProviderId(key.providerId) && acc.authState === "logged_out");
   const { roleUid } = key.providerId === "cue" ? parseCueRoleUuid(key.uuid) : { roleUid: null };
   const cueRole = roleUid ? (acc?.cueAgents ?? []).find((p) => p.agentUid === roleUid) : undefined;
-  const baseAlias = acc?.alias ?? key.uuid.slice(0, 6);
+  const baseAlias = acc ? localizeAccountAlias(acc.alias) : key.uuid.slice(0, 6);
   const displayAlias =
     privacyMaskEnabled && acc
       ? maskedAccountName(acc)
@@ -6608,7 +6845,7 @@ function resolveMemberMeta(
     isExternal: false,
     acc,
     alias: displayAlias,
-    providerShort: pInfo?.shortName ?? key.providerId.toUpperCase(),
+    providerShort: pInfo ? localizeProviderShortName(pInfo) : key.providerId.toUpperCase(),
     loggedOut,
     pageError: loggedOut ? null : findAccountPageError(state, key),
     warm: state.warmAccounts.some((w) => sameAccountKey(w, baseMemberKey(key))),
@@ -6628,7 +6865,7 @@ function resolveMemberCategory(
   const pInfo = state.providers.find((p) => p.id === key.providerId);
   return {
     id: pInfo?.id ?? key.providerId,
-    label: pInfo?.shortName ?? key.providerId.toUpperCase(),
+    label: pInfo ? localizeProviderShortName(pInfo) : key.providerId.toUpperCase(),
   };
 }
 
@@ -6669,13 +6906,14 @@ function groupByMemberCategory<T extends { key: AccountKey }>(
 
 function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMessage): string {
   if (msg.sender && isExternalProviderId(msg.sender.providerId)) {
-    return findExternalAgent(state, msg.sender)?.name || msg.senderName;
+    const extName = findExternalAgent(state, msg.sender)?.name;
+    return extName ? localizeAccountAlias(extName) : msg.senderName ? localizeAccountAlias(msg.senderName) : "";
   }
   if (msg.sender) {
     const meta = resolveMemberMeta(state, msg.sender);
     if (meta.acc) return meta.alias;
   }
-  return msg.senderName;
+  return msg.senderName ? localizeAccountAlias(msg.senderName) : "";
 }
 
 const cutoutAvatarCache = new Map<string, string>();
@@ -6875,7 +7113,7 @@ function renderMemberAvatarNode(
   const initial =
     privacyMaskEnabled && acc
       ? maskedAccountCode(acc.providerId, acc.uuid)[0]
-      : Array.from((acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
+      : Array.from(localizeAccountAlias(acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
   if (avUrl) {
     return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(avUrl)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${escapeHtml(initial)}" /></div>`;
   }
@@ -6891,9 +7129,9 @@ function renderProviderLogo(provider: ProviderInfo, extraClass = ""): string {
   const cfg = PROVIDER_LOGOS[provider.id];
   if (cfg) {
     const cls = `${extraClass} ${cfg.fullBleed ? "full-bleed" : ""} ${cfg.monoDark ? "mono-dark-logo" : ""} ${unsupportedCls}`.trim();
-    return `<img src="${cfg.src}" alt="${escapeHtml(provider.shortName)}" class="${cls}" draggable="false" />`;
+    return `<img src="${cfg.src}" alt="${escapeHtml(localizeProviderShortName(provider))}" class="${cls}" draggable="false" />`;
   }
-  const initial = Array.from(provider.shortName.trim())[0]?.toUpperCase() || "A";
+  const initial = Array.from(localizeProviderShortName(provider).trim())[0]?.toUpperCase() || "A";
   const color = provider.isCustom ? customProviderBadgeColor(provider.id) : "";
   const styleAttr = color ? ` style="background:${color};color:#fff"` : "";
   const tagCls = `group-provider-tag ${extraClass} ${unsupportedCls}`.trim();
@@ -8019,7 +8257,6 @@ function renderUpdateModal(): string {
         ${bodyHtml}
         <div class="modal-footer">
           <button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>
-          <button id="update-community-btn" class="btn" type="button">${tHtml("交流群")}</button>
           ${pageBtn}
           ${primaryBtn}
         </div>
@@ -8069,10 +8306,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "monitor") {
     return `
-      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="Monitor Kuota">
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("监控")}">
         <div class="modal-card rp-monitor-card">
           <div class="settings-mobile-head">
-            <div class="modal-title">Monitor Kuota</div>
+            <div class="modal-title">${tHtml("监控")}</div>
             <button id="monitor-close-btn" class="ghost-icon-btn modal-close-x" type="button" aria-label="Tutup">${ICON_WIN_CLOSE}</button>
           </div>
           <div class="rp-monitor-page">${renderMonitorContent(state)}</div>
@@ -8090,8 +8327,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const qqQr2Src = info?.qr2DataUrl || "/community-qr-2.jpg";
     const wechatQr2Src = info?.wechatQr2DataUrl || "/community-wechat-qr-2.jpg";
     const groupNumber = info?.wechatId || "1134249277";
-    const groupNumber2 = info?.qqGroup2 || "1130656944";
-    const telegramUrl = info?.telegramUrl || "https://t.me/+MvesIGdQFGxiODk9";
+    const groupNumber2 = info?.qqGroup2 || "";
+    const telegramUrl = info?.telegramUrl || "";
     const qrBody = modal.loading
       ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取最新交流群二维码…")}</span></div>`
       : `
@@ -8136,7 +8373,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/ldjx7/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/koordinatormedia/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
             <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
           </div>
         </div>
@@ -8846,7 +9083,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <span class="setting-label">${tHtml("界面语言")}</span>
         <select id="modal-language-select" class="modal-input setting-select">
           <option value="id" lang="id" ${getLanguage() === "id" ? "selected" : ""}>Bahasa Indonesia</option>
-          <option value="zh-CN" lang="zh-CN" ${getLanguage() === "zh-CN" ? "selected" : ""}>简体中文</option>
           <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
         </select>
       </label>
@@ -8925,7 +9161,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             items.push({
               id: `ext:${ext.id}`,
               tag: ext.kind === "local_cli" ? "CLI" : "API",
-              label: ext.name,
+              label: localizeAccountAlias(ext.name),
             });
           }
           if (items.length === 0) {
@@ -9309,6 +9545,53 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
       <div class="appearance-section">
         <div>
+          <div class="appearance-title">${tHtml("壁纸")}</div>
+          <div class="appearance-sub">${tHtml("壁纸说明")}</div>
+        </div>
+        <div class="rp-wallpaper-grid" role="group" aria-label="${tHtml("壁纸")}">
+          ${(
+            [
+              ["plain", "纯色"],
+              ["aurora", "极光"],
+              ["senja", "夕阳"],
+              ["hutan", "森林"],
+              ["laut", "海洋"],
+            ] as const
+          )
+            .map(
+              ([id, label]) => `
+            <button class="rp-wallpaper-tile ${appearanceConfig.wallpaper === id ? "active" : ""}" data-appearance-wallpaper="${id}" type="button" aria-pressed="${appearanceConfig.wallpaper === id ? "true" : "false"}">
+              <span class="rp-wallpaper-preview is-${id}" aria-hidden="true"></span>
+              <span class="rp-wallpaper-label">${tHtml(label)}</span>
+            </button>`
+            )
+            .join("")}
+          <button class="rp-wallpaper-tile ${appearanceConfig.wallpaper === "custom" ? "active" : ""}" ${customWallpaperDataUrl ? `data-appearance-wallpaper="custom"` : `data-wallpaper-gallery="1"`} type="button" aria-pressed="${appearanceConfig.wallpaper === "custom" ? "true" : "false"}">
+            <span class="rp-wallpaper-preview is-custom" ${customWallpaperDataUrl ? `style="background-image:url(&quot;${escapeHtml(customWallpaperDataUrl)}&quot;)"` : ""} aria-hidden="true">${customWallpaperDataUrl ? "" : "+"}</span>
+            <span class="rp-wallpaper-label">${tHtml("相册")}</span>
+          </button>
+        </div>
+        <div class="preset-chips">
+          <button id="appearance-wallpaper-gallery-btn" class="btn mini-test-btn" type="button">${tHtml("从相册选择")}</button>
+          ${customWallpaperDataUrl ? `<button id="appearance-wallpaper-remove-btn" class="btn mini-test-btn" type="button">${tHtml("移除自定义壁纸")}</button>` : ""}
+          <input id="appearance-wallpaper-file" type="file" accept="image/*" hidden />
+        </div>
+        ${wallpaperMessage ? `<div class="modal-hint" role="status">${escapeHtml(wallpaperMessage)}</div>` : ""}
+      </div>
+      <div class="appearance-section">
+        <div class="appearance-row-head">
+          <div>
+            <div class="appearance-title">${tHtml("账号列表布局")}</div>
+            <div class="appearance-sub">${tHtml("账号列表布局说明")}</div>
+          </div>
+          <div class="appearance-seg" role="group" aria-label="${tHtml("账号列表布局")}">
+            <button class="appearance-seg-btn ${appearanceConfig.accountLayout === "grid" ? "active" : ""}" data-appearance-account-layout="grid" type="button" aria-pressed="${appearanceConfig.accountLayout === "grid" ? "true" : "false"}">${tHtml("网格")}</button>
+            <button class="appearance-seg-btn ${appearanceConfig.accountLayout === "list" ? "active" : ""}" data-appearance-account-layout="list" type="button" aria-pressed="${appearanceConfig.accountLayout === "list" ? "true" : "false"}">${tHtml("列表")}</button>
+          </div>
+        </div>
+      </div>
+      <div class="appearance-section">
+        <div>
           <div class="appearance-title">${tHtml("强调色")}</div>
           <div class="appearance-sub">${tHtml("仅作用于按钮、气泡与选中状态，不改变背景画布")}</div>
         </div>
@@ -9353,7 +9636,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="notify-sound-row">
           <span class="notify-sound-label">${tHtml("毛玻璃模糊强度")}</span>
           <div class="notify-sound-controls">
-            <input id="appearance-blur-slider" class="notify-volume-slider" type="range" min="0" max="60" step="2" value="${appearanceConfig.glassBlurPx}" />
+            <input id="appearance-blur-slider" class="notify-volume-slider" type="range" min="0" max="60" step="2" value="${appearanceConfig.glassBlurPx}" ${appearanceConfig.liquidGlass ? "" : "disabled"} />
             <span id="appearance-blur-val" class="notify-volume-pct">${appearanceConfig.glassBlurPx}px</span>
           </div>
         </div>
@@ -9382,7 +9665,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
       ` : ""}
       <div class="appearance-section">
-        <label class="setting-row" style="padding:0;" for="appearance-reduce-motion">
+        <label class="setting-row" style="padding:0;" for="appearance-liquid-glass">
+          <div>
+            <div class="appearance-title">Liquid Glass</div>
+            <div class="appearance-sub">${tHtml("液态玻璃说明")}</div>
+          </div>
+          <input id="appearance-liquid-glass" class="setting-checkbox" type="checkbox" ${appearanceConfig.liquidGlass ? "checked" : ""} />
+        </label>
+        <label class="setting-row" style="padding:4px 0 0;" for="appearance-reduce-motion">
           <div>
             <div class="appearance-title">${tHtml("减少动态效果")}</div>
             <div class="appearance-sub">${tHtml("关闭滑动与淡入过渡动画")}</div>
@@ -9503,7 +9793,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
     const settingsCards: Array<{ id: string; title: string; sub: string; body: string }> = [
-      { id: "tampilan", title: "Tampilan & Tema", sub: "Tema, warna, bahasa, urutan pesan", body: `${appearanceTabHtml}${generalAppearanceHtml}` },
+      { id: "tampilan", title: "Tampilan & Tema", sub: "Tema biru, wallpaper, kisi akun, bahasa, Liquid Glass", body: `${appearanceTabHtml}${generalAppearanceHtml}` },
       { id: "privasi", title: "Privasi & Keamanan", sub: "Samarkan nama & foto, PIN, izin otomatis", body: privacyHtml },
       { id: "akun-proxy", title: "Akun & Proxy", sub: "Proxy satu pintu di dialog akun, kolam proxy", body: akunProxyHtml },
       { id: "kuota", title: "Kuota & Monitor", sub: "Sisa kuota, reset, token ekstra", body: kuotaHtml },
@@ -9758,7 +10048,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   ${accountModal.batchResult.results
                     .filter((r) => !r.ok)
                     .slice(0, 6)
-                    .map((r) => `<div style="font-size:11.5px;">#${r.index + 1} ${escapeHtml(r.alias)}：${escapeHtml(tBackend(r.error || "导入失败"))}</div>`)
+                    .map((r) => `<div style="font-size:11.5px;">#${r.index + 1} ${escapeHtml(localizeAccountAlias(r.alias))}: ${escapeHtml(tBackend(r.error || "导入失败"))}</div>`)
                     .join("")}
                 </div>
               ` : ""}
@@ -9910,7 +10200,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       <span class="group-check-box">${checked ? "✓" : ""}</span>
                       ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind)}
                       <span class="group-option-meta">
-                        <span class="group-option-name">${escapeHtml(ext.name)}</span>
+                        <span class="group-option-name">${escapeHtml(localizeAccountAlias(ext.name))}</span>
                         <span class="group-option-sub">${escapeHtml(sub)}</span>
                       </span>
                     </button>
@@ -9976,7 +10266,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `;
     } else if (kModal.tab === "skills") {
       const presetsHtml = GROUP_SKILL_PRESETS.map((p, idx) => {
-        const added = kModal.skillsDraft.some((s) => s.name === p.name);
+        const added = kModal.skillsDraft.some((s) => s.name === p.name || s.name === t(p.name));
         return `<button class="skill-preset-chip" data-add-skill-preset="${idx}" type="button" title="${escapeHtml(t(p.description))}" ${saving || added ? "disabled" : ""}>${added ? "✓" : "+"} ${escapeHtml(t(p.name))}</button>`;
       }).join("");
 
@@ -10308,7 +10598,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       brainAccountOptions.push({
         key: makeBrainKeyForExternalAgent(ext),
         tag: ext.kind === "local_cli" ? "CLI" : "API",
-        label: ext.name,
+        label: localizeAccountAlias(ext.name),
         offline: false,
       });
     }
@@ -10898,7 +11188,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <div class="ext-agent-main">
                     ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind)}
                     <div class="ext-agent-meta">
-                      <div class="ext-agent-name">${escapeHtml(ext.name)} ${badges}</div>
+                      <div class="ext-agent-name">${escapeHtml(localizeAccountAlias(ext.name))} ${badges}</div>
                       <div class="ext-agent-sub">${escapeHtml(desc)}</div>
                     </div>
                   </div>
@@ -11831,7 +12121,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const items: Array<{ label: string; tag: string; action: string; payload?: string }> = [];
     for (const acc of state.accounts) {
       const prov = state.providers.find((p) => p.id === acc.providerId);
-      const label = `${acc.alias || acc.uuid} (${prov?.shortName || acc.providerId})`;
+      const label = `${displayAccountName(acc)} (${prov ? localizeProviderShortName(prov) : acc.providerId})`;
       if (!q || label.toLowerCase().includes(q)) {
         items.push({
           label,
@@ -12160,7 +12450,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   return `
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
       <div class="modal-card">
-        <div class="modal-title">${tHtml("移除「{0}」", escapeHtml(modal.account.alias))}</div>
+        <div class="modal-title">${tHtml("移除「{0}」", escapeHtml(displayAccountName(modal.account)))}</div>
         <div class="modal-desc">${tHtml("将关闭该视图并彻底清除本机独立浏览资料（Cookie 与存储）。云端账号及历史对话仍由官方保留。")}</div>
         <div class="modal-footer">
           <button id="modal-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
@@ -12634,12 +12924,12 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       html: `
         <div class="wx-chat-row wx-mob-chat-row ${pinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar wx-ext-avatar">
-            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+            <span>${escapeHtml(Array.from(localizeAccountAlias(ext.name).trim())[0] || "A")}</span>
             ${renderUnreadBadgeHtml(unread)}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(ext.name))}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
               ${renderExternalAgentLocationBadges(state, ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -12789,7 +13079,9 @@ function renderMobileQuotaSummary(state: ManagerSnapshot): string {
 }
 
 
-// Remuse-pro: halaman Monitor kuota (Muse / Gemini / ChatGPT).
+// Remuse-pro item 3: Monitor — Performa & Koneksi, Aktivitas 7 Hari,
+// Status & Kuota Akun. Semua angka terukur dari perangkat ini atau dari
+// catatan lokal; yang tidak tersedia ditampilkan apa adanya.
 const MONITOR_PROVIDER_IDS = new Set(["muse", "gemini", "dot"]);
 
 function monitorRemainingPercent(acc: AccountRecord): number | null {
@@ -12801,6 +13093,293 @@ function monitorRemainingPercent(acc: AccountRecord): number | null {
     return Math.max(0, Math.min(100, acc.quotaPercent));
   }
   return null;
+}
+
+// --- Performa & Koneksi: ping terukur ke muse.ai ---
+// Bukan ICMP: waktu respons fetch no-cors (opaque) dari WebView ini,
+// 3 sampel, yang ditampilkan mediannya. Sampel pertama bisa termasuk
+// jabat tangan TLS, jadi median lebih jujur daripada satu angka.
+type MonitorPingState = {
+  status: "idle" | "measuring" | "ok" | "error";
+  medianMs: number | null;
+  samplesMs: number[];
+  measuredAt: number | null;
+  error: string;
+};
+const monitorPing: MonitorPingState = {
+  status: "idle",
+  medianMs: null,
+  samplesMs: [],
+  measuredAt: null,
+  error: "",
+};
+
+function monitorPingTone(ms: number | null): string {
+  if (ms === null) return "idle";
+  if (ms <= 300) return "good";
+  if (ms <= 800) return "warn";
+  return "bad";
+}
+
+function monitorPingTexts(): { value: string; status: string; meta: string } {
+  if (monitorPing.status === "measuring") {
+    return { value: "…", status: t("测量中…"), meta: t("正在测量到 muse.ai 的响应时间…") };
+  }
+  if (monitorPing.status === "error") {
+    return {
+      value: "—",
+      status: t("测量失败"),
+      meta: monitorPing.error || t("无法连接 muse.ai，请检查网络或代理。"),
+    };
+  }
+  if (monitorPing.status === "ok" && monitorPing.medianMs !== null) {
+    const ms = Math.round(monitorPing.medianMs);
+    const label = ms <= 300 ? t("快速") : ms <= 800 ? t("一般") : t("较慢");
+    const samples = monitorPing.samplesMs.map((v) => `${Math.round(v)}`).join(" · ");
+    const at = monitorPing.measuredAt
+      ? new Date(monitorPing.measuredAt).toLocaleTimeString(getLanguage(), {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        })
+      : "";
+    return {
+      value: `${ms} ms`,
+      status: label,
+      meta: t("3 次样本 {0} ms · 测量于 {1}", samples, at),
+    };
+  }
+  return { value: "—", status: t("尚未测量"), meta: t("打开此页会自动测量，也可手动重新测量。") };
+}
+
+function syncMonitorPingDom(): void {
+  const texts = monitorPingTexts();
+  const valueEl = document.querySelector<HTMLElement>("#rp-ping-value");
+  if (!valueEl) return;
+  valueEl.textContent = texts.value;
+  const card = document.querySelector<HTMLElement>(".rp-ping-card");
+  if (card) card.dataset.tone = monitorPingTone(monitorPing.medianMs);
+  const statusEl = document.querySelector<HTMLElement>("#rp-ping-status");
+  if (statusEl) statusEl.textContent = texts.status;
+  const metaEl = document.querySelector<HTMLElement>("#rp-ping-meta");
+  if (metaEl) metaEl.textContent = texts.meta;
+  const btn = document.querySelector<HTMLButtonElement>("#rp-ping-btn");
+  if (btn) btn.disabled = monitorPing.status === "measuring";
+}
+
+async function measureMonitorPing(): Promise<void> {
+  if (monitorPing.status === "measuring") return;
+  monitorPing.status = "measuring";
+  monitorPing.error = "";
+  syncMonitorPingDom();
+  const samples: number[] = [];
+  let lastError = "";
+  for (let i = 0; i < 3; i += 1) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller
+      ? window.setTimeout(() => controller.abort(), 8000)
+      : null;
+    const started = performance.now();
+    try {
+      await fetch("https://muse.ai/", {
+        mode: "no-cors",
+        cache: "no-store",
+        credentials: "omit",
+        signal: controller?.signal,
+      });
+      samples.push(performance.now() - started);
+    } catch (err) {
+      lastError =
+        err instanceof Error && err.name === "AbortError"
+          ? t("连接 muse.ai 超时（8 秒）。")
+          : t("无法连接 muse.ai，请检查网络或代理。");
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+    }
+  }
+  monitorPing.measuredAt = Date.now();
+  if (samples.length > 0) {
+    const sorted = [...samples].sort((a, b) => a - b);
+    monitorPing.samplesMs = samples;
+    monitorPing.medianMs = sorted[Math.floor(sorted.length / 2)];
+    monitorPing.status = "ok";
+  } else {
+    monitorPing.samplesMs = [];
+    monitorPing.medianMs = null;
+    monitorPing.status = "error";
+    monitorPing.error = lastError;
+  }
+  syncMonitorPingDom();
+}
+
+function formatMonitorBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "—";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
+}
+
+function renderMonitorPerfSection(): string {
+  const nav = navigator as Navigator & {
+    deviceMemory?: number;
+    connection?: {
+      effectiveType?: string;
+      downlink?: number;
+      rtt?: number;
+      saveData?: boolean;
+    };
+  };
+  const perfMemory = (
+    performance as Performance & {
+      memory?: { usedJSHeapSize?: number; totalJSHeapSize?: number; jsHeapSizeLimit?: number };
+    }
+  ).memory;
+  const unavailable = t("此 WebView 不提供");
+  const deviceMem =
+    typeof nav.deviceMemory === "number" && nav.deviceMemory > 0
+      ? `±${nav.deviceMemory} GB`
+      : unavailable;
+  const heap =
+    perfMemory && typeof perfMemory.usedJSHeapSize === "number"
+      ? `${formatMonitorBytes(perfMemory.usedJSHeapSize)}${
+          typeof perfMemory.jsHeapSizeLimit === "number"
+            ? ` / ${formatMonitorBytes(perfMemory.jsHeapSizeLimit)}`
+            : ""
+        }`
+      : unavailable;
+  const heapPercent =
+    perfMemory &&
+    typeof perfMemory.usedJSHeapSize === "number" &&
+    typeof perfMemory.jsHeapSizeLimit === "number" &&
+    perfMemory.jsHeapSizeLimit > 0
+      ? Math.max(0, Math.min(100, (perfMemory.usedJSHeapSize / perfMemory.jsHeapSizeLimit) * 100))
+      : null;
+  const threads =
+    typeof nav.hardwareConcurrency === "number" && nav.hardwareConcurrency > 0
+      ? t("{0} 线程", nav.hardwareConcurrency)
+      : unavailable;
+  const conn = nav.connection;
+  const connParts = [
+    nav.onLine ? t("在线") : t("离线"),
+    conn?.effectiveType ? conn.effectiveType.toUpperCase() : "",
+    conn && typeof conn.downlink === "number" && conn.downlink > 0
+      ? `↓ ${conn.downlink} Mbps`
+      : "",
+    conn && typeof conn.rtt === "number" && conn.rtt > 0 ? `RTT ±${conn.rtt} ms` : "",
+    conn?.saveData ? t("省流量模式") : "",
+  ].filter(Boolean);
+  const ping = monitorPingTexts();
+  const tile = (label: string, value: string, sub = "") => `
+    <div class="rp-perf-tile">
+      <span class="rp-perf-label">${escapeHtml(label)}</span>
+      <strong class="rp-perf-value">${escapeHtml(value)}</strong>
+      ${sub ? `<span class="rp-perf-sub">${escapeHtml(sub)}</span>` : ""}
+    </div>`;
+  return `
+    <section class="rp-monitor-section" aria-label="${tHtml("性能与连接")}">
+      <div class="rp-monitor-section-head">
+        <h3>${tHtml("性能与连接")}</h3>
+        <button id="rp-ping-btn" class="btn mini-test-btn" type="button" ${monitorPing.status === "measuring" ? "disabled" : ""}>${tHtml("重新测量")}</button>
+      </div>
+      <div class="rp-ping-card" data-tone="${monitorPingTone(monitorPing.medianMs)}">
+        <div class="rp-ping-main">
+          <span class="rp-perf-label">${tHtml("muse.ai 响应（fetch no-cors，中位数）")}</span>
+          <strong id="rp-ping-value" class="rp-ping-value">${escapeHtml(ping.value)}</strong>
+          <span id="rp-ping-meta" class="rp-perf-sub">${escapeHtml(ping.meta)}</span>
+        </div>
+        <span id="rp-ping-status" class="rp-ping-status">${escapeHtml(ping.status)}</span>
+      </div>
+      <div class="rp-perf-grid">
+        ${tile(t("设备内存"), deviceMem, typeof nav.deviceMemory === "number" ? t("浏览器报告的近似值") : "")}
+        ${tile(t("JS 堆内存（已用 / 上限）"), heap)}
+        ${tile(t("CPU"), threads)}
+        ${tile(t("网络连接"), connParts.join(" · ") || unavailable, conn ? t("浏览器报告的估算值") : "")}
+      </div>
+      ${
+        heapPercent !== null
+          ? `<div class="rp-monitor-bar rp-heap-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(heapPercent)}" aria-label="${tHtml("JS 堆内存占用")}"><i style="width:${Math.round(heapPercent)}%"></i></div>`
+          : ""
+      }
+      <div class="rp-monitor-note">${tHtml("响应时间从此设备实测，包含网络与代理路径；内存与网络类型仅在 WebView 提供时显示，不做估算填充。")}</div>
+    </section>`;
+}
+
+// --- Aktivitas 7 Hari: dari log buka akun lokal ---
+function renderMonitorActivitySection(state: ManagerSnapshot): string {
+  const now = new Date();
+  const days: { start: number; label: string; dateLabel: string; count: number }[] = [];
+  for (let i = 6; i >= 0; i -= 1) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    days.push({
+      start: d.getTime(),
+      label: d.toLocaleDateString(getLanguage(), { weekday: "short" }),
+      dateLabel: d.toLocaleDateString(getLanguage(), { day: "numeric", month: "short" }),
+      count: 0,
+    });
+  }
+  const windowStart = days[0].start;
+  const inWindow = openActivity.filter((e) => e.t >= windowStart);
+  for (const e of inWindow) {
+    const idx = days.findIndex(
+      (d, i) => e.t >= d.start && (i === days.length - 1 || e.t < days[i + 1].start)
+    );
+    if (idx >= 0) days[idx].count += 1;
+  }
+  const total = inWindow.length;
+  const activeDays = days.filter((d) => d.count > 0).length;
+  const maxCount = Math.max(1, ...days.map((d) => d.count));
+  const perAccount = new Map<string, number>();
+  for (const e of inWindow) perAccount.set(e.k, (perAccount.get(e.k) ?? 0) + 1);
+  let topKey = "";
+  let topCount = 0;
+  for (const [k, c] of perAccount) {
+    if (c > topCount) {
+      topKey = k;
+      topCount = c;
+    }
+  }
+  const topAcc = topKey
+    ? state.accounts.find((a) => accountFavKey(a.providerId, a.uuid) === topKey)
+    : undefined;
+  const topLabel = topKey
+    ? `${topAcc ? displayAccountName(topAcc) : t("已删除的账号")} · ${t("{0} 次", topCount)}`
+    : "—";
+  const bars = days
+    .map(
+      (d, i) => `
+      <div class="rp-activity-col ${i === days.length - 1 ? "is-today" : ""}" title="${escapeHtml(`${d.dateLabel} · ${t("{0} 次", d.count)}`)}">
+        <span class="rp-activity-count">${d.count > 0 ? d.count : ""}</span>
+        <div class="rp-activity-track"><i style="height:${Math.max(d.count > 0 ? 12 : 3, Math.round((d.count / maxCount) * 100))}%"></i></div>
+        <span class="rp-activity-day">${escapeHtml(d.label)}</span>
+        <span class="rp-activity-date">${escapeHtml(d.dateLabel)}</span>
+      </div>`
+    )
+    .join("");
+  return `
+    <section class="rp-monitor-section" aria-label="${tHtml("最近7天活动")}">
+      <div class="rp-monitor-section-head"><h3>${tHtml("最近7天活动")}</h3></div>
+      ${
+        total === 0
+          ? `<div class="rp-monitor-empty">${tHtml("最近7天暂无打开记录。打开任意账号后，这里会开始记录。")}</div>`
+          : `<div class="rp-activity-chart" role="img" aria-label="${escapeHtml(t("最近7天共打开 {0} 次，活跃 {1} 天", total, activeDays))}">${bars}</div>
+             <div class="rp-perf-grid rp-activity-stats">
+               <div class="rp-perf-tile"><span class="rp-perf-label">${tHtml("打开次数")}</span><strong class="rp-perf-value">${total}</strong></div>
+               <div class="rp-perf-tile"><span class="rp-perf-label">${tHtml("活跃天数")}</span><strong class="rp-perf-value">${activeDays} / 7</strong></div>
+               <div class="rp-perf-tile rp-activity-top"><span class="rp-perf-label">${tHtml("最常打开")}</span><strong class="rp-perf-value">${escapeHtml(topLabel)}</strong></div>
+             </div>`
+      }
+      <div class="rp-monitor-note">${tHtml("仅记录在此设备打开账号的次数。旧数据只有每个账号的最后打开时间，因此早期柱子是下限，不是完整历史。")}</div>
+    </section>`;
+}
+
+function formatMonitorLastOpened(ts: number | undefined): string {
+  if (!ts || ts <= 0) return "";
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return t("刚刚打开");
+  if (diff < 3_600_000) return t("{0} 分钟前打开", Math.floor(diff / 60_000));
+  if (diff < 86_400_000) return t("{0} 小时前打开", Math.floor(diff / 3_600_000));
+  if (diff < 7 * 86_400_000) return t("{0} 天前打开", Math.floor(diff / 86_400_000));
+  return t("打开于 {0}", new Date(ts).toLocaleDateString(getLanguage(), { day: "numeric", month: "short" }));
 }
 
 function renderMonitorContent(state: ManagerSnapshot): string {
@@ -12854,7 +13433,7 @@ function renderMonitorContent(state: ManagerSnapshot): string {
             ? [
                 d.extraLabel ? tBackend(d.extraLabel) : "",
                 d.extraValue ? tBackend(splitQuotaValue(d.extraValue).main) : "",
-                extraRemaining !== null ? `sisa ${Math.round(extraRemaining)}%` : "",
+                extraRemaining !== null ? t("剩余 {0}%", Math.round(extraRemaining)) : "",
                 d.extraSubtext ? tBackend(d.extraSubtext) : "",
               ]
                 .filter(Boolean)
@@ -12867,6 +13446,9 @@ function renderMonitorContent(state: ManagerSnapshot): string {
             : acc.quotaText
               ? tBackend(acc.quotaText)
               : "";
+          const lastOpenedText = formatMonitorLastOpened(
+            lastOpenedAccounts[accountFavKey(acc.providerId, acc.uuid)]
+          );
           return `
             <div class="rp-monitor-row tone-${tone}">
               <div class="rp-monitor-avatar">${escapeHtml(computeAvatarText(acc))}</div>
@@ -12874,40 +13456,46 @@ function renderMonitorContent(state: ManagerSnapshot): string {
                 <div class="rp-monitor-top">
                   <span class="rp-monitor-name">${escapeHtml(displayAccountName(acc))}</span>
                   <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
-                  <span class="rp-monitor-remain">${remaining !== null ? `Sisa ${Math.round(remaining)}%` : "Sisa belum terbaca"}</span>
+                  <span class="rp-monitor-remain">${remaining !== null ? escapeHtml(t("剩余 {0}%", Math.round(remaining))) : tHtml("剩余额度未读取")}</span>
                 </div>
                 <div class="rp-monitor-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" ${remaining !== null ? `aria-valuenow="${Math.round(remaining)}"` : ""}>
                   <i style="width:${remaining !== null ? Math.round(remaining) : 0}%"></i>
                 </div>
                 <div class="rp-monitor-meta">
-                  ${acc.authState === "logged_out" ? `<span class="rp-monitor-warn">Belum masuk</span>` : ""}
+                  ${acc.authState === "logged_out" ? `<span class="rp-monitor-warn">${tHtml("尚未登录")}</span>` : ""}
                   ${planText ? `<span>${escapeHtml(planText)}</span>` : ""}
-                  ${resetText ? `<span>${escapeHtml(/^reset\b/i.test(resetText) ? resetText : `Reset: ${resetText}`)}</span>` : ""}
-                  ${extraText ? `<span class="rp-monitor-extra">Token ekstra: ${escapeHtml(extraText)}</span>` : ""}
+                  ${resetText ? `<span>${escapeHtml(/^reset\b/i.test(resetText) ? resetText : t("重置：{0}", resetText))}</span>` : ""}
+                  ${extraText ? `<span class="rp-monitor-extra">${escapeHtml(t("额外令牌：{0}", extraText))}</span>` : ""}
+                  ${lastOpenedText ? `<span>${escapeHtml(lastOpenedText)}</span>` : ""}
                 </div>
               </div>
-              <button class="btn mini-test-btn rp-monitor-open" data-monitor-open-provider="${escapeHtml(acc.providerId)}" data-monitor-open-uuid="${escapeHtml(acc.uuid)}" type="button">Buka</button>
+              <button class="btn mini-test-btn rp-monitor-open" data-monitor-open-provider="${escapeHtml(acc.providerId)}" data-monitor-open-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("打开")}</button>
             </div>`;
         })
         .join("")
-    : `<div class="rp-monitor-empty">Belum ada akun Muse, Gemini, atau ChatGPT. Tambahkan akun dari tab Kontak.</div>`;
+    : `<div class="rp-monitor-empty">${tHtml("暂无 Muse、Gemini 或 ChatGPT 账号，请在联系人页添加。")}</div>`;
 
   return `
-    <div class="rp-monitor-summary">
-      <div class="rp-monitor-stat"><strong>${accounts.length}</strong><span>Total akun</span></div>
-      <div class="rp-monitor-stat is-ready"><strong>${readyCount}</strong><span>Siap dipakai</span></div>
-      <div class="rp-monitor-stat"><strong>${avgRemaining !== null ? `${avgRemaining}%` : "—"}</strong><span>Rata-rata sisa</span></div>
-      <div class="rp-monitor-stat ${lowCount > 0 ? "is-low" : ""}"><strong>${lowCount}</strong><span>Sisa ≤15%</span></div>
-    </div>
-    <div class="rp-monitor-note">Diurutkan dari sisa kuota terbanyak. Data dari snapshot terakhir; buka akun untuk menyegarkan kuota.</div>
-    <div class="rp-monitor-list">${rowsHtml}</div>
+    ${renderMonitorPerfSection()}
+    ${renderMonitorActivitySection(state)}
+    <section class="rp-monitor-section" aria-label="${tHtml("账号状态与额度")}">
+      <div class="rp-monitor-section-head"><h3>${tHtml("账号状态与额度")}</h3></div>
+      <div class="rp-monitor-summary">
+        <div class="rp-monitor-stat"><strong>${accounts.length}</strong><span>${tHtml("总账号")}</span></div>
+        <div class="rp-monitor-stat is-ready"><strong>${readyCount}</strong><span>${tHtml("可用账号")}</span></div>
+        <div class="rp-monitor-stat"><strong>${avgRemaining !== null ? `${avgRemaining}%` : "—"}</strong><span>${tHtml("平均剩余")}</span></div>
+        <div class="rp-monitor-stat ${lowCount > 0 ? "is-low" : ""}"><strong>${lowCount}</strong><span>${tHtml("剩余 ≤15%")}</span></div>
+      </div>
+      <div class="rp-monitor-note">${tHtml("按剩余额度从多到少排序。数据来自最近一次快照，打开账号可刷新额度。")}</div>
+      <div class="rp-monitor-list">${rowsHtml}</div>
+    </section>
   `;
 }
 
 function renderMobileMonitorTab(state: ManagerSnapshot): string {
   return `
     <div class="mobile-im-header wx-mob-header">
-      <div class="mobile-im-title">Monitor Kuota</div>
+      <div class="mobile-im-title">${tHtml("监控")}</div>
     </div>
     <div class="mobile-im-scroll">
       <div class="rp-monitor-page">${renderMonitorContent(state)}</div>
@@ -13124,7 +13712,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               <div class="avatar-wrap">${renderMemberAvatarNode(state, undefined, ext.name, "", ext.kind)}</div>
                               <div class="im-chat-main">
                                 <div class="im-chat-top">
-                                  <span class="im-chat-name">${escapeHtml(ext.name)}</span>
+                                  <span class="im-chat-name">${escapeHtml(localizeAccountAlias(ext.name))}</span>
                                   <span class="group-count-pill">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
                                   ${renderExternalAgentLocationBadges(state, ext)}
                                 </div>
@@ -13442,7 +14030,7 @@ function formatConversationMarkdown(title: string, messages: GroupChatMessage[])
   const lines: string[] = [`# ${title}`, "", t("> 导出时间：{0}", exportedAt), ""];
   for (const m of messages) {
     const timeStr = new Date(m.createdAtMs).toLocaleString(getLanguage());
-    const who = m.role === "user" ? t("我") : m.senderName || t("助手");
+    const who = m.role === "user" ? t("我") : m.senderName ? localizeAccountAlias(m.senderName) : t("助手");
     lines.push(`### ${who}（${timeStr}）`, "");
     if (m.content.trim()) {
       lines.push(m.content.trim(), "");
@@ -13682,7 +14270,7 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
     ? `<button class="mini-link-btn" type="button" data-history-owner="${escapeHtml(owner)}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
     : "";
   return button + history.map((message) => {
-    const name = message.role === "user" ? t("我") : message.senderName;
+    const name = message.role === "user" ? t("我") : message.senderName ? localizeAccountAlias(message.senderName) : t("助手");
     const role = message.role === "user" ? "user" : "assistant";
     const content = message.noteActions?.length ? stripNoteActionBlocksForDisplay(message.content) : message.content;
     return `<div class="group-msg ${role}" data-msg-id="${escapeHtml(message.id)}">
@@ -14082,7 +14670,7 @@ function renderExternalDirectStageCard(
   return renderDirectChatShell(state, {
     providerId: pid,
     uuid: ext.id,
-    displayName: ext.name,
+    displayName: localizeAccountAlias(ext.name),
     avatarHtml,
     badgeHtml,
     subHtml: `<span>${escapeHtml(subLabel)}</span>`,
@@ -14090,7 +14678,7 @@ function renderExternalDirectStageCard(
     extraHeaderActionsHtml: remoteSt.isRemote
       ? ""
       : `<button id="ext-direct-edit-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("配置")}</button>`,
-    emptyTitle: t("{0} 单聊已就绪", ext.name),
+    emptyTitle: t("{0} 单聊已就绪", localizeAccountAlias(ext.name)),
     emptyDesc: remoteSt.isRemote
       ? remoteSt.allowed
         ? t("通过官方 Pro 端到端加密通道远程控制 {0}", remoteSt.hostName)
@@ -16647,7 +17235,10 @@ function render(): void {
             <div class="lg-blob lg-blob-3"></div>
           </div>
           <div class="mobile-im-body">${mobileBodyHtml}</div>
-          <nav class="mobile-bottom-nav" data-lg-lens-axis="x" aria-label="${tHtml("主导航")}">
+          <button id="rp-dock-toggle" class="rp-dock-toggle ${dockIsHidden() ? "is-dock-hidden" : ""}" type="button" aria-expanded="${dockIsHidden() ? "false" : "true"}" aria-label="${tHtml(dockIsHidden() ? "显示底栏" : "隐藏底栏")}" title="${tHtml(dockIsHidden() ? "显示底栏" : "隐藏底栏")}">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <nav class="mobile-bottom-nav ${dockIsHidden() ? "is-hidden" : ""}" data-lg-lens-axis="x" aria-label="${tHtml("主导航")}">
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
               <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("消息")}</span>
@@ -16658,7 +17249,7 @@ function render(): void {
             </button>
             <button class="mobile-nav-item ${mobileTab === "monitor" ? "active" : ""}" data-mobile-tab="monitor" type="button">
               <span class="mobile-nav-icon">${ICON_MONITOR}</span>
-              <span class="mobile-nav-label">Monitor</span>
+              <span class="mobile-nav-label">${tHtml("监控")}</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "me" ? "active" : ""}" data-mobile-tab="me" type="button">
               <span class="mobile-nav-icon">${ICON_ME}${hasAppUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}</span>
@@ -16758,7 +17349,9 @@ function render(): void {
   }
 
   bindEvents(snapshot, provider);
-  if (!isMobilePlatform(snapshot.platform)) {
+  if (!appearanceConfig.liquidGlass) {
+    // Liquid Glass mati: tanpa lensa geser, goo, dan morph modal.
+  } else if (!isMobilePlatform(snapshot.platform)) {
     if (!isLiquidPerfMode()) ensureGooFilter();
     attachLiquidLens(
       document.querySelector<HTMLElement>(".wx-left-rail .wx-rail-nav"),
@@ -20529,7 +21122,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       let applied = 0;
 
       const language = str(rawSettings.language);
-      if (language === "id" || language === "zh-CN" || language === "en") {
+      if (language === "id" || language === "en") {
         setLanguage(language);
         void syncNativeLanguage();
         applied += 1;
@@ -20557,6 +21150,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (reduceMotion !== null) patch.reduceMotion = reduceMotion;
         const performanceMode = bool(a.performanceMode);
         if (performanceMode !== null) patch.performanceMode = performanceMode;
+        if (typeof a.wallpaper === "string" && WALLPAPER_IDS.includes(a.wallpaper as WallpaperId)) {
+          patch.wallpaper = resolveWallpaper(a.wallpaper);
+        }
+        if (a.accountLayout === "grid" || a.accountLayout === "list") {
+          patch.accountLayout = a.accountLayout;
+        }
+        const liquidGlass = bool(a.liquidGlass);
+        if (liquidGlass !== null) patch.liquidGlass = liquidGlass;
         if (Object.keys(patch).length > 0) {
           updateAppearanceConfig(patch, false);
           applied += 1;
@@ -20635,7 +21236,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
-    if (value !== "zh-CN" && value !== "en" && value !== "id") return;
+    if (value !== "en" && value !== "id") return;
     setLanguage(value);
     void syncNativeLanguage();
     rerenderPreservingScroll();
@@ -22827,7 +23428,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           ? {
               providerId: pid as ProviderId,
               uuid: ext.id,
-              displayName: ext.name,
+              displayName: localizeAccountAlias(ext.name),
               isExternal: true,
               externalAgent: ext,
             }
@@ -22838,7 +23439,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ? {
             providerId: acc.providerId,
             uuid: acc.uuid,
-            displayName: acc.alias,
+            displayName: displayAccountName(acc),
             isExternal: false,
             account: acc,
           }
@@ -22851,7 +23452,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ? {
             providerId: state.activeAccount.providerId,
             uuid: ext.id,
-            displayName: ext.name,
+            displayName: localizeAccountAlias(ext.name),
             isExternal: true,
             externalAgent: ext,
           }
@@ -22867,7 +23468,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return {
         providerId: candidate.providerId,
         uuid: candidate.uuid,
-        displayName: candidate.alias,
+        displayName: displayAccountName(candidate),
         isExternal: false,
         account: candidate,
       };
@@ -23832,6 +24433,62 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void closeCurrentModal();
   });
 
+  // Monitor item 3: ukur ping saat halaman tampil (bila basi >60 dtk),
+  // tombol untuk ukur ulang manual. Hasil ditulis ke DOM tanpa render
+  // ulang agar posisi scroll Monitor tidak meloncat.
+  if (document.querySelector("#rp-ping-btn")) {
+    document.querySelector("#rp-ping-btn")?.addEventListener("click", () => {
+      void measureMonitorPing();
+    });
+    const pingStale =
+      monitorPing.measuredAt === null || Date.now() - monitorPing.measuredAt > 60_000;
+    if (pingStale && monitorPing.status !== "measuring") {
+      void measureMonitorPing();
+    }
+  }
+
+  // Dock item 5: toggle manual (tersimpan) + auto-hide saat scroll.
+  document.querySelector("#rp-dock-toggle")?.addEventListener("click", () => {
+    const nextHidden = !dockIsHidden();
+    dockHiddenManual = nextHidden;
+    dockAutoHidden = false;
+    try {
+      localStorage.setItem(DOCK_HIDDEN_KEY, nextHidden ? "1" : "0");
+    } catch {}
+    applyDockHiddenDom();
+  });
+  document.querySelectorAll<HTMLElement>(".mobile-im-scroll").forEach((scroller) => {
+    let lastTop: number | null = null;
+    scroller.addEventListener(
+      "scroll",
+      () => {
+        const top = scroller.scrollTop;
+        // Event pertama sesudah render = pemulihan posisi scroll, bukan gestur.
+        if (lastTop === null) {
+          lastTop = top;
+          return;
+        }
+        if (dockHiddenManual) {
+          lastTop = top;
+          return;
+        }
+        const delta = top - lastTop;
+        lastTop = top;
+        if (top < 24 && dockAutoHidden) {
+          dockAutoHidden = false;
+          applyDockHiddenDom();
+        } else if (delta > 10 && top > 90 && !dockAutoHidden) {
+          dockAutoHidden = true;
+          applyDockHiddenDom();
+        } else if (delta < -10 && dockAutoHidden) {
+          dockAutoHidden = false;
+          applyDockHiddenDom();
+        }
+      },
+      { passive: true }
+    );
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-monitor-open-uuid]").forEach((button) => {
     button.addEventListener("click", async () => {
       const uuid = button.dataset.monitorOpenUuid;
@@ -23839,6 +24496,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!uuid || !providerId) return;
       const ok = await callCommand("switch_account", { providerId, uuid });
       if (!ok) return;
+      markAccountOpened(providerId, uuid);
       const acc = snapshot?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
       if (isMobilePlatform(state.platform)) {
         mobileTab = "messages";
@@ -25345,7 +26003,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const idx = Number(btn.dataset.addSkillPreset ?? "-1");
       const preset = GROUP_SKILL_PRESETS[idx];
       if (!preset) return;
-      if (modal.skillsDraft.some((s) => s.name === preset.name)) return;
+      if (modal.skillsDraft.some((s) => s.name === preset.name || s.name === t(preset.name))) return;
       if (modal.skillsDraft.length >= 30) {
         modal.error = t("单个群聊最多支持 30 个共享技能");
         render();
@@ -25353,9 +26011,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       modal.skillsDraft.push({
         id: `skill_${Date.now()}_${idx}`,
-        name: preset.name,
-        description: preset.description,
-        content: preset.content,
+        name: t(preset.name),
+        description: t(preset.description),
+        content: t(preset.content),
         enabled: true,
       });
       modal.error = undefined;
@@ -25995,7 +26653,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const preset = EXTERNAL_AGENT_PRESETS[idx];
       if (!preset) return;
       modal.formKind = preset.kind;
-      modal.nameDraft = preset.name;
+      modal.nameDraft = t(preset.name);
       modal.baseUrlDraft = preset.baseUrl ?? "";
       modal.modelDraft = preset.model ?? "";
       modal.commandDraft = preset.command ?? "";
@@ -26419,7 +27077,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const base = modal.gwStatus?.baseUrl || `http://127.0.0.1:${modal.gwPortDraft || 19735}/v1`;
     const key = modal.gwStatus?.apiKey || state.settings.localGateway?.apiKey || "YOUR_API_KEY";
     const poolAlias = state.settings.localGateway?.pools.find((p) => p.enabled)?.modelAlias || "muse-pool";
-    const snippet = `curl ${base}/chat/completions \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${poolAlias}","stream":true,"messages":[{"role":"user","content":"你好，请简短自我介绍"}]}'`;
+    const snippet = `curl ${base}/chat/completions \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${poolAlias}","stream":true,"messages":[{"role":"user","content":"${t("你好，请简短自我介绍")}"}]}'`;
     void copyTextWithFlash(snippet, ev.currentTarget as HTMLButtonElement);
     showInlineNotice(t("已复制 curl 调用示例"));
   });
@@ -27607,7 +28265,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const idx = Number(btn.dataset.customSitePreset ?? "-1");
       const preset = CUSTOM_SITE_PRESETS[idx];
       if (!preset) return;
-      modal.nameDraft = preset.name;
+      modal.nameDraft = t(preset.name);
       modal.shortNameDraft = preset.shortName;
       modal.entryUrlDraft = preset.entryUrl;
       modal.allowedHostsDraft = preset.allowedHosts;
@@ -27855,11 +28513,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const m = btn.dataset.appearanceTheme as ThemeMode | undefined;
       if (!m || themeMode === m) return;
-      themeMode = m;
-      try {
-        localStorage.setItem(THEME_STORAGE_KEY, themeMode);
-      } catch {}
-      applyTheme();
+      setThemeMode(m);
       rerenderPreservingScroll();
     });
   });
@@ -27885,6 +28539,51 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (d) updateAppearanceConfig({ density: d });
     });
   });
+  document.querySelectorAll<HTMLButtonElement>("[data-appearance-wallpaper]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.appearanceWallpaper as WallpaperId | undefined;
+      if (!id || !WALLPAPER_IDS.includes(id)) return;
+      wallpaperMessage = "";
+      updateAppearanceConfig({ wallpaper: resolveWallpaper(id) });
+    });
+  });
+  const wallpaperFileInput =
+    document.querySelector<HTMLInputElement>("#appearance-wallpaper-file");
+  const openWallpaperGallery = (): void => wallpaperFileInput?.click();
+  document
+    .querySelector("#appearance-wallpaper-gallery-btn")
+    ?.addEventListener("click", openWallpaperGallery);
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-wallpaper-gallery]")
+    .forEach((btn) => btn.addEventListener("click", openWallpaperGallery));
+  wallpaperFileInput?.addEventListener("change", async () => {
+    const file = wallpaperFileInput.files?.[0];
+    wallpaperFileInput.value = "";
+    if (!file) return;
+    const saved = await saveCustomWallpaper(file);
+    if (!saved) rerenderPreservingScroll();
+  });
+  document
+    .querySelector("#appearance-wallpaper-remove-btn")
+    ?.addEventListener("click", () => removeCustomWallpaper());
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-appearance-account-layout]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const layout = btn.dataset.appearanceAccountLayout as AccountLayout | undefined;
+        if (layout === "grid" || layout === "list") {
+          updateAppearanceConfig({ accountLayout: layout });
+        }
+      });
+    });
+  document
+    .querySelector<HTMLInputElement>("#appearance-liquid-glass")
+    ?.addEventListener("change", (ev) => {
+      // Rerender supaya lensa Liquid Glass benar-benar lepas/terpasang.
+      updateAppearanceConfig({
+        liquidGlass: Boolean((ev.currentTarget as HTMLInputElement).checked),
+      });
+    });
   document.querySelector<HTMLInputElement>("#appearance-social-enabled")?.addEventListener("change", (ev) => {
     setDesktopSocialEnabled(Boolean((ev.currentTarget as HTMLInputElement).checked));
   });
@@ -29085,7 +29784,7 @@ function renderImChannelsSettingsCard(
     const pid = ext.kind === "openai_api" ? "api" : "cli";
     directOptions.push({
       val: `${pid}::${ext.id}`,
-      label: `${ext.kind === "openai_api" ? "API" : "CLI"} · ${ext.name}`,
+      label: `${ext.kind === "openai_api" ? "API" : "CLI"} · ${localizeAccountAlias(ext.name)}`,
     });
   }
 

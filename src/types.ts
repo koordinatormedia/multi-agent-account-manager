@@ -352,6 +352,8 @@ export interface AppSettings {
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
+export type WallpaperId = "plain" | "aurora" | "senja" | "hutan" | "laut" | "custom";
+export type AccountLayout = "list" | "grid";
 
 export interface AppearanceConfig {
   accent: string;
@@ -359,6 +361,9 @@ export interface AppearanceConfig {
   glassBlurPx: number;
   reduceMotion: boolean;
   performanceMode: boolean;
+  wallpaper: WallpaperId;
+  accountLayout: AccountLayout;
+  liquidGlass: boolean;
 }
 
 export interface AiReplyNotificationPayload {

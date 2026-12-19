@@ -65,11 +65,11 @@ for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "li
         if anchor in text:
             text = text.replace(anchor, f"{anchor}      {dep_line}\n", 1)
 
-text = text.replace("      PRODUCT_NAME: 叠号\n", "      PRODUCT_NAME: AccountManager\n")
+text = text.replace("      PRODUCT_NAME: Remuse-pro\n", "      PRODUCT_NAME: Remuse-pro\n")
 if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        CFBundleDisplayName: 叠号\n        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDisplayName: Remuse-pro\n        LSRequiresIPhoneOS: true\n",
         1,
     )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
@@ -79,19 +79,19 @@ for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
 if "        NSLocalNetworkUsageDescription:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        LSRequiresIPhoneOS: true\n        NSLocalNetworkUsageDescription: 用于局域网多端加密同步账号与登录态\n",
+        "        LSRequiresIPhoneOS: true\n        NSLocalNetworkUsageDescription: Untuk sinkronisasi terenkripsi akun dan sesi antar perangkat di jaringan lokal\n",
         1,
     )
 if "        NSCameraUsageDescription:" not in text:
     text = text.replace(
-        "        NSLocalNetworkUsageDescription: 用于局域网多端加密同步账号与登录态\n",
-        "        NSLocalNetworkUsageDescription: 用于局域网多端加密同步账号与登录态\n        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n",
+        "        NSLocalNetworkUsageDescription: Untuk sinkronisasi terenkripsi akun dan sesi antar perangkat di jaringan lokal\n",
+        "        NSLocalNetworkUsageDescription: Untuk sinkronisasi terenkripsi akun dan sesi antar perangkat di jaringan lokal\n        NSCameraUsageDescription: Untuk memindai kode QR sinkronisasi jaringan lokal\n",
         1,
     )
 if "        NSMicrophoneUsageDescription:" not in text:
     text = text.replace(
-        "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n",
-        "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n",
+        "        NSCameraUsageDescription: Untuk memindai kode QR sinkronisasi jaringan lokal\n",
+        "        NSCameraUsageDescription: Untuk memindai kode QR sinkronisasi jaringan lokal\n        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n",
         1,
     )
 if "        NSAppTransportSecurity:" not in text:

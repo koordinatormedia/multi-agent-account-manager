@@ -15,7 +15,9 @@ const translations: Readonly<
 function loadLanguage(): AppLanguage {
   try {
     const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
-    if (saved === "zh-CN" || saved === "en" || saved === "id") return saved;
+    // Remuse-pro: bahasa antarmuka hanya Indonesia / English.
+    // Pilihan lama zh-CN dimigrasikan ke Bahasa Indonesia.
+    if (saved === "en" || saved === "id") return saved;
   } catch {
   }
   // Fork koordinatormedia: Bahasa Indonesia jadi bahasa bawaan.
@@ -25,7 +27,7 @@ function loadLanguage(): AppLanguage {
 function titleFor(lang: AppLanguage): string {
   if (lang === "id") return "Remuse-pro · Manajer Akun AI";
   if (lang === "en") return "Remuse-pro · AI Account Manager";
-  return "叠号";
+  return "Remuse-pro · Pengelola Akun AI";
 }
 
 let language = loadLanguage();

@@ -15673,3 +15673,530 @@ body.wx-split-dragging {
 .rp-settings-card-body { padding-top: 12px; }
 .rp-settings-footer .modal-hint { flex: 1 1 150px; }
 .rp-settings-footer-actions { margin-left: auto; }
+
+/* === Remuse-pro: kartu akun profesional, info penting tidak terpotong ===
+   Nama akun, label kuota, persen, dan reset membungkus (wrap) ke baris
+   berikutnya alih-alih ellipsis; bar kuota tidak menyusut hilang. */
+.account-header { align-items: flex-start; }
+.account-alias-row { flex-wrap: wrap; row-gap: 3px; }
+.account-alias {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.wx-mobile .account-alias { min-width: 0; }
+.account-alias-row .proxy-pill,
+.account-alias-row .proxy-badge,
+.account-alias-row .quota-warning-badge,
+.account-alias-row .auth-status-badge,
+.account-alias-row .loading-status-badge,
+.account-alias-row .shortcut-pill {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.alias-manual-hint { flex-wrap: wrap; }
+.account-sub {
+  white-space: normal;
+  overflow: visible;
+  flex-wrap: wrap;
+  row-gap: 3px;
+  line-height: 1.35;
+}
+.quota-label-text {
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  flex: 1 1 140px;
+}
+.mini-quota-track { flex-shrink: 0; }
+.quota-compact-main { flex-wrap: wrap; row-gap: 3px; }
+.quota-plan-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  flex: 0 1 auto;
+  min-width: 0;
+  line-height: 1.35;
+}
+.quota-bar-track { flex: 1 1 64px; min-width: 48px; }
+.quota-val {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  flex: 0 1 auto;
+  margin-left: auto;
+  text-align: right;
+  line-height: 1.35;
+}
+.quota-compact-meta { flex-wrap: wrap; row-gap: 3px; }
+.quota-sub-text {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  flex: 1 1 140px;
+}
+.quota-extra-pill {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  flex: 0 1 auto;
+  text-align: center;
+}
+.cookie-expiry-line { flex-wrap: wrap; }
+.cookie-expiry-line > span:last-child { overflow-wrap: anywhere; min-width: 0; }
+/* Tombol aksi mobile membungkus agar tidak menekan nama/kuota akun. */
+.wx-mobile .account-row .row-ops {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 98px;
+  row-gap: 2px;
+}
+/* Daftar kontak/chat desktop+mobile: nama & sub akun ikut wrap. */
+.wx-chat-top,
+.wx-contact-name-row { flex-wrap: wrap; row-gap: 3px; }
+.wx-chat-name,
+.wx-contact-name {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+  flex: 1 1 110px;
+}
+.wx-chat-top .wx-brand-tag,
+.wx-contact-name-row .wx-brand-tag {
+  max-width: none;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.wx-contact-sub {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+.wx-quota-strip { flex-wrap: wrap; row-gap: 2px; }
+.wx-quota-bar { flex-shrink: 0; }
+.wx-quota-text {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  flex: 0 1 auto;
+}
+.wx-quota-reset {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  max-width: none;
+  flex: 0 1 auto;
+  text-align: right;
+}
+.wx-quota-popover-title-wrap { flex-wrap: wrap; }
+.wx-quota-popover-title {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+.rp-monitor-top { flex-wrap: wrap; row-gap: 2px; }
+.rp-monitor-name {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+  flex: 1 1 110px;
+  min-width: 0;
+}
+.rp-monitor-remain { white-space: normal; overflow-wrap: anywhere; text-align: right; }
+
+/* === Remuse-pro item 2: tema biru, wallpaper, kisi akun, Liquid Glass ===
+   Nilai dataset di <html> ditulis applyAppearance() dari localStorage:
+   data-wallpaper, data-account-layout, data-liquid-glass. */
+:root {
+  --rp-wallpaper-bg: linear-gradient(135deg, #eaefff 0%, #f4efff 48%, #ebf5ff 100%);
+}
+:root[data-theme="dark"] {
+  --rp-wallpaper-bg: linear-gradient(135deg, #090d1a 0%, #0f162a 52%, #0a1222 100%);
+}
+:root[data-wallpaper="plain"] {
+  --rp-wallpaper-bg: var(--stage-bg);
+}
+:root[data-wallpaper="senja"] {
+  --rp-wallpaper-bg: linear-gradient(160deg, #fff1d6 0%, #ffd9c2 38%, #f7b7c8 68%, #c9c3f2 100%);
+}
+:root[data-theme="dark"][data-wallpaper="senja"] {
+  --rp-wallpaper-bg: linear-gradient(160deg, #2a1608 0%, #3d1d16 40%, #35203a 72%, #141a30 100%);
+}
+:root[data-wallpaper="hutan"] {
+  --rp-wallpaper-bg: linear-gradient(160deg, #e7f6ec 0%, #cdeeda 42%, #a9dcc3 72%, #d9ecdf 100%);
+}
+:root[data-theme="dark"][data-wallpaper="hutan"] {
+  --rp-wallpaper-bg: linear-gradient(160deg, #071a12 0%, #0c2a1c 45%, #0a2018 75%, #08131f 100%);
+}
+:root[data-wallpaper="laut"] {
+  --rp-wallpaper-bg: linear-gradient(160deg, #e0f4ff 0%, #bfe6fb 40%, #8fd0f2 72%, #cdeffd 100%);
+}
+:root[data-theme="dark"][data-wallpaper="laut"] {
+  --rp-wallpaper-bg: linear-gradient(160deg, #04182b 0%, #07293f 42%, #0a3550 74%, #061423 100%);
+}
+:root[data-wallpaper="custom"] {
+  --rp-wallpaper-bg:
+    linear-gradient(rgba(244, 248, 255, 0.38), rgba(244, 248, 255, 0.38)),
+    var(--rp-wallpaper-image) center / cover no-repeat;
+}
+:root[data-theme="dark"][data-wallpaper="custom"] {
+  --rp-wallpaper-bg:
+    linear-gradient(rgba(5, 10, 20, 0.48), rgba(5, 10, 20, 0.48)),
+    var(--rp-wallpaper-image) center / cover no-repeat;
+}
+:root[data-wallpaper] body,
+:root[data-wallpaper] #app,
+:root[data-wallpaper] .desktop-shell.wx-desktop,
+:root[data-wallpaper] .wx-mobile,
+:root[data-wallpaper] .mobile-shell {
+  background: var(--rp-wallpaper-bg);
+}
+:root[data-wallpaper] .wx-mobile .inline-modal.rp-settings-overlay {
+  background: var(--rp-wallpaper-bg);
+}
+/* Mode performa tetap polos demi GPU, apa pun wallpapernya. */
+:root[data-perf-mode="true"][data-wallpaper] .desktop-shell.wx-desktop,
+:root[data-perf-mode="true"][data-wallpaper] .wx-mobile {
+  background: var(--stage-bg);
+}
+/* Blob warna hanya milik Aurora + Liquid Glass menyala. */
+:root:not([data-wallpaper="aurora"]) .lg-blobs,
+:root[data-liquid-glass="false"] .lg-blobs,
+:root[data-liquid-glass="false"] .lg-lens-layer {
+  display: none !important;
+}
+
+/* Liquid Glass mati: permukaan datar solid, tanpa blur. */
+:root[data-liquid-glass="false"] {
+  --glass-surface: var(--list-bg);
+  --glass-surface-strong: var(--list-bg);
+  --glass-border: var(--border);
+  --glass-inner-border: var(--border);
+  --glass-highlight: none;
+  --glass-shadow: none;
+  --glass-modal-shadow: 0 18px 48px rgba(15, 23, 42, 0.18);
+  --lg-item-bg: var(--card-hover);
+  --lg-item-hover: var(--card-active);
+  --lg-lens-bg: var(--card-active);
+  --lg-lens-border: var(--border);
+  --lg-lens-shadow: none;
+}
+:root[data-liquid-glass="false"] .wx-mobile {
+  --lg-mob-card-bg: var(--list-bg);
+  --lg-mob-card-hover: var(--card-hover);
+  --lg-mob-card-shadow: none;
+  --wx-mob-surface: var(--list-bg);
+  --wx-mob-hover: var(--card-hover);
+  --wx-mob-search-bg: var(--list-bg);
+  --wx-mob-bubble-ai: var(--list-bg);
+  --wx-mob-composer-bg: var(--list-bg);
+}
+:root[data-liquid-glass="false"] .wx-desktop .wx-rail,
+:root[data-liquid-glass="false"] .wx-desktop .wx-middle-col,
+:root[data-liquid-glass="false"] .wx-desktop .wx-split-social-list-col,
+:root[data-liquid-glass="false"] .wx-desktop .wx-stage,
+:root[data-liquid-glass="false"] .wx-desktop .wx-split-social-pane,
+:root[data-liquid-glass="false"] .wx-desktop .glass-topbar,
+:root[data-liquid-glass="false"] .wx-desktop .glass-split-left-card,
+:root[data-liquid-glass="false"] .wx-desktop > .inline-modal .modal-card,
+:root[data-liquid-glass="false"] .wx-desktop .wx-plus-menu,
+:root[data-liquid-glass="false"] .wx-mobile .mobile-bottom-nav,
+:root[data-liquid-glass="false"] .wx-mobile .wx-chat-filter-bar.is-mobile,
+:root[data-liquid-glass="false"] .wx-mobile .mobile-plus-btn,
+:root[data-liquid-glass="false"] .wx-mobile .mobile-sort-btn,
+:root[data-liquid-glass="false"] .wx-mobile .inline-modal .modal-card {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+:root[data-liquid-glass="false"] [data-lg-lens-axis] > .wx-rail-btn.active,
+:root[data-liquid-glass="false"] [data-lg-lens-axis] > .glass-seg-btn.active,
+:root[data-liquid-glass="false"] [data-lg-lens-axis] > .settings-nav-item.active,
+:root[data-liquid-glass="false"] [data-lg-lens-axis] > .mobile-nav-item.active,
+:root[data-liquid-glass="false"] [data-lg-lens-axis] > .wx-chat-filter-pill.active {
+  background: var(--card-active) !important;
+  color: var(--primary);
+}
+
+/* Ubin pemilih wallpaper di Pengaturan. */
+.rp-wallpaper-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  gap: 8px;
+}
+.rp-wallpaper-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 5px;
+  border-radius: 14px;
+  border: 2px solid transparent;
+  background: transparent;
+  color: var(--text-main);
+  cursor: pointer;
+  font: inherit;
+}
+.rp-wallpaper-tile.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.rp-wallpaper-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 46px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-sub);
+  background-size: cover;
+  background-position: center;
+}
+.rp-wallpaper-preview.is-plain { background: var(--stage-bg); }
+.rp-wallpaper-preview.is-aurora { background: linear-gradient(135deg, #dbe7ff, #eadcff 50%, #d6f0ff); }
+.rp-wallpaper-preview.is-senja { background: linear-gradient(160deg, #ffe3ae, #ffb59d 55%, #d9b8ec); }
+.rp-wallpaper-preview.is-hutan { background: linear-gradient(160deg, #d8f3e0, #9fd8b4 60%, #cfe8d6); }
+.rp-wallpaper-preview.is-laut { background: linear-gradient(160deg, #cdefff, #7cc7f0 60%, #bdeaff); }
+.rp-wallpaper-preview.is-custom { background-color: var(--card-hover); }
+.rp-wallpaper-label {
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  line-height: 1.25;
+}
+
+/* Daftar akun Kisi (tab Kontak desktop + mobile).
+   Teks nama/kuota tetap membungkus (aturan kartu akun di atas tidak
+   ditimpa), hanya wadahnya yang jadi grid kartu. */
+:root[data-account-layout="grid"] .wx-contact-items {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(138px, 1fr));
+  gap: 8px;
+  padding: 8px;
+  align-items: stretch;
+}
+:root[data-account-layout="grid"] .wx-contact-items .wx-contact-empty {
+  grid-column: 1 / -1;
+}
+:root[data-account-layout="grid"] .wx-contact-row,
+:root[data-account-layout="grid"] .wx-desktop .wx-contact-row.account-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 11px;
+  border: 1px solid var(--glass-inner-border, var(--border));
+  border-radius: 14px;
+  background: var(--lg-item-bg, var(--card-bg));
+  min-width: 0;
+}
+:root[data-account-layout="grid"] .wx-contact-row:hover,
+:root[data-account-layout="grid"] .wx-desktop .wx-contact-row.account-row:hover {
+  background: var(--lg-item-hover, var(--card-hover));
+  border: 1px solid var(--glass-inner-border, var(--border));
+}
+:root[data-account-layout="grid"] .wx-contact-row.active,
+:root[data-account-layout="grid"] .wx-desktop .wx-contact-row.account-row.active {
+  background: var(--wx-list-active, var(--card-active));
+  border: 1px solid color-mix(in srgb, var(--primary) 45%, transparent);
+}
+:root[data-account-layout="grid"] .wx-contact-meta {
+  width: 100%;
+}
+:root[data-account-layout="grid"] .wx-contact-row .wx-row-ops {
+  margin-top: auto;
+  flex-wrap: wrap;
+}
+:root[data-account-layout="grid"] .qq-section-body {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  gap: 8px;
+  align-items: stretch;
+}
+:root[data-account-layout="grid"] .qq-section-body .qq-empty-hint {
+  grid-column: 1 / -1;
+}
+:root[data-account-layout="grid"] .wx-mobile .qq-section-body .account-row,
+:root[data-account-layout="grid"] .wx-mobile .qq-section-body .qq-group-item,
+:root[data-account-layout="grid"] .wx-mobile .qq-section-body .qq-ext-item {
+  border: 1px solid var(--glass-inner-border, var(--border));
+  border-radius: 14px;
+  background: var(--lg-mob-card-bg, var(--card-bg));
+  padding: 11px;
+  min-width: 0;
+}
+:root[data-account-layout="grid"] .wx-mobile .qq-section-body .qq-group-item,
+:root[data-account-layout="grid"] .wx-mobile .qq-section-body .qq-ext-item {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+}
+:root[data-account-layout="grid"] .wx-mobile .qq-section-body .account-row .row-ops {
+  margin-top: auto;
+}
+
+/* === Remuse-pro item 3: Monitor (Performa & Koneksi, Aktivitas 7 Hari,
+   Status & Kuota) === */
+.rp-monitor-page { gap: 16px; }
+.rp-monitor-section { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+.rp-monitor-section-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.rp-monitor-section-head h3 {
+  margin: 0; font-size: 15px; font-weight: 750; letter-spacing: -0.01em;
+  color: var(--text-main);
+}
+.rp-ping-card {
+  display: flex; align-items: center; gap: 12px;
+  padding: 13px 14px; border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--card-bg, #ffffff);
+}
+:root[data-theme="dark"] .rp-ping-card { background: rgba(255, 255, 255, 0.04); }
+.wx-mobile .rp-ping-card { background: var(--lg-mob-card-bg); border-color: var(--glass-border); box-shadow: var(--lg-mob-card-shadow); }
+.rp-ping-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rp-ping-value {
+  font-size: 27px; font-weight: 800; line-height: 1.1; letter-spacing: -0.02em;
+  color: var(--text-main); font-variant-numeric: tabular-nums;
+}
+.rp-ping-card[data-tone="good"] .rp-ping-value { color: #07a653; }
+.rp-ping-card[data-tone="warn"] .rp-ping-value { color: #d97706; }
+.rp-ping-card[data-tone="bad"] .rp-ping-value { color: #dc2626; }
+.rp-ping-status {
+  flex-shrink: 0; padding: 4px 10px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 700;
+  background: rgba(127, 127, 127, 0.14); color: var(--text-sub);
+}
+.rp-ping-card[data-tone="good"] .rp-ping-status { background: rgba(7, 166, 83, 0.14); color: #07a653; }
+.rp-ping-card[data-tone="warn"] .rp-ping-status { background: rgba(217, 119, 6, 0.15); color: #d97706; }
+.rp-ping-card[data-tone="bad"] .rp-ping-status { background: rgba(220, 38, 38, 0.13); color: #dc2626; }
+.rp-perf-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 8px;
+}
+.rp-perf-tile {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  padding: 10px 11px; border-radius: 14px;
+  border: 1px solid var(--border); background: var(--card-bg, #ffffff);
+}
+:root[data-theme="dark"] .rp-perf-tile { background: rgba(255, 255, 255, 0.04); }
+.wx-mobile .rp-perf-tile { background: var(--lg-mob-card-bg); border-color: var(--glass-border); }
+.rp-perf-label { font-size: 10.5px; font-weight: 650; color: var(--text-sub); line-height: 1.3; overflow-wrap: anywhere; }
+.rp-perf-value {
+  font-size: 15px; font-weight: 750; line-height: 1.25; color: var(--text-main);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.rp-perf-sub { font-size: 11px; color: var(--text-sub); line-height: 1.4; overflow-wrap: anywhere; }
+.rp-heap-bar i { background: #3b82f6; }
+.rp-activity-chart {
+  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px;
+  padding: 12px 10px 9px; border-radius: 16px;
+  border: 1px solid var(--border); background: var(--card-bg, #ffffff);
+}
+:root[data-theme="dark"] .rp-activity-chart { background: rgba(255, 255, 255, 0.04); }
+.wx-mobile .rp-activity-chart { background: var(--lg-mob-card-bg); border-color: var(--glass-border); box-shadow: var(--lg-mob-card-shadow); }
+.rp-activity-col { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 0; }
+.rp-activity-count { height: 15px; font-size: 11.5px; font-weight: 750; color: var(--text-main); font-variant-numeric: tabular-nums; }
+.rp-activity-track {
+  width: min(26px, 72%); height: 74px; display: flex; align-items: flex-end;
+  border-radius: 7px; background: rgba(127, 127, 127, 0.13); overflow: hidden;
+}
+.rp-activity-track i {
+  display: block; width: 100%; border-radius: 7px 7px 0 0;
+  background: linear-gradient(180deg, #38bdf8, #2563eb);
+  transition: height 0.25s ease;
+}
+.rp-activity-col.is-today .rp-activity-track i { background: linear-gradient(180deg, #34d399, #07a653); }
+.rp-activity-day { font-size: 11px; font-weight: 650; color: var(--text-main); white-space: nowrap; }
+.rp-activity-date { font-size: 9.5px; color: var(--text-sub); white-space: nowrap; }
+.rp-activity-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.rp-activity-top .rp-perf-value { font-size: 13.5px; }
+@media (max-width: 430px) {
+  .rp-monitor-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rp-activity-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rp-activity-top { grid-column: 1 / -1; }
+  .rp-activity-track { height: 60px; }
+  .rp-ping-value { font-size: 23px; }
+}
+
+/* === Remuse-pro item 5: browser ringkas — header ramping, dock bisa
+   sembunyi, ruang WebView lebih besar, responsif ===
+   Desktop: topbar 50→40px & header stage 52→40px; posisi WebView native
+   mengikuti tepi bawah header (syncDesktopLeftPaneWidthToBackend membaca
+   getBoundingClientRect header), jadi ruang WebView bertambah nyata. */
+.wx-desktop .glass-topbar { height: 40px; flex-basis: 40px; }
+.wx-desktop .wx-stage-header {
+  height: auto; min-height: 40px; flex: 0 0 auto;
+  padding-top: 4px; padding-bottom: 4px; gap: 8px; flex-wrap: wrap; row-gap: 3px;
+}
+.wx-desktop .wx-stage-title-wrap { flex-wrap: wrap; row-gap: 3px; column-gap: 6px; }
+.wx-desktop .wx-stage-title { font-size: 14px; }
+.wx-desktop .wx-stage-mode-pill,
+.wx-desktop .wx-stage-quota-pill,
+.wx-desktop .wx-stage-route-pill {
+  font-size: 10.5px; padding: 1px 6px;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.wx-desktop .wx-stage-actions .wx-hdr-btn { height: 27px; }
+.wx-desktop .wx-stage-actions .wx-hdr-btn.icon-only { width: 27px; }
+.wx-desktop .wx-drawer-header { height: 40px; flex-basis: 40px; }
+.wx-desktop .wx-webview-mount-hole { flex: 1 1 auto; min-height: 0; }
+@media (max-width: 760px) {
+  .wx-desktop .wx-stage-header { padding-left: 8px; padding-right: 8px; }
+  .wx-desktop .wx-stage-title { font-size: 13px; }
+}
+
+/* Mobile: header 46→40px, dock bawah ramping + bisa sembunyi. */
+.wx-mobile .wx-mob-header { height: 40px; }
+.wx-mobile .wx-mob-header .mobile-im-title { font-size: 16px; }
+.wx-mobile .wx-mob-chat-header,
+.wx-mobile .wx-mob-group-header { padding-top: 6px; padding-bottom: 6px; }
+.wx-mobile .mobile-bottom-nav {
+  padding-top: 3px;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 3px);
+}
+.wx-mobile .mobile-nav-item { gap: 1px; padding: 3px 2px; }
+.wx-mobile .mobile-nav-icon { height: 20px; }
+.wx-mobile .mobile-nav-label { font-size: 10px; line-height: 1.15; }
+.wx-mobile .mobile-bottom-nav.is-hidden { display: none; }
+:root.ios-kb-open .wx-mobile .mobile-bottom-nav,
+:root.ios-kb-open .rp-dock-toggle { display: none !important; }
+.rp-dock-toggle {
+  position: fixed; z-index: 30;
+  right: calc(env(safe-area-inset-right, 0px) + 10px);
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 58px);
+  width: 30px; height: 30px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 999px; border: 1px solid var(--glass-border, var(--border));
+  background: var(--glass-surface-strong, var(--list-bg));
+  color: var(--text-sub); cursor: pointer;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+  opacity: 0.82;
+}
+.rp-dock-toggle:active { opacity: 1; }
+.rp-dock-toggle svg { transition: transform 0.18s ease; }
+.rp-dock-toggle.is-dock-hidden {
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+  opacity: 0.65;
+}
+.rp-dock-toggle.is-dock-hidden svg { transform: rotate(180deg); }
+@media (orientation: landscape) and (max-height: 500px) {
+  .wx-mobile .mobile-nav-label { display: none; }
+  .wx-mobile .mobile-nav-item { padding: 2px; }
+  .rp-dock-toggle { bottom: calc(env(safe-area-inset-bottom, 0px) + 42px); }
+  .rp-dock-toggle.is-dock-hidden { bottom: calc(env(safe-area-inset-bottom, 0px) + 8px); }
+}

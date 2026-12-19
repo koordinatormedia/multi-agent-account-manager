@@ -1,11 +1,11 @@
 {
   "extName": {
-    "message": "叠号浏览器伴侣"
+    "message": "Remuse-pro Browser Companion"
   },
   "extDesc": {
-    "message": "连接本地叠号桌面端，让 Muse / Hark / Cue / Dot / 小豆及自定义模型安全读取网页并自动操作 Chrome。"
+    "message": "Connect to local Remuse-pro Desktop so Muse, ChatGPT and Gemini accounts can safely read pages and automate Chrome."
   },
   "actionTitle": {
-    "message": "打开叠号侧边栏"
+    "message": "Open Remuse-pro Side Panel"
   }
 }

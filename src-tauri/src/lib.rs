@@ -1120,7 +1120,7 @@ async fn set_app_theme(
   effective_dark: bool,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
-    return Err("仅账号管理页可以切换应用主题".to_string());
+    return Err("Hanya halaman pengelola akun yang bisa mengganti tema aplikasi".to_string());
   }
   mgr.set_app_theme(&app, &mode, effective_dark).await
 }
@@ -1134,8 +1134,10 @@ async fn set_app_language(
   if webview.label() != "manager" {
     return Err("Only the account manager can change the app language".to_string());
   }
+  // Remuse-pro: "id" diterima; string native non-Mandarin memakai jalur Inggris
+  // agar tidak ada teks Mandarin bawaan fork yang tampil.
   let english = match language.as_str() {
-    "en" => true,
+    "en" | "id" => true,
     "zh-CN" => false,
     _ => return Err("Unsupported app language".to_string()),
   };
@@ -1143,10 +1145,12 @@ async fn set_app_language(
 
   #[cfg(desktop)]
   {
-    let (toggle, quit, tooltip) = if english {
-      ("Show / Hide Window", "Quit 叠号", "叠号 · AI Account Manager")
+    let (toggle, quit, tooltip) = if language == "id" {
+      ("Tampilkan / Sembunyikan Jendela", "Keluar Remuse-pro", "Remuse-pro · Pengelola Akun AI")
+    } else if english {
+      ("Show / Hide Window", "Quit Remuse-pro", "Remuse-pro · AI Account Manager")
     } else {
-      ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
+      ("Tampilkan / Sembunyikan Jendela", "Keluar Remuse-pro", "Remuse-pro · Pengelola Akun AI")
     };
     let items = app.state::<TrayItems>();
     items.toggle.set_text(toggle).map_err(|err| err.to_string())?;
@@ -2485,7 +2489,7 @@ async fn account_auth(
   is_register: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("仅账号管理页可以登录叠号账号".to_string());
+    return Err("Hanya halaman pengelola akun yang bisa masuk akun Remuse-pro".to_string());
   }
   mgr
     .account_auth(&app, server_url, username, password, invite_code, is_register)
@@ -2536,7 +2540,7 @@ async fn account_logout(
   webview: tauri::Webview,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("仅账号管理页可以退出叠号账号".to_string());
+    return Err("Hanya halaman pengelola akun yang bisa keluar akun Remuse-pro".to_string());
   }
   mgr.account_logout(&app).await
 }
@@ -3315,9 +3319,9 @@ pub fn run() {
         use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-        let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
+        let toggle_item = MenuItem::with_id(app, "tray_toggle", "Tampilkan / Sembunyikan Jendela", true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray_quit", "Keluar Remuse-pro", true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
@@ -3326,7 +3330,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("叠号 · AI 助手账号切换器")
+          .tooltip("Remuse-pro · Pengelola Akun AI")
           .show_menu_on_left_click(false)
           .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),

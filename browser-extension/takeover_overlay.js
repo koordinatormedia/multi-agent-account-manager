@@ -153,7 +153,7 @@
           ? "AI paused — take over directly in the page"
           : "已暂停 AI，你可直接操作页面"
         : isEn
-        ? "Diehao AI controlling page…"
+        ? "Remuse-pro AI controlling page…"
         : "叠号 AI 正在操控…");
     takeBtn.textContent = isEn ? "Take Over" : "人工接管";
     resBtn.textContent = isEn ? "Hand Back to AI" : "交还 AI 继续";
