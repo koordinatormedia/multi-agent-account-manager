@@ -766,6 +766,8 @@ impl SessionManager {
         None,
         None,
         None,
+        None,
+        None,
       )
       .await?;
 

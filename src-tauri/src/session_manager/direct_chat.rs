@@ -1548,7 +1548,9 @@ impl SessionManager {
         note_actions: Vec::new(),
         reply_to_id: None,
         task: None,
-      };
+
+                       ..Default::default()
+                     };
       let assistant_id = Uuid::new_v4().hyphenated().to_string();
       let assistant_msg = GroupChatMessage {
         id: assistant_id.clone(),
@@ -1573,7 +1575,9 @@ impl SessionManager {
         note_actions: Vec::new(),
         reply_to_id: None,
         task: None,
-      };
+
+                            ..Default::default()
+                          };
 
       let pos = locked
         .store

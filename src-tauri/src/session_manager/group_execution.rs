@@ -15,6 +15,7 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
   ) -> Option<Option<String>> {
+    let stop_ver_at_start = self.group_stop_version(group_id);
     let base_key = base_account_key(member_key);
     enum SetupAbort {
       Fallback,
@@ -24,7 +25,7 @@ impl SessionManager {
       let locked = self.inner.lock().await;
       match Self::find_group_member_account_locked(&locked, member_key) {
         None => Err(if cfg!(not(desktop)) {
-          SetupAbort::MobileError("未找到群聊成员账号".to_string())
+          SetupAbort::MobileError("Akun anggota grup tidak ditemukan".to_string())
         } else {
           SetupAbort::Fallback
         }),
@@ -38,7 +39,7 @@ impl SessionManager {
           {
             Err(if cfg!(not(desktop)) {
               SetupAbort::MobileError(
-                "请先在设置中开启「协议直连」，移动端群聊仅支持协议直连".to_string(),
+                "Aktifkan protokol langsung di Pengaturan; grup mobile hanya mendukung protokol langsung".to_string(),
               )
             } else {
               SetupAbort::Fallback
@@ -49,7 +50,7 @@ impl SessionManager {
             };
             match Self::resolve_account_effective_proxy(&locked.store, acc) {
               Err(err) => Err(if cfg!(not(desktop)) {
-                SetupAbort::MobileError(format!("代理配置未就绪：{err}"))
+                SetupAbort::MobileError(format!("Konfigurasi proxy belum siap: {err}"))
               } else {
                 SetupAbort::Fallback
               }),
@@ -119,7 +120,7 @@ impl SessionManager {
           Some(fb.to_string())
         } else {
           let clipped: String = att.content.trim().chars().take(6000).collect();
-          let header = stage_instruction.unwrap_or("请完整阅读以下附加资料并给出回答：");
+          let header = stage_instruction.unwrap_or("Baca bahan tambahan berikut secara utuh lalu jawab:");
           Some(format!("{header}\n\n[{}]\n{clipped}", att.filename))
         }
       }
@@ -184,7 +185,7 @@ impl SessionManager {
               .as_deref()
               .is_some_and(|s| !s.trim().is_empty())
         })
-        .map(|u| format!("[用户附件: {} ({}, {} bytes)]", u.name, u.mime_type, u.size))
+        .map(|u| format!("[Lampiran pengguna: {} ({}, {} byte)]", u.name, u.mime_type, u.size))
         .collect();
       if !notes.is_empty() {
         prompt_parts.push(notes.join("\n"));
@@ -202,7 +203,7 @@ impl SessionManager {
             GroupReplyStatus::Error,
             None,
             Some(Some(
-              "消息内容为空或附件未能读取，请重新选择附件后发送".to_string(),
+              "Pesan kosong/lampiran tidak terbaca, pilih lampiran lagi lalu kirim".to_string(),
             )),
             true,
           )
@@ -245,7 +246,7 @@ impl SessionManager {
               GroupReplyStatus::Error,
               None,
               Some(Some(format!(
-                "读取账号登录态失败（{read_err}），请点击重试"
+                "Gagal membaca status login akun ({read_err}), klik coba lagi"
               ))),
               true,
             )
@@ -275,19 +276,19 @@ impl SessionManager {
         || member_key.provider_id.is_muse()
       {
         let msg = if member_key.provider_id.is_cue() {
-          "未读取到 Cue 登录凭据，请重新授权"
+          "Kredensial login Cue tidak terbaca, otorisasi ulang"
         } else if member_key.provider_id.is_dot() {
-          "请先在 Dot 账号页完成系统浏览器 OpenAI 授权"
+          "Selesaikan otorisasi OpenAI di halaman akun Dot dulu"
         } else if member_key.provider_id.is_gemini() {
-          "缺少 Gemini 登录 Cookie（需包含 __Secure-1PSID），请在账号页导入 Cookie"
+          "Cookie login Gemini kurang (__Secure-1PSID), impor cookie di halaman akun"
         } else if member_key.provider_id.is_xiaodou() {
-          "未读取到小豆登录 Cookie，请重新登录或导入 Cookie"
+          "Cookie login Xiaodou tidak terbaca, login ulang/impor cookie"
         } else if member_key.provider_id.is_muse() {
-          "未读取到 Muse 登录 Cookie，请重新登录或同步登录态"
+          "Cookie login Muse tidak terbaca, login ulang/sinkronkan sesi"
         } else if member_key.provider_id.is_hark() {
-          "未读取到 Hark 登录 Cookie，请重新登录或同步登录态"
+          "Cookie login Hark tidak terbaca, login ulang/sinkronkan sesi"
         } else {
-          "未读取到账号登录 Cookie，请重新登录或同步登录态"
+          "Cookie login akun tidak terbaca, login ulang/sinkronkan sesi"
         };
         self
           .update_group_message_state(
@@ -460,7 +461,7 @@ impl SessionManager {
         },
       }
     } else {
-      let muse_group_title = format!("叠号群聊 · {group_name}");
+      let muse_group_title = format!("Remuse-pro Grup · {group_name}");
       self
         .send_muse_group_protocol_with_tracking(
           &base_key,
@@ -511,9 +512,9 @@ impl SessionManager {
           self.update_group_message_state(
             app, group_id, msg_id, GroupReplyStatus::Error, Some(reply.text),
             Some(Some(if await_dispatch {
-              "派单超时，重试时会先同步原请求"
+              "Pembagian tugas timeout; coba lagi akan menyinkronkan permintaan asal dulu"
             } else {
-              "原请求尚未返回回复，重试时会先同步原请求"
+              "Permintaan asal belum membalas; coba lagi akan menyinkronkan dulu"
             }.to_string())), true,
           ).await;
           return Some(None);
@@ -567,7 +568,11 @@ impl SessionManager {
         if !updated_done {
           return Some(None);
         }
-        if member_key.provider_id.is_cue() {
+        // Hentikan selama giliran berjalan: jangan spawn watcher
+        // follow-up baru sesudahnya.
+        let stopped_during_turn =
+          self.group_stop_version(group_id) != stop_ver_at_start;
+        if member_key.provider_id.is_cue() && !stopped_during_turn {
           let (last_eid, asst_rid) = cue_followup_meta.unwrap_or((None, None));
           self.spawn_group_cue_followup_watcher(
             app,
@@ -590,7 +595,7 @@ impl SessionManager {
           tauri::async_runtime::spawn(async move {
             let _ = mgr_q.refresh_cue_account_status(&app_q, &uuid_q).await;
           });
-        } else if member_key.provider_id.is_dot() && !await_dispatch {
+        } else if member_key.provider_id.is_dot() && !await_dispatch && !stopped_during_turn {
           if let Some(dmeta) = dot_followup_meta {
             if crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty() {
               self.spawn_group_dot_followup_watcher(
@@ -812,7 +817,7 @@ impl SessionManager {
           proxy.as_ref(),
           &cookie_header,
           tz.as_deref(),
-          "请只回复两个字母：OK",
+          "Balas hanya dua huruf: OK",
           &[],
           None,
           None,
@@ -852,7 +857,7 @@ impl SessionManager {
           proxy.as_ref(),
           &cookie_all,
           tz.as_deref(),
-          "请只回复两个字母：OK",
+          "Balas hanya dua huruf: OK",
           None,
           None,
         )
@@ -872,7 +877,7 @@ impl SessionManager {
         let reply = crate::protocol_xiaodou::send_and_stream_reply(
           proxy.as_ref(),
           &cookie_all,
-          "请只回复两个字母：OK",
+          "Balas hanya dua huruf: OK",
           false,
           None,
           None,
@@ -890,7 +895,7 @@ impl SessionManager {
           &dot_pdir,
           proxy.as_ref(),
           &cookie_header,
-          "请只回复两个字母：OK",
+          "Balas hanya dua huruf: OK",
           None,
           None,
         )
@@ -902,7 +907,7 @@ impl SessionManager {
         let reply = crate::protocol_muse::send_and_stream_reply(
           proxy.as_ref(),
           &cookie_header,
-          "请只回复两个字母：OK",
+          "Balas hanya dua huruf: OK",
           &[],
           None,
         )
@@ -960,6 +965,7 @@ impl SessionManager {
     hop_depth: u8,
     allow_read_followup: bool,
   ) -> Option<String> {
+    let stop_ver_at_start = self.group_stop_version(group_id);
     let transport = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
@@ -1054,11 +1060,11 @@ impl SessionManager {
               || member_key.provider_id.is_gemini())
           {
             let msg = if member_key.provider_id.is_cue() {
-              "Cue 原生协议调用未能启动，请检查账号凭据后重试"
+              "Protokol native Cue gagal mulai, cek kredensial akun"
             } else if member_key.provider_id.is_gemini() {
-              "Gemini 原生协议调用未能启动，请检查 Cookie 后重试"
+              "Protokol native Gemini gagal mulai, cek cookie"
             } else {
-              "小豆原生协议调用未能启动，请检查账号 Cookie 后重试"
+              "Protokol native Xiaodou gagal mulai, cek cookie akun"
             };
             self
               .update_group_message_state(
@@ -1131,7 +1137,7 @@ impl SessionManager {
                 msg_id,
                 GroupReplyStatus::Error,
                 None,
-                Some(Some("移动端群聊仅支持协议直连成员（Muse / Gemini / Hark / Cue / 小豆 / Dot）或 OpenAI API 成员，当前账号暂不支持移动端后台网页发送".to_string())),
+                Some(Some("Grup mobile hanya mendukung anggota protokol langsung atau API; akun ini belum bisa kirim web di latar belakang".to_string())),
                 true,
               )
               .await;
@@ -1158,6 +1164,12 @@ impl SessionManager {
     };
     drop(member_guard);
 
+    // Hentikan selama giliran berjalan: jawaban yang sudah selesai
+    // tetap dikembalikan ke rantai (rantai akan berhenti karena
+    // stop_ver berubah), tetapi jangan spawn follow-up baru.
+    if self.group_stop_version(group_id) != stop_ver_at_start {
+      return reply_opt;
+    }
     if let Some(ref reply_text) = reply_opt {
       if let Some(followup_prompt) = self
         .process_ai_note_actions_for_group(
@@ -1220,7 +1232,7 @@ impl SessionManager {
               msg_id,
               member_key,
               hop_depth,
-              "已执行桌面操作，等待继续…",
+              "Operasi desktop selesai, menunggu lanjut…",
             )
             .await
           {
@@ -1465,7 +1477,7 @@ impl SessionManager {
               .iter()
               .map(|(att, path)| {
                 format!(
-                  "[用户附加本地文件: {} ({}, {})]",
+                  "[Berkas lokal pengguna: {} ({}, {})]",
                   path.display(),
                   att.name,
                   att.mime_type
@@ -1483,7 +1495,7 @@ impl SessionManager {
         #[cfg(not(desktop))]
         {
           let _ = (&full_prompt, &user_uploads_with_paths);
-          Err("移动端暂不支持本地 CLI 成员".to_string())
+          Err("Mobile belum mendukung anggota CLI lokal".to_string())
         }
       }
     };
@@ -1938,7 +1950,7 @@ impl SessionManager {
           .get("error")
           .and_then(|v| v.as_str())
           .filter(|error| !error.trim().is_empty())
-          .unwrap_or("向该账号发送消息失败")
+          .unwrap_or("Gagal mengirim pesan ke akun ini")
           .to_string();
         let final_status = if status_str == "logged_out" || status_str == "needs_auth" {
           self
@@ -2011,7 +2023,7 @@ impl SessionManager {
                 } else {
                   last_pushed_text
                 }),
-                Some(Some("页面视图已关闭或刷新，连接中断".to_string())),
+                Some(Some("Tampilan halaman ditutup/disegarkan, koneksi terputus".to_string())),
                 true,
               )
               .await;
@@ -2054,7 +2066,7 @@ impl SessionManager {
                 msg_id,
                 GroupReplyStatus::Error,
                 Some(String::new()),
-                Some(Some("发送后页面仍在发送中未发出，请切换至该账号页面检查网络后重试".to_string())),
+                Some(Some("Pesan belum terkirim dari halaman, cek jaringan di halaman akun lalu coba lagi".to_string())),
                 true,
               )
               .await;
@@ -2185,7 +2197,7 @@ impl SessionManager {
               .and_then(|v| v.as_str())
               .map(|s| s.trim().to_string())
               .filter(|s| !s.is_empty())
-              .unwrap_or_else(|| "页面需要授权或输入确认信息以继续".to_string());
+              .unwrap_or_else(|| "Halaman perlu otorisasi/konfirmasi untuk lanjut".to_string());
             let mut options: Vec<DirectApprovalOption> = ap_val
               .get("options")
               .and_then(|v| v.as_array())
@@ -2204,7 +2216,7 @@ impl SessionManager {
               .unwrap_or_default();
             if options.is_empty() {
               options.push(DirectApprovalOption {
-                label: "继续".to_string(),
+                label: "Lanjut".to_string(),
                 decision: "click:allow".to_string(),
                 destructive: false,
               });
@@ -2265,7 +2277,7 @@ impl SessionManager {
                       msg_id,
                       GroupReplyStatus::Error,
                       None,
-                      Some(Some("已取消交互输入".to_string())),
+                      Some(Some("Masukan interaksi dibatalkan".to_string())),
                       true,
                     )
                     .await;
@@ -2295,7 +2307,7 @@ impl SessionManager {
                     msg_id,
                     GroupReplyStatus::Error,
                     None,
-                    Some(Some("等待交互确认超时，请重试或前往网页端处理".to_string())),
+                    Some(Some("Menunggu konfirmasi timeout, coba lagi/proses di web".to_string())),
                     true,
                   )
                   .await;
@@ -2319,7 +2331,7 @@ impl SessionManager {
                 GroupReplyStatus::NeedsAuth,
                 Some(final_text),
                 Some(Some(
-                  err_opt.unwrap_or_else(|| "检测到授权确认弹窗，请前往该账号页面点击允许".to_string()),
+                  err_opt.unwrap_or_else(|| "Popup otorisasi terdeteksi, klik izinkan di halaman akun".to_string()),
                 )),
                 true,
               )
@@ -2341,7 +2353,7 @@ impl SessionManager {
                 msg_id,
                 GroupReplyStatus::Error,
                 Some(final_text),
-                Some(Some(err_opt.unwrap_or_else(|| "生成回复失败".to_string()))),
+                Some(Some(err_opt.unwrap_or_else(|| "Gagal membuat balasan".to_string()))),
                 true,
               )
               .await;
@@ -2378,7 +2390,7 @@ impl SessionManager {
             msg_id,
             GroupReplyStatus::Error,
             Some(last_pushed_text),
-            Some(Some("回复尚未完成，请同步原请求".to_string())),
+            Some(Some("Balasan belum selesai, sinkronkan permintaan asal".to_string())),
             true,
           )
           .await;
@@ -2393,7 +2405,7 @@ impl SessionManager {
         msg_id,
         GroupReplyStatus::Error,
         Some(String::new()),
-        Some(Some("等待回复超时，请切换至该账号页面查看详情".to_string())),
+        Some(Some("Menunggu balasan timeout, cek halaman akun".to_string())),
         true,
       )
       .await;
@@ -2463,25 +2475,25 @@ impl SessionManager {
     let mut parts = Vec::new();
     let stage_label = if is_return {
       parts.push(format!(
-        "【退回重做】按接力模板「{}」第 {}/{} 步处理",
+        "[Dikembalikan] Jalankan template “{}” langkah {}/{}",
         tpl.name, step_no, total
       ));
-      format!("退回·{} {}/{}", tpl.name, step_no, total)
+      format!("Dikembalikan·{} {}/{}", tpl.name, step_no, total)
     } else {
       parts.push(format!(
-        "按接力模板「{}」第 {}/{} 步执行",
+        "Jalankan template “{}” langkah {}/{}",
         tpl.name, step_no, total
       ));
-      format!("模板·{} {}/{}", tpl.name, step_no, total)
+      format!("Template·{} {}/{}", tpl.name, step_no, total)
     };
     if !step.stage_prompt.trim().is_empty() {
-      parts.push(format!("要求：{}", step.stage_prompt.trim()));
+      parts.push(format!("Syarat: {}", step.stage_prompt.trim()));
     }
     if !step.expected_deliverable.trim().is_empty() {
-      parts.push(format!("期望交付物：{}", step.expected_deliverable.trim()));
+      parts.push(format!("Hasil yang diharapkan: {}", step.expected_deliverable.trim()));
     }
     if is_return {
-      parts.push("完成后请 @ 下一步成员，或直接回复以按模板继续接力。".to_string());
+      parts.push("Sesudah selesai, @ anggota langkah berikutnya atau balas langsung untuk lanjut template.".to_string());
     }
     (step_idx as u8, stage_label, parts.join("\n"))
   }
@@ -2493,12 +2505,12 @@ impl SessionManager {
   ) -> String {
     let snippet: String = reply_text.trim().chars().take(2000).collect();
     let body = if snippet.is_empty() && !deliverables.is_empty() {
-      "（上一跳仅产出交付物，无正文说明）".to_string()
+      "(Giliran sebelumnya hanya menghasilkan berkas, tanpa penjelasan)".to_string()
     } else {
       snippet
     };
     let mut prompt = format!(
-      "请接力回应上一跳「{speaker_alias}」的协作结果：\n{body}"
+      "Tanggapi hasil kerja giliran sebelumnya dari {speaker_alias}:\n{body}"
     );
     if !deliverables.is_empty() {
       let lines: Vec<String> = deliverables
@@ -2512,64 +2524,123 @@ impl SessionManager {
           }
         })
         .collect();
-      prompt.push_str("\n\n[上一跳交付物]\n");
+      prompt.push_str("\n\n[Hasil giliran sebelumnya]\n");
       prompt.push_str(&lines.join("\n"));
     }
     prompt
   }
 
-  /// Anggota berikutnya dalam putaran ruang saling chat: @mention
-  /// eksplisit (satu target, belum kebagian) didahulukan; bila tidak ada,
-  /// anggota pertama menurut urutan grup yang belum kebagian.
-  pub(super) fn next_turn_member(
+  /// Penanda yang hanya boleh ditulis anggota di baris paling akhir
+  /// jawabannya bila pembahasan benar-benar sepakat/selesai dan tidak
+  /// ada tambahan lagi. Terdeteksi penanda ini = rantai bergiliran
+  /// berakhir dan kartu tugas ditandai Done.
+  pub(super) const DISCUSSION_DONE_MARKER: &'static str = "[[PEMBAHASAN_SELESAI]]";
+
+  /// Batas jawaban sebelumnya yang disertakan ke prompt giliran
+  /// berikutnya (yang terbaru saja), agar prompt tidak tumbuh tanpa
+  /// batas pada interaksi bergiliran yang panjang.
+  pub(super) const MAX_PREVIOUS_ANSWERS_IN_RELAY_PROMPT: usize = 12;
+
+  pub(super) fn reply_marks_discussion_done(reply_text: &str) -> bool {
+    // Penanda wajib di akhir jawaban; titik penutup sesudahnya masih
+    // diterima, tetapi penanda yang hanya dikutip di tengah teks tidak
+    // mengakhiri pembahasan.
+    reply_text
+      .trim()
+      .trim_end_matches(['.', '。'])
+      .trim_end()
+      .ends_with(Self::DISCUSSION_DONE_MARKER)
+  }
+
+  /// hop_depth tersimpan u8; giliran boleh melewati 255, jadi jangan
+  /// pernah overflow (panic di debug / wrap di release) — jenuh di 255.
+  /// Nomor giliran untuk label dihitung terpisah sebagai usize di rantai.
+  pub(super) fn next_hop_depth(hop_depth: u8) -> u8 {
+    hop_depth.saturating_add(1)
+  }
+
+  /// Anti loop error: berhenti bila semua anggota yang tersedia gagal
+  /// berturut-turut dalam satu putaran penuh tanpa satu pun berhasil.
+  pub(super) fn rotation_exhausted_by_failures(
+    consecutive_failures: usize,
+    eligible_count: usize,
+  ) -> bool {
+    eligible_count == 0 || consecutive_failures >= eligible_count
+  }
+
+  /// Anggota berikutnya dalam interaksi bergiliran tanpa batas putaran:
+  /// @mention eksplisit hanya menentukan satu penjawab berikutnya
+  /// (boleh anggota yang sudah pernah menjawab); tanpa mention, lanjut
+  /// ke anggota sesudah penjawab saat ini menurut urutan grup,
+  /// mengelilingi semua anggota berulang-ulang. Satu anggota saja yang
+  /// tersedia = tidak ada giliran berikutnya.
+  pub(super) fn next_rotation_member(
     eligible_members: &[(AccountKey, String)],
-    visited: &[AccountKey],
+    speaker: &AccountKey,
     explicit: &[AccountKey],
   ) -> Option<AccountKey> {
-    explicit
-      .iter()
-      .find(|k| !visited.contains(k))
-      .cloned()
-      .or_else(|| {
-        eligible_members
-          .iter()
-          .map(|(k, _)| k)
-          .find(|k| !visited.contains(k))
-          .cloned()
-      })
+    if eligible_members.len() <= 1 {
+      return None;
+    }
+    if let Some(picked) = explicit.iter().find(|k| {
+      *k != speaker && eligible_members.iter().any(|(member, _)| member == *k)
+    }) {
+      return Some(picked.clone());
+    }
+    match eligible_members.iter().position(|(member, _)| member == speaker) {
+      Some(idx) => Some(eligible_members[(idx + 1) % eligible_members.len()].0.clone()),
+      None => eligible_members
+        .iter()
+        .map(|(member, _)| member)
+        .find(|member| *member != speaker)
+        .cloned(),
+    }
   }
 
   /// Prompt giliran berikutnya (bahasa Indonesia): pesan asli pengguna +
-  /// semua jawaban sebelumnya dalam putaran ini, agar penjawab berikutnya
-  /// membaca konteks putaran, bukan hanya jawaban terakhir.
+  /// jawaban-jawaban sebelumnya terbaru (terbatas), agar penjawab
+  /// berikutnya membaca konteks interaksi, bukan hanya jawaban terakhir.
   pub(super) fn build_turn_relay_prompt(
     original_user_content: &str,
     previous_answers: &[(String, String)],
     deliverables: &[TaskDeliverable],
   ) -> String {
+    // Konteks utuh: teks asli disertakan lengkap, bukan ringkasan
+    // terpotong. Batas sangat tinggi hanya pengaman prompt.
     let clip = |text: &str, max: usize| -> String {
       let trimmed = text.trim();
       if trimmed.chars().count() > max {
         let mut clipped: String = trimmed.chars().take(max).collect();
-        clipped.push_str("\n...(dipotong)");
+        clipped.push_str("\n...(dipotong, teks asli lengkap ada di grup)");
         clipped
       } else {
         trimmed.to_string()
       }
     };
-    let original = clip(original_user_content, 6000);
+    let original = clip(original_user_content, 60000);
     let original = if original.is_empty() {
       "(pengguna mengirim lampiran tanpa teks)".to_string()
     } else {
       original
     };
     let mut prompt = format!(
-      "Ini ruang saling chat bergiliran. Sekarang giliranmu menjawab; sesudah kamu selesai, giliran lanjut otomatis ke anggota berikutnya yang belum kebagian dalam putaran ini.\n\n[Pesan asli pengguna]\n{original}"
+      "Ini ruang saling chat bergiliran tanpa batas giliran. Sekarang giliranmu menjawab; sesudah kamu selesai, giliran lanjut otomatis mengelilingi anggota lain satu per satu dan dapat kembali lagi kepadamu pada putaran berikutnya.\n\n[Pesan asli pengguna]\n{original}"
     );
     if !previous_answers.is_empty() {
-      prompt.push_str("\n\n[Jawaban sebelumnya dalam putaran ini]");
-      for (idx, (alias, text)) in previous_answers.iter().enumerate() {
-        let body = clip(text, 2000);
+      // Hanya jawaban terbaru yang disertakan agar prompt tidak tumbuh
+      // tanpa batas; nomor urut asli dipertahankan.
+      let omitted = previous_answers
+        .len()
+        .saturating_sub(Self::MAX_PREVIOUS_ANSWERS_IN_RELAY_PROMPT);
+      prompt.push_str("\n\n[Jawaban sebelumnya]");
+      if omitted > 0 {
+        prompt.push_str(&format!(
+          "\n({omitted} jawaban lebih lama tidak disertakan; berikut {} jawaban terbaru)",
+          previous_answers.len() - omitted
+        ));
+      }
+      for (idx, (alias, text)) in previous_answers.iter().enumerate().skip(omitted) {
+        let body = clip(text, 60000);
         let body = if body.is_empty() {
           "(tidak ada teks jawaban)".to_string()
         } else {
@@ -2593,9 +2664,10 @@ impl SessionManager {
       prompt.push_str("\n\n[Hasil/berkas dari jawaban sebelumnya]\n");
       prompt.push_str(&lines.join("\n"));
     }
-    prompt.push_str(
-      "\n\n[Tugasmu]\nBaca pesan asli dan semua jawaban sebelumnya, lalu beri jawabanmu sendiri dalam bahasa Indonesia, kecuali pengguna meminta bahasa lain. Tanggapi, lengkapi, atau koreksi jawaban sebelumnya bila perlu; jangan sekadar mengulang. Tidak perlu memanggil anggota lain; bila memang ingin anggota tertentu yang menjawab berikutnya, sebut satu saja dengan @Nama di akhir jawaban.",
-    );
+    prompt.push_str(&format!(
+      "\n\n[Tugasmu]\nBaca pesan asli dan jawaban sebelumnya, lalu beri jawabanmu sendiri dalam bahasa Indonesia, kecuali pengguna meminta bahasa lain. Tanggapi, lengkapi, atau koreksi jawaban sebelumnya bila perlu; jangan sekadar mengulang. Tidak perlu memanggil anggota lain; bila memang ingin anggota tertentu yang menjawab berikutnya, sebut satu saja dengan @Nama di akhir jawaban. Pembahasan hanya berakhir bila benar-benar sudah sepakat/selesai dan tidak ada tambahan lagi: hanya dalam keadaan itu, tulis penanda {} sebagai baris paling akhir jawabanmu. Jangan tulis penanda itu bila masih ada perbedaan pendapat, pertanyaan terbuka, atau hal yang perlu ditambahkan/diperiksa.",
+      Self::DISCUSSION_DONE_MARKER
+    ));
     prompt
   }
 
@@ -2612,7 +2684,7 @@ impl SessionManager {
         .group_chats
         .iter()
         .position(|g| g.id == group_id)
-        .ok_or_else(|| "未找到对应的群聊".to_string())?;
+        .ok_or_else(|| "Grup tidak ditemukan".to_string())?;
       let prev_messages = locked.store.group_chats[g_idx].messages.clone();
       let prev_cards = locked.store.group_chats[g_idx].task_cards.clone();
       let ts = now_ms();
@@ -2739,7 +2811,7 @@ impl SessionManager {
     if Self::is_low_entropy_ack_reply(current_reply, current_deliverables, members)
       && chain_done_msgs.last().is_some_and(|(sender, _, _)| *sender == next_target)
     {
-      return Some("已拦截空转：双方仅确认收到，自动结束接力".to_string());
+      return Some("Putaran kosong dihentikan: keduanya hanya konfirmasi, giliran diakhiri otomatis".to_string());
     }
     if current_deliverables.is_empty()
       && Self::strip_routing_mentions(current_reply, members).chars().count() <= 80
@@ -2754,7 +2826,7 @@ impl SessionManager {
         && Self::strip_routing_mentions(prev1.1, members).chars().count() <= 80
         && Self::strip_routing_mentions(prev2.1, members).chars().count() <= 80
       {
-        return Some("已拦截空转：同对成员连续短回复往返，自动结束接力".to_string());
+        return Some("Putaran kosong dihentikan: balasan pendek berulang, giliran diakhiri otomatis".to_string());
       }
     }
     None
@@ -2772,9 +2844,9 @@ impl SessionManager {
     let is_hark = member_key.provider_id.is_hark();
     if completed.is_empty() {
       let instruction = if is_hark {
-        "请针对「当前问题」给出清晰完整的初始方案与关键依据，请直接在回复正文完整输出内容，不要省略。"
+        "Beri solusi awal yang jelas dan lengkap untuk pertanyaan saat ini beserta dasar utamanya, tulis utuh tanpa dipotong."
       } else {
-        "请针对「当前问题」给出清晰完整的初始方案与关键依据。"
+        "Beri solusi awal yang jelas dan lengkap untuk pertanyaan saat ini beserta dasar utamanya."
       };
       return (instruction.to_string(), None, None);
     }
@@ -2784,11 +2856,11 @@ impl SessionManager {
       .enumerate()
       .map(|(index, (speaker, text))| {
         let clean_label = if is_hark {
-          format!("草稿要点{}", index + 1)
+          format!("Poin draf {}", index + 1)
         } else if speaker.contains('@') {
-          format!("阶段{}初稿", index + 1)
+          format!("Draf tahap {}", index + 1)
         } else {
-          format!("前稿（{speaker}）")
+          format!("Draf sebelumnya ({speaker})")
         };
         format!("### {clean_label}\n{}", text.trim())
       })
@@ -2796,10 +2868,10 @@ impl SessionManager {
       .join("\n\n");
     let is_final = stage_label == Some("综合定稿");
     let format_with_body = |body: &str| match (is_hark, is_final) {
-      (true, true) => format!("请结合以下待完善方案与修改建议，为我整理输出最终可直接落地的完整结论，请直接在回复正文完整输出内容，不要省略：\n{body}"),
-      (true, false) => format!("以下是一份待完善的方案要点，请直接为我指出其中的漏洞、边界风险与遗漏并给出具体修改建议，请直接在回复正文完整输出内容，不要省略：\n{body}"),
-      (false, true) => format!("请结合以下初稿与审阅意见，整合输出最终可直接落地的完整结论：\n{body}"),
-      (false, false) => format!("请检查以下初稿中的漏洞、边界风险与遗漏，并给出具体修正建议：\n{body}"),
+      (true, true) => format!("Gabungkan rencana dan saran perbaikan berikut menjadi kesimpulan akhir yang siap dijalankan, tulis utuh:\n{body}"),
+      (true, false) => format!("Berikut poin rencana yang perlu disempurnakan; tunjukkan celah, risiko batas, kekurangan, dan saran perbaikan konkret, tulis utuh:\n{body}"),
+      (false, true) => format!("Gabungkan draf dan masukan tinjauan berikut menjadi kesimpulan akhir yang siap dijalankan:\n{body}"),
+      (false, false) => format!("Periksa celah, risiko batas, dan kekurangan draf berikut, beri saran perbaikan konkret:\n{body}"),
     };
 
     let char_count = full_prev_summary.chars().count();
@@ -2809,14 +2881,14 @@ impl SessionManager {
 
     let filename = format!("review-stage-{}.md", completed.len());
     let attachment_note = match (is_hark, is_final) {
-      (true, true) => format!("请完整阅读我附带的 `{filename}` 文档（内含前期方案与修改建议），为我整理输出最终可直接落地的完整结论，请直接在回复正文完整输出内容，不要省略。"),
-      (true, false) => format!("请完整阅读我附带的 `{filename}` 文档（内含待完善的方案要点），直接为我指出其中的漏洞、边界风险与遗漏并给出具体修改建议，请直接在回复正文完整输出内容，不要省略。"),
-      (false, true) => format!("请完整阅读附件 `{filename}` 中的初稿与审阅意见，整合输出最终可直接落地的完整结论。"),
-      (false, false) => format!("请完整阅读附件 `{filename}` 中的前期方案内容，检查其中的漏洞、边界风险与遗漏，并给出具体修正建议。"),
+      (true, true) => format!("Baca utuh dokumen `{filename}` (rencana awal dan saran perbaikan), susun kesimpulan akhir siap jalan, tulis utuh."),
+      (true, false) => format!("Baca utuh dokumen `{filename}`, tunjukkan celah, risiko, kekurangan, dan saran perbaikan, tulis utuh."),
+      (false, true) => format!("Baca utuh lampiran `{filename}` (draf dan tinjauan), susun kesimpulan akhir siap jalan."),
+      (false, false) => format!("Baca utuh rencana awal di lampiran `{filename}`, periksa celah/risiko/kekurangan dan beri saran perbaikan."),
     };
     let mut fallback_body: String = full_prev_summary.chars().take(REVIEW_FALLBACK_CHAR_LIMIT).collect();
     if char_count > REVIEW_FALLBACK_CHAR_LIMIT {
-      fallback_body.push_str("\n...(后续超长内容已略)");
+      fallback_body.push_str("\n...(isi sangat panjang berikutnya diringkas di prompt, teks asli utuh ada di grup)");
     }
     (
       attachment_note,
@@ -2912,7 +2984,7 @@ impl SessionManager {
               rem_msg_id,
               GroupReplyStatus::Error,
               None,
-              Some(Some("前序评审阶段未完成，已中止后续流程".to_string())),
+              Some(Some("Tahap tinjauan sebelumnya belum selesai, proses berikutnya dihentikan".to_string())),
               true,
             )
             .await;
@@ -2933,9 +3005,14 @@ impl SessionManager {
     mut raw_user_content: String,
     mut hop_depth: u8,
     mut recovered_reply: Option<String>,
+    stop_ver: u64,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
-    let stop_ver = self.group_stop_version(&group_id);
+    // stop_ver ditangkap pemanggil saat rantai dibuat, bukan saat task
+    // ini mulai berjalan: perintah Hentikan yang datang di antaranya
+    // tetap mematikan rantai ini dan tidak ada giliran baru yang spawn.
+    let mut turn_number: usize = hop_depth as usize + 1;
+    let mut consecutive_failures: usize = 0;
     // Satu putaran utuh memegang kunci giliran grup: satu akun aktif pada
     // satu waktu dan putaran pesan berikutnya antre, tidak berebut.
     let turn_lock = {
@@ -2953,8 +3030,11 @@ impl SessionManager {
       return;
     }
     loop {
+    if self.group_stop_version(&group_id) != stop_ver {
+      break;
+    }
     let mut turn_failed = false;
-    let (task_instruction, auto_ch) = {
+    let (task_instruction, auto_ch, current_msg_stopped) = {
       let locked = self.inner.lock().await;
       let msg = locked
         .store
@@ -2972,12 +3052,22 @@ impl SessionManager {
       } else {
         None
       };
-      (instr, auto_ch)
+      // Pesan giliran ini sudah ditandai berhenti manual (mis. cabang
+      // template yang antre lalu pengguna menekan Hentikan): jangan
+      // jalankan dan jangan spawn giliran apa pun sesudahnya.
+      let stopped = msg.is_some_and(|m| {
+        m.status == GroupReplyStatus::Error
+          && m.error.as_deref() == Some("已手动停止接力")
+      });
+      (instr, auto_ch, stopped)
     };
+    if current_msg_stopped {
+      break;
+    }
     let stage_hint = if let Some(instr) = task_instruction.filter(|s| !s.trim().is_empty()) {
       Some(instr)
-    } else if hop_depth > 0 {
-      Some(format!("Giliran ke-{} dalam ruang saling chat bergiliran.", hop_depth + 1))
+    } else if turn_number > 1 {
+      Some(format!("Giliran ke-{} dalam ruang saling chat bergiliran.", turn_number))
     } else {
       None
     };
@@ -2997,10 +3087,13 @@ impl SessionManager {
             break;
           }
           // Anggota yang gagal (mis. Gemini native belum login) tidak
-          // mematikan ruangan: dalam mode bergiliran tanpa template,
-          // giliran lanjut ke anggota berikutnya yang belum kebagian.
-          // Menunggu persetujuan manual tetap menghentikan putaran.
-          let (snap_opt, continue_reply) = {
+          // mematikan ruangan: dalam interaksi bergiliran tanpa
+          // template, giliran lanjut mengelilingi anggota berikutnya.
+          // Berhenti hanya bila semua anggota gagal berturut-turut satu
+          // putaran penuh, hanya satu anggota tersedia, template yang
+          // langkahnya sendiri menentukan akhir, atau menunggu
+          // persetujuan manual (dilanjutkan sesudah persetujuan).
+          let (snap_opt, continue_reply, failed_sender) = {
             let mut locked = self.inner.lock().await;
             let Some(g_idx) = locked
               .store
@@ -3010,62 +3103,53 @@ impl SessionManager {
             else {
               break;
             };
-            let (msg_status, msg_err, linked_card_id) = locked.store.group_chats[g_idx]
-              .messages
-              .iter()
-              .find(|m| m.id == msg_id)
-              .map(|m| {
-                (
-                  m.status,
-                  m.error.clone(),
-                  m.task.as_ref().and_then(|t| t.task_card_id.clone()),
-                )
-              })
-              .unwrap_or((GroupReplyStatus::Error, None, None));
+            let (msg_status, msg_err, linked_card_id, msg_sender, msg_task_kind) =
+              locked.store.group_chats[g_idx]
+                .messages
+                .iter()
+                .find(|m| m.id == msg_id)
+                .map(|m| {
+                  (
+                    m.status,
+                    m.error.clone(),
+                    m.task.as_ref().and_then(|t| t.task_card_id.clone()),
+                    m.sender.clone(),
+                    m.task.as_ref().map(|t| t.kind),
+                  )
+                })
+                .unwrap_or((GroupReplyStatus::Error, None, None, None, None));
+            let failed_sender = msg_sender.unwrap_or_else(|| member_key.clone());
+            let manually_stopped = msg_status == GroupReplyStatus::Error
+              && msg_err.as_deref() == Some("已手动停止接力");
             let err_reason = if msg_status == GroupReplyStatus::WaitingApproval {
-              "等待人工审批确认".to_string()
+              "Menunggu persetujuan manual".to_string()
             } else {
-              msg_err.unwrap_or_else(|| "成员执行失败".to_string())
+              msg_err.unwrap_or_else(|| "Anggota gagal menjalankan".to_string())
             };
             let has_template = locked.store.group_chats[g_idx].task_cards.iter().any(|c| {
               (linked_card_id.as_deref().is_some_and(|cid| c.id == cid)
                 || c.root_user_msg_id.as_deref() == Some(user_msg_id.as_str()))
-                && c.template_id.is_some()
+                && c.template_id.as_deref().is_some_and(|tid| {
+                  locked.store.group_chats[g_idx]
+                    .relay_templates
+                    .iter()
+                    .any(|t| t.id == tid)
+                })
             });
             let eligible_members =
               Self::collect_group_eligible_members_locked(&locked, g_idx);
-            let mut visited: Vec<AccountKey> = locked.store.group_chats[g_idx]
-              .messages
-              .iter()
-              .filter(|m| {
-                m.task.as_ref().is_some_and(|t| {
-                  t.kind == GroupTaskKind::A2aRelay && t.user_msg_id == user_msg_id
-                })
-              })
-              .filter_map(|m| m.sender.clone())
-              .collect();
-            if !visited.contains(&member_key) {
-              visited.push(member_key.clone());
-            }
-            let turn_cap = eligible_members
-              .len()
-              .min(
-                locked.store.group_chats[g_idx]
-                  .max_relay_hops
-                  .clamp(1, MAX_GROUP_RELAY_HOPS) as usize,
-              );
-            let is_nudge = locked.store.group_chats[g_idx]
-              .messages
-              .iter()
-              .find(|m| m.id == user_msg_id)
-              .is_some_and(|m| m.content.trim_start().starts_with("[进度催办]"));
-            let can_continue = locked.store.group_chats[g_idx].workflow_mode
-              == GroupWorkflowMode::A2aRelay
+            // workflow_mode tersimpan lama diabaikan: tugas bergiliran
+            // (A2aRelay) selalu lanjut mengelilingi anggota sampai
+            // semua gagal berturut-turut satu putaran penuh.
+            let can_continue = msg_task_kind == Some(GroupTaskKind::A2aRelay)
               && !has_template
-              && !is_nudge
+              && !manually_stopped
               && msg_status != GroupReplyStatus::WaitingApproval
-              && visited.len() < turn_cap
-              && Self::next_turn_member(&eligible_members, &visited, &[]).is_some();
+              && eligible_members.len() > 1
+              && !Self::rotation_exhausted_by_failures(
+                consecutive_failures + 1,
+                eligible_members.len(),
+              );
             let card_idx = locked.store.group_chats[g_idx]
               .task_cards
               .iter()
@@ -3096,7 +3180,7 @@ impl SessionManager {
                 "(anggota ini belum bisa menjawab pada gilirannya: {err_reason})"
               )
             });
-            (snap_opt, continue_reply)
+            (snap_opt, continue_reply, failed_sender)
           };
           if let Some(snap) = snap_opt {
             self.emit_snapshot(&app, &snap);
@@ -3104,7 +3188,8 @@ impl SessionManager {
           match continue_reply {
             Some(placeholder) => {
               turn_failed = true;
-              (member_key.clone(), placeholder)
+              consecutive_failures += 1;
+              (failed_sender, placeholder)
             }
             None => break,
           }
@@ -3114,6 +3199,9 @@ impl SessionManager {
 
     if self.group_stop_version(&group_id) != stop_ver {
       break;
+    }
+    if !turn_failed {
+      consecutive_failures = 0;
     }
 
     let group_automation_allowed = crate::extensions::is_group_automation_available(&app).await;
@@ -3141,26 +3229,31 @@ impl SessionManager {
       };
 
       let ts = now_ms();
-      let is_nudge_turn = locked.store.group_chats[g_idx]
-        .messages
-        .iter()
-        .find(|m| m.id == user_msg_id)
-        .is_some_and(|m| m.content.trim_start().starts_with("[进度催办]"));
-      let Some((msg_media, msg_sender_name, linked_card_id, msg_task_kind)) = locked.store.group_chats[g_idx]
-        .messages
-        .iter()
-        .find(|message| message.id == msg_id)
-        .map(|message| {
-          (
-            message.media.clone(),
-            message.sender_name.clone(),
-            message.task.as_ref().and_then(|t| t.task_card_id.clone()),
-            message.task.as_ref().map(|t| t.kind),
-          )
-        })
+      let Some((msg_media, msg_sender_name, linked_card_id, msg_task_kind, msg_status, msg_error)) =
+        locked.store.group_chats[g_idx]
+          .messages
+          .iter()
+          .find(|message| message.id == msg_id)
+          .map(|message| {
+            (
+              message.media.clone(),
+              message.sender_name.clone(),
+              message.task.as_ref().and_then(|t| t.task_card_id.clone()),
+              message.task.as_ref().map(|t| t.kind),
+              message.status,
+              message.error.clone(),
+            )
+          })
       else {
         break;
       };
+      // Hentikan wajib seketika: pesan ini sudah ditandai berhenti
+      // manual, jadi jangan spawn giliran baru apa pun.
+      if msg_status == GroupReplyStatus::Error
+        && msg_error.as_deref() == Some("已手动停止接力")
+      {
+        break;
+      }
 
       let extracted_deliverables =
         if !group_automation_allowed
@@ -3238,11 +3331,61 @@ impl SessionManager {
       let mut blocked_reason: Option<String> = None;
       let mut pingpong_intercepted_msg: Option<Option<String>> = None;
 
-      // Tanpa template aktif, ini putaran ruang saling chat bergiliran:
-      // berhenti sesudah semua anggota yang tersedia kebagian sekali,
-      // atau sesudah max_relay_hops giliran bila batas itu lebih kecil.
-      let is_rotation = active_tpl.is_none() && !is_nudge_turn;
-      if is_a2a_mode && (is_rotation || hop_depth < effective_max_hops) {
+      // Tanpa template aktif, ini interaksi bergiliran tanpa batas
+      // giliran dan tanpa pengelompokan mode: anggota lanjut
+      // mengelilingi semua anggota berulang-ulang. Berhenti hanya
+      // bila Hentikan ditekan (dicek di atas), penanda pembahasan
+      // selesai ditulis di akhir jawaban, semua anggota gagal
+      // berturut-turut satu putaran penuh, atau hanya satu anggota
+      // tersedia (next_rotation_member mengembalikan None).
+      // Template relay tetap memakai langkahnya sendiri yang
+      // mengakhiri, termasuk batas hop dan pemutus ping-pong lama.
+      let is_rotation = active_tpl.is_none();
+      let discussion_done = is_rotation
+        && !turn_failed
+        && Self::reply_marks_discussion_done(&reply_text);
+      if is_a2a_mode && is_rotation {
+        if discussion_done {
+          // Pembahasan sepakat/selesai: tidak ada giliran berikutnya,
+          // kartu ditandai Done di bawah.
+        } else if eligible_members.is_empty() {
+          blocked_reason = Some(
+            "Tidak ada anggota yang tersedia untuk melanjutkan giliran".to_string(),
+          );
+        } else if turn_failed
+          && Self::rotation_exhausted_by_failures(
+            consecutive_failures,
+            eligible_members.len(),
+          )
+        {
+          blocked_reason = Some(
+            "Semua anggota gagal berturut-turut dalam satu putaran penuh; interaksi dihentikan"
+              .to_string(),
+          );
+        } else {
+          // @mention hanya menentukan satu penjawab berikutnya
+          // (mention ke semua anggota tidak membuat banyak target);
+          // tanpa mention lanjut ke anggota sesudah penjawab ini.
+          let explicit: Vec<AccountKey> =
+            if turn_failed || reply_text.trim().is_empty() {
+              Vec::new()
+            } else {
+              let (mention_all, mentioned) =
+                Self::parse_at_mentions(&reply_text, &eligible_members);
+              if mention_all {
+                Vec::new()
+              } else {
+                mentioned
+              }
+            };
+          if let Some(next) =
+            Self::next_rotation_member(&eligible_members, &actual_key, &explicit)
+          {
+            explicit_handoff_used = explicit.contains(&next);
+            next_targets.push(next);
+          }
+        }
+      } else if is_a2a_mode && hop_depth < effective_max_hops {
         let mut visited: Vec<AccountKey> = Vec::new();
         for sender in locked.store.group_chats[g_idx]
           .messages
@@ -3261,22 +3404,9 @@ impl SessionManager {
         if !visited.contains(&actual_key) {
           visited.push(actual_key.clone());
         }
-        let turn_cap = eligible_members.len().min(max_hops as usize);
 
         let explicit_targets = if turn_failed || reply_text.trim().is_empty() {
           Vec::new()
-        } else if is_rotation {
-          // @mention eksplisit dihormati sebagai penjawab berikutnya,
-          // tapi tetap satu target dan hanya yang belum kebagian.
-          Self::select_a2a_relay_targets(
-            &reply_text,
-            &actual_key,
-            &eligible_members,
-            &visited,
-            1,
-            false,
-            1,
-          )
         } else {
           // Mode template: pertahankan batas lama 2 target eksplisit;
           // cabang kedua antre di kunci giliran, tidak paralel.
@@ -3290,12 +3420,7 @@ impl SessionManager {
             max_revisits,
           )
         };
-        if is_rotation && !explicit_targets.is_empty() {
-          if visited.len() < turn_cap {
-            explicit_handoff_used = true;
-            next_targets = explicit_targets;
-          }
-        } else if !explicit_targets.is_empty() {
+        if !explicit_targets.is_empty() {
           let mut chain_done: Vec<&GroupChatMessage> = locked.store.group_chats[g_idx]
             .messages
             .iter()
@@ -3343,7 +3468,7 @@ impl SessionManager {
                 .find(|m| m.id == msg_id)
               {
                 pingpong_intercepted_msg = Some(cur_msg.stage_label.clone());
-                cur_msg.stage_label = Some("已拦截空转".to_string());
+                cur_msg.stage_label = Some("Putaran kosong dihentikan".to_string());
               }
               blocked_reason = Some(reason);
             }
@@ -3364,16 +3489,6 @@ impl SessionManager {
               }
             }
           }
-        } else if is_rotation {
-          // Tanpa @mention: lanjut otomatis ke anggota berikutnya
-          // menurut urutan grup yang belum kebagian dalam putaran ini.
-          if visited.len() < turn_cap {
-            if let Some(next) =
-              Self::next_turn_member(&eligible_members, &visited, &[])
-            {
-              next_targets.push(next);
-            }
-          }
         } else if let (Some(tpl), Some((_, cur_step_idx))) = (active_tpl.as_ref(), card_template_info.as_ref()) {
           let next_idx = (*cur_step_idx as usize) + 1;
           if next_idx < tpl.steps.len() {
@@ -3383,7 +3498,7 @@ impl SessionManager {
               next_template_step = Some(Self::build_template_step_context(tpl, next_idx, false));
             } else {
               blocked_reason = Some(format!(
-                "接力模板第 {}/{} 步成员当前不可用或已离开群聊",
+                "Anggota template langkah {}/{} tidak tersedia/sudah keluar",
                 next_idx + 1,
                 tpl.steps.len()
               ));
@@ -3394,7 +3509,7 @@ impl SessionManager {
         if let (Some(tpl), Some((_, cur_step_idx))) = (active_tpl.as_ref(), card_template_info.as_ref()) {
           if (*cur_step_idx as usize) + 1 < tpl.steps.len() {
             blocked_reason = Some(format!(
-              "已达最大接力跳数上限（{effective_max_hops}），模板后续步骤未继续"
+              "Batas langkah template tercapai ({effective_max_hops}), langkah berikutnya tidak dilanjutkan"
             ));
           }
         }
@@ -3429,27 +3544,18 @@ impl SessionManager {
         if let Some(c_idx) = target_card_idx {
           let card = &mut locked.store.group_chats[g_idx].task_cards[c_idx];
           if !has_other_active_branch {
-            if let Some(reason) = blocked_reason {
+            if discussion_done {
+              // Penanda pembahasan selesai: kartu Done walaupun ada
+              // kegagalan anggota pada giliran-giliran sebelumnya.
+              card.status = GroupTaskCardStatus::Done;
+              card.last_error = None;
+            } else if let Some(reason) = blocked_reason {
               card.status = GroupTaskCardStatus::Blocked;
               card.last_error = Some(reason);
             } else if has_other_unresolved_err {
               card.status = GroupTaskCardStatus::Blocked;
               if card.last_error.is_none() {
-                card.last_error = Some("并行分支存在失败或待审批消息".to_string());
-              }
-            } else if is_nudge_turn {
-              let explicit_done = ["已完成", "已全部完成", "任务完成", "交付完成"]
-                .iter()
-                .any(|kw| reply_text.contains(kw))
-                && !["处理中", "进行中", "还在", "稍等", "还未完成", "还没完成", "暂未完成"]
-                  .iter()
-                  .any(|kw| reply_text.contains(kw));
-              if !extracted_deliverables.is_empty() || explicit_done {
-                card.status = GroupTaskCardStatus::Done;
-                card.last_error = None;
-              } else {
-                card.status = GroupTaskCardStatus::InProgress;
-                card.last_error = None;
+                card.last_error = Some("Ada cabang paralel yang gagal/menunggu persetujuan".to_string());
               }
             } else {
               card.status = GroupTaskCardStatus::Done;
@@ -3495,7 +3601,7 @@ impl SessionManager {
           &speaker_raw_alias,
           &eligible_members,
         );
-        let next_hop = hop_depth + 1;
+        let next_hop = Self::next_hop_depth(hop_depth);
         let resolve_step_for_target = |tk: &AccountKey| -> Option<(u8, String, String)> {
           if let (Some(tpl), Some((_, cur_step_idx))) = (active_tpl.as_ref(), card_template_info.as_ref()) {
             if explicit_handoff_used {
@@ -3513,19 +3619,18 @@ impl SessionManager {
           }
         };
         let primary_template_step = resolve_step_for_target(&next_targets[0]).or(next_template_step);
-        let turn_cap = eligible_members.len().min(max_hops as usize).max(1);
         let stage_label = primary_template_step
           .as_ref()
           .map(|s| s.1.clone())
           .unwrap_or_else(|| {
-            if active_tpl.is_none() && !is_nudge_turn {
-              format!("Bergiliran {}/{}", next_hop + 1, turn_cap)
+            if active_tpl.is_none() {
+              format!("Bergiliran {}", turn_number + 1)
             } else {
-              format!("A2A 接力 #{next_hop}")
+              format!("Giliran #{next_hop}")
             }
           });
 
-        let relay_prompt = if active_tpl.is_none() && !is_nudge_turn {
+        let relay_prompt = if active_tpl.is_none() {
           let original_user_content = locked.store.group_chats[g_idx]
             .messages
             .iter()
@@ -3601,7 +3706,7 @@ impl SessionManager {
               if target_count == 1 {
                 stage_label.clone()
               } else {
-                format!("Bergiliran {}/{}", next_hop + 1, turn_cap)
+                format!("Bergiliran {}", turn_number + 1)
               }
             });
           let target_step_instr = target_step.as_ref().map(|s| s.2.clone());
@@ -3628,7 +3733,9 @@ impl SessionManager {
             note_actions: Vec::new(),
             reply_to_id: None,
             task: Some(Box::new(next_task)),
-          });
+
+                                                          ..Default::default()
+                                                        });
           spawned.push((target_key, reply_msg_id, relay_prompt.clone(), Some(next_hop)));
         }
 
@@ -3699,14 +3806,16 @@ impl SessionManager {
             extra_msg_id,
             uid_extra,
             extra_prompt,
-            extra_hop_opt.unwrap_or(hop_depth + 1),
+            extra_hop_opt.unwrap_or_else(|| Self::next_hop_depth(hop_depth)),
             None,
+            stop_ver,
           ));
         }
         member_key = target_key;
         msg_id = new_msg_id;
         raw_user_content = relay_prompt;
-        hop_depth = next_hop_opt.unwrap_or(hop_depth + 1);
+        hop_depth = next_hop_opt.unwrap_or_else(|| Self::next_hop_depth(hop_depth));
+        turn_number += 1;
         recovered_reply = None;
         continue;
       }
@@ -3782,7 +3891,7 @@ impl SessionManager {
       };
       let max_rounds = locked.store.group_chats[group_index].max_relay_hops.clamp(1, 3);
       let commander_alias = Self::resolve_member_alias_locked(&locked, &commander_key)
-        .unwrap_or_else(|| "指挥官".to_string());
+        .unwrap_or_else(|| "Koordinator".to_string());
       let workers = Self::commander_workers(&locked, group_index, &commander_key);
       let Some(task) = locked.store.group_chats[group_index].messages.iter_mut()
         .find(|message| message.id == initial_cmd_msg_id)
@@ -3885,7 +3994,7 @@ impl SessionManager {
         }
         let previous_len = messages.len();
         let ts = now_ms();
-        let stage_label = format!("指挥派单 · R{round}");
+        let stage_label = format!("Pembagian tugas · R{round}");
         let mut created = Vec::with_capacity(tasks.len());
         for (offset, task) in tasks.into_iter().enumerate() {
           let w_msg_id = Uuid::new_v4().hyphenated().to_string();
@@ -3917,7 +4026,9 @@ impl SessionManager {
             note_actions: Vec::new(),
             reply_to_id: None,
             task: Some(Box::new(reply_task)),
-          });
+
+                                                          ..Default::default()
+                                                        });
           created.push((task.target_member, w_msg_id, inst));
         }
         if locked.persist_metadata().is_err() {
@@ -3977,7 +4088,7 @@ impl SessionManager {
           round, max_rounds, &raw_user_content, &worker_outcomes, actual_cmd_key.provider_id.is_hark(),
         );
         let sid = Uuid::new_v4().hyphenated().to_string();
-        let stage_label = format!("指挥汇总 · R{round}");
+        let stage_label = format!("Rangkuman komandan · R{round}");
         let mut task = GroupReplyTask::new(&user_msg_id, &raw_user_content, GroupTaskKind::CommanderSummary);
         task.instruction = Some(synth_inst.clone());
         task.await_dispatch = actual_cmd_key.provider_id.is_dot() && round < max_rounds;
@@ -4001,7 +4112,9 @@ impl SessionManager {
           note_actions: Vec::new(),
           reply_to_id: None,
           task: Some(Box::new(task)),
-        });
+
+                                                        ..Default::default()
+                                                      });
         if locked.persist_metadata().is_err() {
           locked.store.group_chats[g_idx].messages.pop();
           return;

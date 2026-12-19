@@ -3497,7 +3497,9 @@ impl SessionManager {
                 note_actions: Vec::new(),
                 reply_to_id: None,
                 task: None,
-              };
+
+                              ..Default::default()
+                            };
               Self::spawn_self_hosted_event_push(
                 app,
                 &locked.store.settings.webdav,
@@ -3595,7 +3597,9 @@ impl SessionManager {
               note_actions: Vec::new(),
               reply_to_id: None,
               task: None,
-            };
+
+                             ..Default::default()
+                           };
             let assistant_msg = GroupChatMessage {
               id: assistant_msg_id.clone(),
               role: "assistant".to_string(),
@@ -3615,7 +3619,9 @@ impl SessionManager {
               note_actions: Vec::new(),
               reply_to_id: None,
               task: None,
-            };
+
+                                  ..Default::default()
+                                };
             let msgs = &mut locked.store.cue_direct_chats[pos].messages;
             msgs.push(user_msg);
             msgs.push(assistant_msg);

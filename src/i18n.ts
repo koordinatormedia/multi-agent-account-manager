@@ -596,7 +596,16 @@ export function tBackend(source: string): string {
         return formatter(...match);
       }
     }
-    return source;
+    // Jaring pengaman: teks backend lama/baru yang belum punya kunci
+    // persis diganti frasa demi frasa dari kamus (terpanjang dulu),
+    // lalu sisa aksara Han dibuang agar Mandarin tidak bocor ke UI grup.
+    let out = source;
+    const phrases = [...Object.entries(backendIndonesian), ...Object.entries(indonesian)]
+      .filter(([k]) => CJK_RE.test(k) && out.includes(k))
+      .sort((a, b) => b[0].length - a[0].length);
+    for (const [k, v] of phrases) out = out.split(k).join(v);
+    out = out.replace(/[\u4e00-\u9fff]+/g, " ").replace(/\s{2,}/g, " ").replace(/\s+([，。！？：；、,.!?;:])/g, "$1").trim();
+    return out || "Terjadi kesalahan, coba lagi";
   }
   if (Object.hasOwn(BACKEND_EXACT_EN, trimmed)) {
     return BACKEND_EXACT_EN[trimmed];

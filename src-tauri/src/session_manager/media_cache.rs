@@ -1511,7 +1511,9 @@ impl SessionManager {
                   note_actions: Vec::new(),
                   reply_to_id: None,
                   task: None,
-                };
+
+                                ..Default::default()
+                              };
                 updated_action_msgs.push((msg_id.clone(), clean_text.clone()));
                 if notify_info.is_none() {
                   let preview = Self::format_notification_preview(
@@ -1864,7 +1866,9 @@ impl SessionManager {
                   note_actions: Vec::new(),
                   reply_to_id: Some(initial_msg_id.clone()),
                   task: None,
-                };
+
+                                ..Default::default()
+                              };
                 if !clean_text.trim().is_empty() {
                   updated_action_msgs.push((msg_id.clone(), clean_text));
                 }
@@ -2227,7 +2231,9 @@ impl SessionManager {
                           note_actions: Vec::new(),
                           reply_to_id: None,
                           task: None,
-                        });
+
+                                          ..Default::default()
+                                        });
                         mutated = true;
                       }
                       if mutated {

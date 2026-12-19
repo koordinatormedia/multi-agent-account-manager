@@ -357,6 +357,7 @@
           description: String::new(),
           content: "只输出结论与风险".to_string(),
           enabled: true,
+          ..Default::default()
         },
         GroupSharedSkill {
           id: "sk2".to_string(),
@@ -364,6 +365,7 @@
           description: String::new(),
           content: "不应注入此条技能".to_string(),
           enabled: false,
+          ..Default::default()
         },
       ],
       member_roles: vec![GroupMemberRole {
@@ -403,6 +405,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "msg-u-1".to_string(),
@@ -423,6 +426,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "msg-a-1".to_string(),
@@ -443,6 +447,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "msg-a-2".to_string(),
@@ -463,9 +468,12 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          ..Default::default()
         },
       ],
-    };
+
+                  ..Default::default()
+                };
 
     let initial = AccountsStoreFile {
       version: crate::storage::STORE_VERSION,
@@ -552,7 +560,9 @@
       description: String::new(),
       content: "只输出结论与风险".to_string(),
       enabled: true,
-    }];
+
+                           ..Default::default()
+                         }];
     let new_roles = vec![GroupMemberRole {
       member: k2.clone(),
       role: "审查并发与边界条件".to_string(),
@@ -744,7 +754,9 @@
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
-      });
+
+                                      ..Default::default()
+                                    });
     }
 
     let (sys, usr, full, _, _) = mgr
@@ -753,6 +765,7 @@
       .unwrap();
     assert!(sys.contains("[背景资料]\n背景约束：低功耗"));
     assert!(usr.contains("[Giliran ruang saling chat]"));
+    assert!(usr.contains(SessionManager::DISCUSSION_DONE_MARKER));
     assert!(full.contains("ClaudeCLI"));
 
     let wf_snap = mgr
@@ -907,7 +920,9 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
-    });
+
+                                    ..Default::default()
+                                  });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
     // 首次选择剩余额度最高的 Muse-2
@@ -1039,7 +1054,9 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
-    });
+
+                                    ..Default::default()
+                                  });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
     // 显式点名 @Muse1 + 同时传 auto_channels=["muse", "hark"]：
@@ -1173,7 +1190,9 @@
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
-      }],
+
+                          ..Default::default()
+                        }],
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
@@ -1663,7 +1682,9 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
-    });
+
+                                    ..Default::default()
+                                  });
 
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
     assert_eq!(eligible.len(), 2);
@@ -1757,7 +1778,8 @@
         note_actions: all_actions,
         reply_to_id: None,
         task: None,
-      }],
+                       ..Default::default()
+                     }],
       shared_context: String::new(),
       shared_skills: Vec::new(),
       member_roles: Vec::new(),
@@ -1771,7 +1793,9 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
-    });
+
+                             ..Default::default()
+                           });
 
     // 撤销 append 恢复原文
     SessionManager::undo_ai_note_action_locked(
@@ -2117,6 +2141,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "m1-muse".to_string(),
@@ -2137,6 +2162,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "m2-mail".to_string(),
@@ -2157,6 +2183,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "u2-ask".to_string(),
@@ -2177,6 +2204,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "a2-hark".to_string(),
@@ -2197,9 +2225,12 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          ..Default::default()
         },
       ],
-    };
+
+                  ..Default::default()
+                };
 
     let initial = AccountsStoreFile {
       version: crate::storage::STORE_VERSION,
@@ -2401,34 +2432,73 @@
       (gemini.clone(), "GeminiB".to_string()),
       (dot.clone(), "ChatGPTC".to_string()),
     ];
-    // Tanpa @mention: urutan grup, yang belum kebagian (Gemini native ikut).
+    // Tanpa @mention: lanjut ke anggota sesudah penjawab menurut
+    // urutan grup, mengelilingi semua anggota berulang-ulang tanpa
+    // batas putaran (anggota terakhir kembali ke anggota pertama).
     assert_eq!(
-      SessionManager::next_turn_member(&members, &[muse.clone()], &[]),
+      SessionManager::next_rotation_member(&members, &muse, &[]),
       Some(gemini.clone())
     );
-    // @mention eksplisit didahulukan, tetap satu target.
     assert_eq!(
-      SessionManager::next_turn_member(&members, &[muse.clone()], &[dot.clone()]),
+      SessionManager::next_rotation_member(&members, &gemini, &[]),
       Some(dot.clone())
     );
-    // Mention ke yang sudah kebagian diabaikan, lanjut urutan.
     assert_eq!(
-      SessionManager::next_turn_member(
-        &members,
-        &[muse.clone(), gemini.clone()],
-        &[muse.clone()]
-      ),
+      SessionManager::next_rotation_member(&members, &dot, &[]),
+      Some(muse.clone())
+    );
+    // @mention hanya menentukan satu penjawab berikutnya, termasuk
+    // anggota yang sudah pernah menjawab pada putaran sebelumnya.
+    assert_eq!(
+      SessionManager::next_rotation_member(&members, &muse, &[dot.clone()]),
       Some(dot.clone())
     );
-    // Semua kebagian: berhenti.
     assert_eq!(
-      SessionManager::next_turn_member(&members, &[muse, gemini, dot], &[]),
+      SessionManager::next_rotation_member(&members, &dot, &[gemini.clone()]),
+      Some(gemini.clone())
+    );
+    // Mention ke diri sendiri diabaikan, lanjut urutan grup.
+    assert_eq!(
+      SessionManager::next_rotation_member(&members, &muse, &[muse.clone()]),
+      Some(gemini.clone())
+    );
+    // Satu anggota saja: selesai sesudah jawabannya, tidak ada
+    // giliran berikutnya.
+    assert_eq!(
+      SessionManager::next_rotation_member(&members[..1], &muse, &[]),
       None
     );
+    assert_eq!(SessionManager::next_rotation_member(&[], &muse, &[]), None);
     assert_eq!(
       SessionManager::member_mention_provider_tag(&ProviderId::gemini()),
       "Gemini"
     );
+
+    // Penanda selesai hanya terdeteksi di akhir jawaban.
+    assert!(SessionManager::reply_marks_discussion_done(
+      "Kita sepakat dengan rencana ini.\n[[PEMBAHASAN_SELESAI]]"
+    ));
+    assert!(SessionManager::reply_marks_discussion_done(
+      "Sepakat. [[PEMBAHASAN_SELESAI]]."
+    ));
+    assert!(!SessionManager::reply_marks_discussion_done(
+      "Jangan tulis [[PEMBAHASAN_SELESAI]] dulu, masih ada yang kurang."
+    ));
+    assert!(!SessionManager::reply_marks_discussion_done(
+      "Saya belum sepakat dengan usulan terakhir."
+    ));
+
+    // Anti loop error: berhenti sesudah semua anggota gagal
+    // berturut-turut satu putaran penuh.
+    assert!(!SessionManager::rotation_exhausted_by_failures(2, 3));
+    assert!(SessionManager::rotation_exhausted_by_failures(3, 3));
+    assert!(SessionManager::rotation_exhausted_by_failures(1, 1));
+    assert!(SessionManager::rotation_exhausted_by_failures(0, 0));
+
+    // hop_depth u8 tidak overflow melewati 255 giliran.
+    assert_eq!(SessionManager::next_hop_depth(0), 1);
+    assert_eq!(SessionManager::next_hop_depth(254), 255);
+    assert_eq!(SessionManager::next_hop_depth(255), 255);
 
     let prompt = SessionManager::build_turn_relay_prompt(
       "Apa pendapat kalian?",
@@ -2442,6 +2512,20 @@
     assert!(prompt.contains("1. MuseA:\nPendapat pertama"));
     assert!(prompt.contains("2. GeminiB:\nPendapat kedua"));
     assert!(prompt.contains("bahasa Indonesia"));
+    assert!(prompt.contains(SessionManager::DISCUSSION_DONE_MARKER));
+    assert!(prompt.contains("benar-benar sudah sepakat/selesai"));
+
+    // Prompt jawaban sebelumnya dibatasi yang terbaru saja, tidak
+    // tumbuh tanpa batas pada interaksi yang panjang.
+    let many: Vec<(String, String)> = (1..=30)
+      .map(|i| (format!("Anggota{i}"), format!("Jawaban nomor {i}")))
+      .collect();
+    let long_prompt = SessionManager::build_turn_relay_prompt("Topik", &many, &[]);
+    assert!(!long_prompt.contains("Jawaban nomor 1\n"));
+    assert!(!long_prompt.contains("Jawaban nomor 18\n"));
+    assert!(long_prompt.contains("19. Anggota19:\nJawaban nomor 19"));
+    assert!(long_prompt.contains("30. Anggota30:\nJawaban nomor 30"));
+    assert!(long_prompt.contains("18 jawaban lebih lama tidak disertakan"));
   }
 
   #[test]

@@ -1360,7 +1360,9 @@ impl SessionManager {
             note_actions: Vec::new(),
             reply_to_id: None,
             task: None,
-          });
+
+                               ..Default::default()
+                             });
           dirty = true;
         }
 

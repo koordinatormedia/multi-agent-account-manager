@@ -482,7 +482,22 @@ export interface GroupSharedSkill {
   description: string;
   content: string;
   enabled: boolean;
+  source?: string;
+  license?: string;
+  dependencies?: string[];
+  securityScan?: string;
+  version?: string;
+  approvedByOwner?: boolean;
 }
+
+export type GroupConversationMode = "free" | "meeting";
+export type GroupMessageKind = "free" | "directed" | "announcement" | "meeting";
+export interface GroupReaction { emoji: string; member?: AccountKey | null; memberName: string; createdAtMs: number }
+export interface GroupTopic { id: string; title: string; createdAtMs: number; archived?: boolean }
+export interface GroupDecision { id: string; title: string; status: string; detail?: string; createdAtMs: number; updatedAtMs: number }
+export interface GroupSharedFile { id: string; name: string; kind: string; mimeType?: string | null; url: string; localPath?: string | null; sizeBytes?: number | null; version: number; uploadedByName: string; permission: string; openedBy?: AccountKey[]; createdAtMs: number }
+export interface GroupMemoryItem { id: string; title: string; content: string; permission: string; sourceMsgId?: string | null; createdAtMs: number }
+export interface GroupMetrics { messagesSent: number; repliesDone: number; duplicatesBlocked: number; truncatedContexts: number; attachmentsOpened: number; totalWaitMs: number; waitSamples: number }
 
 export interface GroupMemberRole {
   member: AccountKey;
@@ -521,6 +536,10 @@ export interface GroupTaskCard {
   updatedAtMs: number;
   lastNudgedAtMs?: number | null;
   escalatedAtMs?: number | null;
+  deadlineMs?: number | null;
+  reviewerName?: string;
+  definitionOfDone?: string;
+  pinned?: boolean;
 }
 
 export interface GroupRelayTemplateStep {
@@ -702,6 +721,13 @@ export interface GroupChatMessage {
   pendingApproval?: DirectApprovalRequest | null;
   noteActions?: AiNoteActionRecord[];
   replyToId?: string | null;
+  kind?: GroupMessageKind;
+  topicId?: string | null;
+  mentions?: AccountKey[];
+  reactions?: GroupReaction[];
+  readBy?: AccountKey[];
+  duplicateOf?: string | null;
+  waitMs?: number | null;
   task?: {
     userMsgId: string;
     kind: "reply" | "a2a_relay" | "commander_plan" | "commander_worker" | "commander_summary";
@@ -731,6 +757,15 @@ export interface GroupChatRecord {
   taskCards?: GroupTaskCard[];
   relayTemplates?: GroupRelayTemplate[];
   automation?: GroupAutomationConfig;
+  conversationMode?: GroupConversationMode;
+  coordinator?: AccountKey | null;
+  topics?: GroupTopic[];
+  activeTopicId?: string | null;
+  agenda?: string;
+  decisions?: GroupDecision[];
+  sharedFiles?: GroupSharedFile[];
+  groupMemory?: GroupMemoryItem[];
+  metrics?: GroupMetrics;
 }
 
 export interface NoteRecord {

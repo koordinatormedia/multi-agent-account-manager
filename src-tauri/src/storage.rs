@@ -1020,7 +1020,7 @@ pub enum GroupReplyStatus {
   Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupSharedSkill {
   pub id: String,
@@ -1031,6 +1031,18 @@ pub struct GroupSharedSkill {
   pub content: String,
   #[serde(default = "default_true")]
   pub enabled: bool,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub source: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub license: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub dependencies: Vec<String>,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub security_scan: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub version: String,
+  #[serde(default)]
+  pub approved_by_owner: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1079,7 +1091,7 @@ pub struct TaskDeliverable {
   pub created_at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupTaskCard {
   pub id: String,
@@ -1112,6 +1124,14 @@ pub struct GroupTaskCard {
   pub last_nudged_at_ms: Option<u64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub escalated_at_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub deadline_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub reviewer_name: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub definition_of_done: String,
+  #[serde(default)]
+  pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1480,7 +1500,120 @@ impl GroupReplyTask {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupConversationMode {
+  #[default]
+  Free,
+  Meeting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMessageKind {
+  #[default]
+  Free,
+  Directed,
+  Announcement,
+  Meeting,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupReaction {
+  pub emoji: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub member: Option<AccountKey>,
+  #[serde(default)]
+  pub member_name: String,
+  #[serde(default)]
+  pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupTopic {
+  pub id: String,
+  pub title: String,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub archived: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupDecision {
+  pub id: String,
+  pub title: String,
+  #[serde(default)]
+  pub status: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub detail: String,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSharedFile {
+  pub id: String,
+  pub name: String,
+  #[serde(default)]
+  pub kind: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mime_type: Option<String>,
+  #[serde(default)]
+  pub url: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub local_path: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub size_bytes: Option<u64>,
+  #[serde(default = "default_file_version")]
+  pub version: u32,
+  #[serde(default)]
+  pub uploaded_by_name: String,
+  #[serde(default)]
+  pub permission: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub opened_by: Vec<AccountKey>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+}
+
+fn default_file_version() -> u32 { 1 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMemoryItem {
+  pub id: String,
+  pub title: String,
+  #[serde(default)]
+  pub content: String,
+  #[serde(default)]
+  pub permission: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_msg_id: Option<String>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMetrics {
+  #[serde(default)] pub messages_sent: u64,
+  #[serde(default)] pub replies_done: u64,
+  #[serde(default)] pub duplicates_blocked: u64,
+  #[serde(default)] pub truncated_contexts: u64,
+  #[serde(default)] pub attachments_opened: u64,
+  #[serde(default)] pub total_wait_ms: u64,
+  #[serde(default)] pub wait_samples: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatMessage {
   pub id: String,
@@ -1517,9 +1650,23 @@ pub struct GroupChatMessage {
   pub reply_to_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub task: Option<Box<GroupReplyTask>>,
+  #[serde(default)]
+  pub kind: GroupMessageKind,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub topic_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub mentions: Vec<AccountKey>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub reactions: Vec<GroupReaction>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub read_by: Vec<AccountKey>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub duplicate_of: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub wait_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatRecord {
   pub id: String,
@@ -1556,6 +1703,24 @@ pub struct GroupChatRecord {
   pub relay_templates: Vec<GroupRelayTemplate>,
   #[serde(default)]
   pub automation: GroupAutomationConfig,
+  #[serde(default)]
+  pub conversation_mode: GroupConversationMode,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub coordinator: Option<AccountKey>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub topics: Vec<GroupTopic>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub active_topic_id: Option<String>,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub agenda: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub decisions: Vec<GroupDecision>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub shared_files: Vec<GroupSharedFile>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub group_memory: Vec<GroupMemoryItem>,
+  #[serde(default)]
+  pub metrics: GroupMetrics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3128,7 +3293,9 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             note_actions,
             reply_to_id,
             task,
-          });
+
+                          ..Default::default()
+                        });
         }
       }
       let shared_context: String = item_obj
@@ -3196,7 +3363,9 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             description: sk_desc,
             content: sk_content,
             enabled: sk_enabled,
-          });
+
+                               ..Default::default()
+                             });
         }
       }
 
@@ -3390,7 +3559,9 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         task_cards,
         relay_templates,
         automation,
-      });
+
+                         ..Default::default()
+                       });
     }
   }
 

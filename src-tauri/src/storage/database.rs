@@ -218,7 +218,9 @@ impl Writer<'_> {
         relay_templates: group.relay_templates.clone(),
         automation: group.automation.clone(),
         members: Vec::new(), messages: Vec::new(),
-      };
+
+                   ..Default::default()
+                 };
       self.put("groups", "", &group.id, position, &head)?;
       self.collection("group_members", &group.id, &group.members, |member| account_id(&member.provider_id, &member.uuid))?;
       self.messages(format!("group:{}", group.id), &group.messages, GROUP_WINDOW)?;
@@ -983,6 +985,7 @@ mod tests {
       note_actions: Vec::new(),
       reply_to_id: None,
       task: None,
+      ..Default::default()
     }
   }
 
@@ -1006,6 +1009,7 @@ mod tests {
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      ..Default::default()
     }
   }
 

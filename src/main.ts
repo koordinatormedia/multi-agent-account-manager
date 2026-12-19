@@ -259,12 +259,12 @@ import type {
   GroupAutomationConfig,
   GroupChatMessage,
   GroupChatRecord,
+  GroupMessageKind,
   GroupMemberRole,
   GroupRelayTemplate,
   GroupRelayTemplateStep,
   GroupSharedSkill,
   GroupTaskCardStatus,
-  GroupWorkflowMode,
   ImChannelConfig,
   ImChannelKind,
   ImChannelReplyMode,
@@ -2084,19 +2084,19 @@ function isUnsupportedProviderId(
 
 const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
   {
-    name: "极致简洁中文",
-    description: "约束各成员直接给结论和关键点，禁止寒暄和铺垫。",
-    content: "统一使用简体中文回复；直接给结论、关键依据和可执行方案，禁止客套和冗余铺垫。",
+    name: "Ringkas Bahasa Indonesia",
+    description: "Setiap anggota langsung memberi kesimpulan dan poin utama, tanpa pengantar.",
+    content: "Jawab dalam Bahasa Indonesia; langsung beri kesimpulan, dasar utama, dan solusi yang bisa dijalankan, tanpa basa-basi.",
   },
   {
-    name: "架构与风险评审",
-    description: "从稳定性、边界情况、安全性和性能四个维度输出意见。",
-    content: "分析技术方案时优先检查边界情况、并发竞争、权限安全与资源占用，明确指出取舍与潜在风险。",
+    name: "Tinjauan Arsitektur dan Risiko",
+    description: "Tinjau stabilitas, kasus batas, keamanan, dan performa.",
+    content: "Saat menganalisis solusi teknis, periksa kasus batas, persaingan konkurensi, keamanan izin, dan pemakaian sumber daya; sebutkan trade-off dan risikonya.",
   },
   {
-    name: "交叉事实核查",
-    description: "要求先指出前序发言或前提中的漏洞，再补充新结论。",
-    content: "若共享上下文或前序成员发言存在矛盾、假设漏洞或遗漏，请先指出修正，再给出补充判断。",
+    name: "Pemeriksaan Fakta Silang",
+    description: "Tunjukkan celah pada balasan atau asumsi sebelumnya sebelum menambah kesimpulan.",
+    content: "Bila konteks bersama atau balasan anggota sebelumnya bertentangan, berasumsi keliru, atau kurang lengkap, tunjukkan koreksinya dulu, lalu beri penilaian tambahan.",
   },
 ];
 
@@ -4045,6 +4045,7 @@ const groupAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 const groupTargets: Record<string, AccountKey[]> = {};
 const groupAutoChannels: Record<string, string[]> = {};
 const groupSelectedTemplateIds: Record<string, string> = {};
+const groupMessageKinds: Record<string, GroupMessageKind> = {};
 let groupTaskFilter: "all" | GroupTaskCardStatus = "all";
 let drawerTaskFormOpen = false;
 let drawerTaskTitleDraft = "";
@@ -5285,7 +5286,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(g.name)}</span>
+              <span class="wx-chat-name">${escapeHtml(tBackend(g.name))}</span>
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
               <span class="wx-chat-time">${escapeHtml(formatShortTime(lastTs))}</span>
             </div>
@@ -5712,7 +5713,7 @@ function renderDesktopContactsTab(
                             </div>
                             <div class="wx-contact-meta">
                               <div class="wx-contact-name-row">
-                                <span class="wx-contact-name">${escapeHtml(g.name)}</span>
+                                <span class="wx-contact-name">${escapeHtml(tBackend(g.name))}</span>
                               </div>
                               <div class="wx-contact-sub">${tHtml("{0} 个成员 · {1} 条消息", g.members.length, g.messages.length + (state.historyStarts?.[`group:${g.id}`] ?? 0))}</div>
                             </div>
@@ -5999,14 +6000,6 @@ function renderDesktopDetailDrawer(
       state.groupChats[0] ??
       null;
     if (!group) return "";
-    const modeLabel =
-      group.workflowMode === "commander"
-        ? t("指挥官派活")
-        : group.workflowMode === "review"
-          ? t("串行交叉评审")
-          : group.workflowMode === "a2a_relay"
-            ? t("接力协同 (A2A)")
-            : t("并行广播");
     const cards = group.taskCards ?? [];
     const activeCardCount = cards.filter((c) => c.status !== "done").length;
     const filteredCards =
@@ -6062,8 +6055,7 @@ function renderDesktopDetailDrawer(
         <div class="wx-drawer-body">
           <div class="wx-drawer-card">
             <div class="wx-drawer-title-row">
-              <span class="wx-drawer-name">${escapeHtml(group.name)}</span>
-              <span class="wx-brand-tag group">${escapeHtml(modeLabel)}</span>
+              <span class="wx-drawer-name">${escapeHtml(tBackend(group.name))}</span>
             </div>
             <div class="wx-drawer-kv"><span>${tHtml("成员数量")}</span><strong>${tHtml("{0} 个", group.members.length)}</strong></div>
             ${hasProExtensions() ? `<div class="wx-drawer-kv"><span>${tHtml("进行中任务")}</span><strong>${tHtml("{0} / {1}", activeCardCount, cards.length)}</strong></div>` : ""}
@@ -6987,7 +6979,7 @@ function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMes
     const meta = resolveMemberMeta(state, msg.sender);
     if (meta.acc) return meta.alias;
   }
-  return msg.senderName ? localizeAccountAlias(msg.senderName) : "";
+  return msg.senderName ? tBackend(localizeAccountAlias(msg.senderName)) : "";
 }
 
 const cutoutAvatarCache = new Map<string, string>();
@@ -8164,6 +8156,78 @@ async function setModal(
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
   }
+}
+
+
+// Aksi ruang grup (papan terpin, reaksi, jenis pesan) — satu handler
+// terdelegasi agar tetap hidup sesudah render ulang.
+if (typeof document !== "undefined") {
+  document.addEventListener("click", (ev) => {
+    const el = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-room-action],[data-room-react],[data-group-kind]");
+    if (!el || !snapshot?.activeGroupId) return;
+    const gid = snapshot.activeGroupId;
+    const group = snapshot.groupChats.find((g) => g.id === gid);
+    if (!group) return;
+    if (el.dataset.groupKind) {
+      groupMessageKinds[gid] = el.dataset.groupKind as GroupMessageKind;
+      render();
+      return;
+    }
+    const run = (action: string, payload: Record<string, unknown>) => {
+      void callCommand("group_room_action", { groupId: gid, action, payload });
+    };
+    if (el.dataset.roomReact) {
+      run("react", { msgId: el.dataset.roomMsg ?? "", emoji: el.dataset.roomReact });
+      return;
+    }
+    const action = el.dataset.roomAction ?? "";
+    const id = el.dataset.roomId ?? "";
+    switch (action) {
+      case "set_mode": run(action, { mode: el.dataset.roomMode ?? "free" }); break;
+      case "select_topic": run(action, { topicId: id }); break;
+      case "skip_member": run(action, { uuid: el.dataset.roomUuid ?? "" }); break;
+      case "set_agenda": { const v = window.prompt("Agenda grup", group.agenda ?? ""); if (v != null) run(action, { agenda: v }); break; }
+      case "add_decision": { const v = window.prompt("Keputusan yang disepakati"); if (v) run(action, { title: v, status: "disepakati" }); break; }
+      case "upsert_task": {
+        const title = window.prompt("Judul tugas"); if (!title) break;
+        const ownerName = window.prompt("Penanggung jawab", "") ?? "";
+        const reviewerName = window.prompt("Peninjau", "") ?? "";
+        const definitionOfDone = window.prompt("Definisi selesai", "") ?? "";
+        run(action, { title, ownerName, reviewerName, definitionOfDone });
+        break;
+      }
+      case "create_topic": { const v = window.prompt("Nama utas, mis. produksi-video-ai"); if (v) run(action, { title: v }); break; }
+      case "add_memory": {
+        const title = window.prompt("Judul memori grup"); if (!title) break;
+        const content = window.prompt("Isi memori grup", "") ?? "";
+        const permission = window.confirm("Izinkan semua anggota membaca? Batal = khusus pemilik") ? "group" : "owner";
+        run(action, { title, content, permission });
+        break;
+      }
+      case "add_skill": {
+        const name = window.prompt("Nama skill"); if (!name) break;
+        const content = window.prompt("Isi/fungsi skill", "") ?? "";
+        const source = window.prompt("Sumber skill", "") ?? "";
+        const license = window.prompt("Lisensi", "") ?? "";
+        const dependencies = (window.prompt("Dependensi (pisah koma)", "") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+        run(action, { name, content, source, license, dependencies, securityScan: "belum dipindai", version: "1" });
+        break;
+      }
+      case "set_coordinator": {
+        const names = group.members.map((mem, i) => `${i + 1}. ${resolveMemberMeta(snapshot!, mem).alias}`).join("\n");
+        const pick = window.prompt(`Pilih koordinator:\n${names}`, "1");
+        const idx = Number(pick) - 1;
+        const mem = group.members[idx];
+        if (mem) run(action, { uuid: mem.uuid, providerId: mem.providerId });
+        break;
+      }
+      case "set_file_permission":
+      case "set_memory_permission":
+        run(action, { id, permission: el.dataset.roomPerm ?? "group" }); break;
+      default:
+        if (action) run(action, { id });
+    }
+  });
 }
 
 let navSwitchGen = 0;
@@ -10162,7 +10226,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       ${poolNodeOptions
                         .map(
                           (opt) =>
-                            `<option value="${escapeHtml(opt.id)}" ${accountModal.proxyPoolNodeIdDraft === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+                            `<option value="${escapeHtml(opt.id)}" ${accountModal.proxyPoolNodeIdDraft === opt.id ? "selected" : ""}>${escapeHtml(tBackend(opt.label))}</option>`
                         )
                         .join("")}
                     </select>
@@ -10604,7 +10668,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 (tpl) => `
                   <div class="skill-card">
                     <div class="skill-card-head">
-                      <span class="skill-card-name">${escapeHtml(tpl.name)}（${tHtml("{0} 步", tpl.steps.length)}）</span>
+                      <span class="skill-card-name">${escapeHtml(tBackend(tpl.name))}（${tHtml("{0} 步", tpl.steps.length)}）</span>
                       <div class="skill-card-ops">
                         <button class="mini-btn" data-edit-relay-tpl-id="${escapeHtml(tpl.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
                         <button class="mini-btn danger-text" data-delete-relay-tpl-id="${escapeHtml(tpl.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
@@ -11602,7 +11666,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                               ${relayPoolNodeOpts
                                 .map(
                                   (opt) =>
-                                    `<option value="${escapeHtml(opt.id)}" ${ppModal.relayNodeIdDraft === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+                                    `<option value="${escapeHtml(opt.id)}" ${ppModal.relayNodeIdDraft === opt.id ? "selected" : ""}>${escapeHtml(tBackend(opt.label))}</option>`
                                 )
                                 .join("")}
                             </select>
@@ -12971,7 +13035,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(g.name)}</span>
+              <span class="wx-chat-name">${escapeHtml(tBackend(g.name))}</span>
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
               ${isStreaming ? `<span class="loading-status-badge">${tHtml("回复中")}</span>` : ""}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -13823,7 +13887,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                             </div>
                             <div class="group-row-meta">
                               <div class="group-row-top">
-                                <span class="account-alias">${escapeHtml(g.name)}</span>
+                                <span class="account-alias">${escapeHtml(tBackend(g.name))}</span>
                                 <span class="group-count-pill">${tHtml("{0}人", g.members.length)}</span>
                                 ${hasNeedsAuth ? `<span class="quota-warning-badge low">${tHtml("待授权")}</span>` : ""}
                               </div>
@@ -14120,7 +14184,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_GROUP}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("发起多账号群聊")}</span>
-              <span class="me-cell-sub">${tHtml("多模型并行 / 评审 / A2A 接力")}</span>
+              <span class="me-cell-sub">${tHtml("接力协同 (A2A)")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -14655,7 +14719,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                         ${msg.pendingApproval.options
                           .map(
                             (opt) =>
-                              `<button class="btn mini-test-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-approve-msg-id="${escapeHtml(msg.id)}" data-approve-decision="${escapeHtml(opt.decision)}" type="button" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(opt.label)}</button>`
+                              `<button class="btn mini-test-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-approve-msg-id="${escapeHtml(msg.id)}" data-approve-decision="${escapeHtml(opt.decision)}" type="button" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(tBackend(opt.label))}</button>`
                           )
                           .join("")}
                         ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
@@ -16147,51 +16211,17 @@ function renderMessageTextWithMentions(content: string, memberAliases: string[])
   return out || renderPlainTextWithMentions(content, memberAliases);
 }
 
-function formatReviewStageChain(labels: string[]): string {
-  if (labels.length < 2) return "";
-  return labels
-    .map((label, idx) => {
-      const stage =
-        idx === 0
-          ? t("初稿")
-          : idx === labels.length - 1 && labels.length >= 3
-            ? t("综合定稿")
-            : t("交叉评审");
-      return `${label}（${stage}）`;
-    })
-    .join(" → ");
-}
-
 function formatComposerHintText(
   draft: string,
   selectedTargets: AccountKey[],
   members: Array<{ key: AccountKey; alias: string; categoryId: string }>,
-  workflowMode: GroupWorkflowMode = "a2a_relay",
-  maxRelayHops = 2,
   selectedAutoChannels: Array<{ id: string; label: string }> = []
 ): string {
   const inline = extractComposerAtMentions(draft, members);
-  const modeSuffix =
-    workflowMode === "commander"
-      ? t(" · 指挥官派活（最多 {0} 轮）", maxRelayHops)
-      : workflowMode === "review"
-        ? t(" · 评审流（初稿 → 评审 → 定稿）")
-        : workflowMode === "a2a_relay"
-          ? t(" · A2A接力（最多 {0} 跳）", maxRelayHops)
-          : "";
+  const unlimitedHint = "Obrolan bebas: yang disebut menjawab, yang lain boleh setuju/lewati";
   if (inline.hasMention) {
     if (inline.isAll) {
-      if (workflowMode === "a2a_relay") {
-        return t("检测到 @全体成员：轮流模式下仍一位一位轮流回复{0}", modeSuffix);
-      }
-      return t("检测到 @全体成员：将按排队限流向全员转发{0}", modeSuffix);
-    }
-    if (workflowMode === "a2a_relay") {
-      return t(
-        "检测到正文 @{0}：由其先答，随后继续轮流{1}",
-        inline.labels[0] ?? "",
-        modeSuffix
-      );
+      return t("检测到 @全体成员：{0}", unlimitedHint);
     }
     const inlineCats = new Set(
       inline.targets
@@ -16199,21 +16229,15 @@ function formatComposerHintText(
         .filter((x): x is string => Boolean(x))
     );
     const extraAuto = selectedAutoChannels.filter((c) => !inlineCats.has(c.id));
-    if (workflowMode === "review") {
-      const reviewLabels = [
-        ...inline.labels.map((l) => `@${l}`),
-        ...extraAuto.map((c) => t("{0}(自动)", c.label)),
-      ];
-      if (reviewLabels.length >= 2) {
-        return t("检测到正文 @，评审流顺序：{0}", formatReviewStageChain(reviewLabels));
-      }
-    }
     if (extraAuto.length > 0) {
-      return t("检测到正文 @{0}：将同时转发给 {1}{2}", inline.labels.join("、@"), extraAuto
-        .map((c) => t("{0}(自动选号)", c.label))
-        .join("、"), modeSuffix);
+      return t(
+        "检测到正文 @{0}：由其先答，并同时转发给 {1}；{2}",
+        inline.labels.join("、@"),
+        extraAuto.map((c) => t("{0}(自动选号)", c.label)).join("、"),
+        unlimitedHint
+      );
     }
-    return t("检测到正文 @{0}：将仅转发给被提及成员{1}", inline.labels.join("、@"), modeSuffix);
+    return t("检测到正文 @{0}：由其先答；{1}", inline.labels[0] ?? "", unlimitedHint);
   }
   const hasExplicit = selectedTargets.length > 0;
   const hasAuto = selectedAutoChannels.length > 0;
@@ -16227,24 +16251,9 @@ function formatComposerHintText(
     for (const ac of selectedAutoChannels) {
       parts.push(t("{0}(自动按额度选号)", ac.label));
     }
-    if (workflowMode === "review" && parts.length >= 2) {
-      return t("评审流顺序：{0}", formatReviewStageChain(parts));
-    }
-    if (workflowMode === "a2a_relay") {
-      return t("由 {0} 先答，随后继续轮流{1}", parts[0] ?? "", modeSuffix);
-    }
-    return t("仅向 {0} 发送{1}", parts.join("、"), modeSuffix);
+    return t("由 {0} 先答；{1}", parts[0] ?? "", unlimitedHint);
   }
-  if (workflowMode === "commander") {
-    return t("指挥官模式：默认由指挥官拆解任务并并行派发给其他成员执行，完成后自动汇总验收（最多 {0} 轮）；可用 @ 手动直达指定成员", maxRelayHops);
-  }
-  if (workflowMode === "review") {
-    return t("评审流模式：按成员顺序串行执行（初稿 → 交叉评审 → 综合定稿）；按顺序点选上方成员或在正文按顺序 @ 可自定义先后顺序");
-  }
-  if (workflowMode === "a2a_relay") {
-    return t("轮流群聊模式：无 @ 时从第一位成员开始轮流回复，读完前面的回复后自动轮到下一位（最多 {0} 位）；@ 仅指定一位先答", maxRelayHops);
-  }
-  return t("向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）");
+  return "Obrolan bebas bawaan; ketik @ untuk menyebut anggota, atau pilih Terarah/Pengumuman/Rapat";
 }
 
 function getLatestRoundCompletedReplies(
@@ -16318,7 +16327,66 @@ function hasActiveGroupRelay(group: GroupChatRecord): boolean {
 function renderGroupStopButtonHtml(group: GroupChatRecord, inline = false): string {
   if (!hasActiveGroupRelay(group)) return "";
   const stopping = groupStoppingId === group.id;
-  return `<button ${inline ? 'data-stop-group-relay="1"' : 'id="group-stop-relay-btn"'} class="wx-toolbar-chip danger" type="button" title="${tHtml("立即中止当前群聊所有进行中与排队接力")}" ${stopping ? "disabled" : ""}>${stopping ? tHtml("停止中...") : tHtml("停止")}</button>`;
+  return `<button ${inline ? 'data-stop-group-relay="1"' : 'id="group-stop-relay-btn"'} class="wx-toolbar-chip danger" type="button" title="${tHtml("立即中止当前群聊所有进行中与排队接力")}" ${stopping ? "disabled" : ""}>${stopping ? tHtml("停止中...") : tHtml("停止群聊")}</button>`;
+}
+
+
+function groupKindLabel(kind: GroupMessageKind | undefined): string {
+  return kind === "directed" ? "Terarah" : kind === "announcement" ? "Pengumuman" : kind === "meeting" ? "Rapat" : "Bebas";
+}
+
+function renderGroupRoomBoardHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
+  const mode = group.conversationMode ?? "free";
+  const topics = (group.topics ?? []).filter((t) => !t.archived);
+  const decisions = group.decisions ?? [];
+  const pinnedTasks = (group.taskCards ?? []).filter((c) => c.pinned);
+  const files = group.sharedFiles ?? [];
+  const skills = group.sharedSkills ?? [];
+  const memory = group.groupMemory ?? [];
+  const m = group.metrics;
+  const avgWait = m && m.waitSamples > 0 ? Math.round(m.totalWaitMs / m.waitSamples / 1000) : 0;
+  const memberStatus = group.members.map((mem) => {
+    const meta = resolveMemberMeta(state, mem);
+    const latest = [...group.messages].reverse().find((x) => x.sender && sameAccountKey(x.sender, mem));
+    const status = meta.loggedOut ? "offline" : latest?.status === "streaming" ? "menulis" : latest?.status === "sending" ? "berpikir" : latest?.status === "queued" ? "menunggu" : latest?.status === "waiting_approval" ? "menunggu izin" : "hadir";
+    const isCoord = group.coordinator && sameAccountKey(group.coordinator, mem);
+    return `<span class="group-round-chip"><span class="group-round-name">${escapeHtml(meta.alias)}${isCoord ? " · koordinator" : ""}</span><span class="group-round-badge">${status}</span><button class="mini-btn" data-room-action="skip_member" data-room-uuid="${escapeHtml(mem.uuid)}" type="button">Lewati</button></span>`;
+  }).join("");
+  return `<div class="group-task-summary-bar expanded">
+    <div class="group-task-summary-head">
+      <span class="group-task-summary-label">Papan grup terpin · ${mode === "meeting" ? "Rapat bergiliran" : "Obrolan bebas"}</span>
+      <button class="mini-btn" data-room-action="set_mode" data-room-mode="${mode === "meeting" ? "free" : "meeting"}" type="button">${mode === "meeting" ? "Ke bebas" : "Ke rapat"}</button>
+      <button class="mini-btn" data-room-action="set_agenda" type="button">Agenda</button>
+      <button class="mini-btn" data-room-action="add_decision" type="button">+ Keputusan</button>
+      <button class="mini-btn" data-room-action="upsert_task" type="button">+ Tugas</button>
+      <button class="mini-btn" data-room-action="create_topic" type="button">+ Utas</button>
+      <button class="mini-btn" data-room-action="add_memory" type="button">+ Memori grup</button>
+      <button class="mini-btn" data-room-action="add_skill" type="button">Bagikan skill</button>
+      <button class="mini-btn" data-room-action="set_coordinator" type="button">Koordinator</button>
+    </div>
+    ${group.agenda ? `<div class="group-task-summary-row"><span class="group-task-summary-title">Agenda: ${escapeHtml(group.agenda)}</span></div>` : ""}
+    <div class="group-round-chips">${memberStatus}</div>
+    ${topics.length ? `<div class="group-round-chips"><button class="group-target-chip ${!group.activeTopicId ? "active" : ""}" data-room-action="select_topic" data-room-id="" type="button">Semua utas</button>${topics.map((t) => `<button class="group-target-chip ${group.activeTopicId === t.id ? "active" : ""}" data-room-action="select_topic" data-room-id="${escapeHtml(t.id)}" type="button">#${escapeHtml(t.title)}</button>`).join("")}</div>` : ""}
+    ${decisions.map((d) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Keputusan [${escapeHtml(d.status)}]: ${escapeHtml(d.title)} ${escapeHtml(d.detail ?? "")}</span><button class="mini-btn" data-room-action="delete_decision" data-room-id="${escapeHtml(d.id)}" type="button">Hapus</button></div>`).join("")}
+    ${pinnedTasks.map((c) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Tugas: ${escapeHtml(tBackend(c.title))} · ${escapeHtml(c.currentOwnerName || "-")} · peninjau ${escapeHtml(c.reviewerName || "-")}${c.deadlineMs ? ` · tenggat ${new Date(c.deadlineMs).toLocaleDateString("id-ID")}` : ""}${c.definitionOfDone ? ` · selesai bila ${escapeHtml(c.definitionOfDone)}` : ""}</span></div>`).join("")}
+    ${files.slice(-6).map((f) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Berkas bersama: ${escapeHtml(f.name)} v${f.version}${f.sizeBytes ? ` · ${Math.round(f.sizeBytes / 1024)} KB` : ""} · izin ${escapeHtml(f.permission)} · dibuka ${f.openedBy?.length ?? 0}</span>${renderMessageMediaHtml([{ kind: f.kind, url: f.url, mimeType: f.mimeType, name: f.name, localPath: f.localPath, sizeBytes: f.sizeBytes }])}<button class="mini-btn" data-room-action="mark_file_opened" data-room-id="${escapeHtml(f.id)}" type="button">Tandai dibuka</button><button class="mini-btn" data-room-action="set_file_permission" data-room-id="${escapeHtml(f.id)}" data-room-perm="${f.permission === "owner" ? "group" : "owner"}" type="button">${f.permission === "owner" ? "Izinkan grup" : "Khusus pemilik"}</button></div>`).join("")}
+    ${skills.map((sk) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Skill: ${escapeHtml(tBackend(sk.name))} v${escapeHtml(sk.version || "1")} · sumber ${escapeHtml(sk.source || "-")} · lisensi ${escapeHtml(sk.license || "-")} · dependensi ${escapeHtml((sk.dependencies ?? []).join(", ") || "-")} · keamanan ${escapeHtml(sk.securityScan || "belum dipindai")} · ${sk.approvedByOwner || !sk.source ? "disetujui" : "menunggu persetujuan pemilik"}</span>${!sk.approvedByOwner && sk.source ? `<button class="mini-btn" data-room-action="approve_skill" data-room-id="${escapeHtml(sk.id)}" type="button">Setujui skill</button>` : ""}</div>`).join("")}
+    ${memory.map((it) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Memori grup [${escapeHtml(it.permission)}]: ${escapeHtml(it.title)} — ${escapeHtml(it.content)}</span><button class="mini-btn" data-room-action="set_memory_permission" data-room-id="${escapeHtml(it.id)}" data-room-perm="${it.permission === "owner" ? "group" : "owner"}" type="button">${it.permission === "owner" ? "Izinkan grup" : "Khusus pemilik"}</button><button class="mini-btn" data-room-action="delete_memory" data-room-id="${escapeHtml(it.id)}" type="button">Hapus</button></div>`).join("")}
+    ${m ? `<div class="group-task-summary-row"><span class="group-task-summary-meta">Pengukuran: ${m.messagesSent} pesan · ${m.repliesDone} jawaban · rata-rata tunggu ${avgWait} dtk · duplikat dicegah ${m.duplicatesBlocked} · lampiran dibuka ${m.attachmentsOpened}</span></div>` : ""}
+  </div>`;
+}
+
+function renderGroupKindChipsHtml(group: GroupChatRecord): string {
+  const current = groupMessageKinds[group.id] ?? (group.conversationMode === "meeting" ? "meeting" : "free");
+  const kinds: Array<[GroupMessageKind, string]> = [["free", "Bebas"], ["directed", "Terarah"], ["announcement", "Pengumuman"], ["meeting", "Rapat"]];
+  return `<div class="group-round-chips">${kinds.map(([k, label]) => `<button class="group-target-chip ${current === k ? "active" : ""}" data-group-kind="${k}" type="button">${label}</button>`).join("")}<span class="group-task-summary-meta">${current === "announcement" ? "Tidak ada yang wajib menjawab" : current === "directed" ? "Hanya @mention yang menjawab" : current === "meeting" ? "Bergiliran sampai selesai/Hentikan" : "Semua bisa menjawab, setuju/lewati bila tak ada tambahan"}</span></div>`;
+}
+
+function renderGroupReactionsHtml(msg: GroupChatMessage): string {
+  const counts = new Map<string, number>();
+  for (const r of msg.reactions ?? []) counts.set(r.emoji, (counts.get(r.emoji) ?? 0) + 1);
+  const existing = [...counts.entries()].map(([e, n]) => `<span class="group-round-chip">${e} ${n}</span>`).join("");
+  return `<div class="group-round-chips">${existing}<button class="mini-btn" data-room-react="👍" data-room-msg="${escapeHtml(msg.id)}" type="button">Setuju</button><button class="mini-btn" data-room-react="⏭️" data-room-msg="${escapeHtml(msg.id)}" type="button">Lewati</button><button class="mini-btn" data-room-react="❤️" data-room-msg="${escapeHtml(msg.id)}" type="button">❤️</button>${msg.duplicateOf ? `<span class="group-round-badge">duplikat dicegah</span>` : ""}${msg.waitMs ? `<span class="group-round-badge">${Math.round(msg.waitMs / 1000)} dtk</span>` : ""}</div>`;
 }
 
 function renderGroupTaskSummaryBarHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
@@ -16349,9 +16417,9 @@ function renderGroupTaskSummaryBarHtml(state: ManagerSnapshot, group: GroupChatR
             const delivCount = c.deliverables?.length ?? 0;
             return `<div class="group-task-summary-row status-${escapeHtml(c.status)}">
               <span class="group-task-summary-dot"></span>
-              <span class="group-task-summary-title" title="${escapeHtml(c.title)}">${escapeHtml(c.title)}</span>
-              ${c.currentOwnerName ? `<span class="group-task-summary-owner">${escapeHtml(c.currentOwnerName)}</span>` : ""}
-              ${metaText ? `<span class="group-task-summary-meta" title="${escapeHtml(metaText)}">${escapeHtml(metaText)}</span>` : ""}
+              <span class="group-task-summary-title" title="${escapeHtml(tBackend(c.title))}">${escapeHtml(tBackend(c.title))}</span>
+              ${c.currentOwnerName ? `<span class="group-task-summary-owner">${escapeHtml(tBackend(c.currentOwnerName))}</span>` : ""}
+              ${metaText ? `<span class="group-task-summary-meta" title="${escapeHtml(tBackend(metaText))}">${escapeHtml(tBackend(metaText))}</span>` : ""}
               ${delivCount > 0 ? `<span class="group-task-summary-deliv">${delivCount}</span>` : ""}
               <button class="group-task-summary-act" data-summary-card-toggle-id="${escapeHtml(c.id)}" data-summary-card-next-status="${nextStatus}" type="button">${c.status === "done" ? tHtml("重开") : tHtml("完成")}</button>
             </div>`;
@@ -16467,7 +16535,7 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
 }
 
 function renderGroupLiveStatusSlotHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
-  return renderGroupTaskSummaryBarHtml(state, group) + renderGroupRoundStatusBarHtml(state, group);
+  return renderGroupRoomBoardHtml(state, group) + renderGroupTaskSummaryBarHtml(state, group) + renderGroupRoundStatusBarHtml(state, group);
 }
 
 function renderGroupMessagesHtml(
@@ -16487,7 +16555,7 @@ function renderGroupMessagesHtml(
     ? `
       <div class="group-empty-chat">
         <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
-        <div class="group-empty-desc">${tHtml("可在下方切换「并行」「评审流」或「A2A 接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。")}</div>
+        <div class="group-empty-desc">${tHtml("所有成员将轮流互动，无轮次上限，直到讨论完成或点击「停止群聊」；输入 @ 可点名成员，网页成员将自动绑定独立专属会话。")}</div>
       </div>
     `
     : page.visible === 0
@@ -16531,7 +16599,7 @@ function renderGroupMessagesHtml(
                         ? t("我")
                         : resolveGroupMessageSenderName(state, quotedRefMsg);
                     const qSnippet = quotedRefMsg.content.replace(/\s+/g, " ").trim().slice(0, 120);
-                    return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
+                    return `<details class="group-msg-quote-ref"><summary><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</summary><div>${escapeHtml(quotedRefMsg.content)}</div></details>`;
                   })()
                 : "";
               const userMediaHtml = renderMessageMediaHtml(msg.media ?? []);
@@ -16552,6 +16620,8 @@ function renderGroupMessagesHtml(
                       ${quotedRefHtml}
                       ${userTextHtml}
                       ${userMediaHtml}
+                      <span class="group-stage-pill">${groupKindLabel(msg.kind)}</span>
+                      ${renderGroupReactionsHtml(msg)}
                       <div class="group-save-ctx-wrap">
                         <button class="group-pin-icon-btn" data-resend-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("重发消息")}" aria-label="${tHtml("重发消息")}" type="button" ${groupSending ? "disabled" : ""}>${ICON_REFRESH}</button>
                         ${quoteUserBtnHtml}
@@ -16606,7 +16676,7 @@ function renderGroupMessagesHtml(
                           ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
                           : "";
             const stagePill = msg.stageLabel
-              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+              ? `<span class="group-stage-pill">${escapeHtml(tBackend(msg.stageLabel))}</span>`
               : "";
 
             const mediaItems = msg.media ?? [];
@@ -16676,13 +16746,13 @@ function renderGroupMessagesHtml(
                     return `
                       <div class="direct-approval-card">
                         <div class="direct-approval-title">${inputMode ? tHtml("需要输入信息继续") : tHtml("需要授权确认")}</div>
-                        <div class="direct-approval-summary">${escapeHtml(ap.summary)}</div>
+                        <div class="direct-approval-summary">${escapeHtml(tBackend(ap.summary))}</div>
                         ${inputHtml}
                         <div class="direct-approval-actions">
                           ${ap.options
                             .map(
                               (opt) =>
-                                `<button class="btn mini-test-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`
+                                `<button class="btn mini-test-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(tBackend(opt.label))}</button>`
                             )
                             .join("")}
                           ${senderKey && !meta?.isExternal ? `<button class="btn mini-test-btn" type="button" ${jumpAttrs}>${tHtml("切回网页端")}</button>` : ""}
@@ -16729,10 +16799,12 @@ function renderGroupMessagesHtml(
                     ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
                     ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
                     ${stagePill}
+                    <span class="group-stage-pill">${groupKindLabel(msg.kind)}</span>
                     ${statusPill}
                   </div>
                   <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                     ${bodyContent}
+                    ${msg.content.trim() ? renderGroupReactionsHtml(msg) : ""}
                     ${noteActionsHtml}
                     ${groupApprovalCard}
                     ${authCard}
@@ -16760,7 +16832,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="stage-card">
           <div class="stage-logo-tile group-stage-icon">${ICON_GROUP}</div>
           <div class="placeholder-title">${tHtml("创建你的跨服务 AI 群聊")}</div>
-          <div class="placeholder-desc">${tHtml("支持 Muse / Hark / Cue 网页账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流、A2A 接力与独立会话绑定。")}</div>
+          <div class="placeholder-desc">${tHtml("支持 Muse / Hark / Cue 网页账号与 OpenAI API / 本地 CLI 混编入群，所有成员轮流互动，网页成员绑定独立专属会话。")}</div>
           <div class="stage-card-actions">
             <button id="stage-create-group-btn" class="btn primary" type="button">${tHtml("+ 创建群聊")}</button>
           </div>
@@ -16769,8 +16841,6 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     `;
   }
 
-  const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "a2a_relay";
-  const maxRelayHops = activeGroup.maxRelayHops ?? 2;
   const allowRelayReturn = activeGroup.allowRelayReturn !== false;
   const relayTemplates = activeGroup.relayTemplates ?? [];
   const selectedTplId = groupSelectedTemplateIds[activeGroup.id] ?? "";
@@ -16786,7 +16856,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ${relayTemplates
             .map(
               (tpl) =>
-                `<option value="${escapeHtml(tpl.id)}" ${activeTplId === tpl.id ? "selected" : ""}>${escapeHtml(tpl.name)} (${tpl.steps.length})</option>`
+                `<option value="${escapeHtml(tpl.id)}" ${activeTplId === tpl.id ? "selected" : ""}>${escapeHtml(tBackend(tpl.name))} (${tpl.steps.length})</option>`
             )
             .join("")}
         </select>`
@@ -16890,8 +16960,6 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     draftVal,
     selectedTargets,
     composerMembers,
-    workflowMode,
-    maxRelayHops,
     selectedAutoChannels
   );
   const knowledgeCount =
@@ -16924,15 +16992,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           : "";
       return `
         <div class="target-category-group">
-          <button class="target-category-badge ${allCatSelected || isAutoActive ? "active" : ""}" data-group-target-cat="${escapeHtml(cat.id)}" title="${escapeHtml(cat.label)}" type="button">${renderCategoryIcon(state, cat)}</button>
+          <button class="target-category-badge ${allCatSelected || isAutoActive ? "active" : ""}" data-group-target-cat="${escapeHtml(cat.id)}" title="${escapeHtml(tBackend(cat.label))}" type="button">${renderCategoryIcon(state, cat)}</button>
           <div class="target-category-items">
             ${autoBtnHtml}
             ${cat.items
               .map((m) => {
                 const selectedIdx = selectedTargets.findIndex((t) => sameAccountKey(t, m.key));
                 const activeTarget = selectedIdx >= 0;
-                const orderPrefix = workflowMode === "review" && activeTarget ? `${selectedIdx + 1}·` : "";
-                return `<button class="group-target-chip ${activeTarget ? "active" : ""}" data-group-target-provider="${escapeHtml(m.key.providerId)}" data-group-target-uuid="${escapeHtml(m.key.uuid)}" type="button">${orderPrefix}@${escapeHtml(m.alias)}</button>`;
+                return `<button class="group-target-chip ${activeTarget ? "active" : ""}" data-group-target-provider="${escapeHtml(m.key.providerId)}" data-group-target-uuid="${escapeHtml(m.key.uuid)}" type="button">@${escapeHtml(m.alias)}</button>`;
               })
               .join("")}
           </div>
@@ -16955,7 +17022,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       <div class="group-header-main" data-wx-drag="1">
         <div class="group-header-title-row" data-wx-drag="1">
           ${renderDesktopPaneToggleGroup()}
-          <h2 class="group-chat-title">${escapeHtml(activeGroup.name)}</h2>
+          <h2 class="group-chat-title">${escapeHtml(tBackend(activeGroup.name))}</h2>
           <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
           ${desktopImBadgesHtml}
         </div>
@@ -16967,46 +17034,11 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     </div>
   `;
 
-  const commanderMember =
-    (activeGroup.commander &&
-      activeGroup.members.find((m) => sameAccountKey(m, activeGroup.commander!))) ??
-    activeGroup.members[0] ??
-    null;
-  const commanderMetas = activeGroup.members.map((m) => ({
-    member: m,
-    meta: resolveMemberMeta(state, m),
-  }));
-  const commanderLabelCounts = new Map<string, number>();
-  for (const { meta } of commanderMetas) {
-    const labelKey = `${meta.providerShort}::${meta.alias}`;
-    commanderLabelCounts.set(labelKey, (commanderLabelCounts.get(labelKey) ?? 0) + 1);
-  }
-  const commanderSelectHtml =
-    workflowMode === "commander" && activeGroup.members.length > 0
-      ? `<select id="group-commander-select" class="workflow-commander-select" title="${tHtml("指定群聊指挥官")}">
-          ${commanderMetas
-            .map(({ member: m, meta }) => {
-              const val = `${m.providerId}::${m.uuid}`;
-              const selected = commanderMember ? sameAccountKey(m, commanderMember) : false;
-              const labelKey = `${meta.providerShort}::${meta.alias}`;
-              const hasDuplicate = (commanderLabelCounts.get(labelKey) ?? 0) > 1;
-              const label = hasDuplicate
-                ? `[${meta.providerShort}] ${meta.alias} (${m.uuid.slice(0, 6)})`
-                : `[${meta.providerShort}] ${meta.alias}`;
-              return `<option value="${escapeHtml(val)}" ${selected ? "selected" : ""}>${tHtml("指挥官：{0}", escapeHtml(label))}</option>`;
-            })
-            .join("")}
-        </select>`
-      : "";
-
-  const harkWorkflowHint =
-    workflowMode === "commander" && commanderMember?.providerId === "hark"
-      ? t("提示：Hark 对多角色/指挥指令较敏感，偶发拒答；建议优先选 Muse / Cue / API 做指挥官，如遇拒答可点「新话题」或切换指挥官。")
-      : workflowMode === "a2a_relay" && activeGroup.members.some((m) => m.providerId === "hark")
-        ? t("提示：当前群含 Hark 成员，接力模式已自动跳过向 Hark 注入接力指令以避免拒答（Hark 仍可作为终点回复）。")
-        : "";
-  const harkWorkflowHintHtml = harkWorkflowHint
-    ? `<div class="workflow-hark-hint">${escapeHtml(harkWorkflowHint)}</div>`
+  const harkRelayHint = activeGroup.members.some((m) => m.providerId === "hark")
+    ? t("提示：当前群含 Hark 成员，接力模式已自动跳过向 Hark 注入接力指令以避免拒答（Hark 仍可作为终点回复）。")
+    : "";
+  const harkRelayHintHtml = harkRelayHint
+    ? `<div class="workflow-hark-hint">${escapeHtml(harkRelayHint)}</div>`
     : "";
 
   const mobileHeaderHtml = `
@@ -17014,7 +17046,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       <div class="wx-mob-group-top-row">
         <div class="wx-mob-group-left">
           <button id="mobile-group-back-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" title="${tHtml("返回消息列表")}">←</button>
-          <h2 class="group-chat-title wx-mob-group-title">${escapeHtml(activeGroup.name)}</h2>
+          <h2 class="group-chat-title wx-mob-group-title">${escapeHtml(tBackend(activeGroup.name))}</h2>
           <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
         </div>
         <div class="wx-mob-group-right">
@@ -17031,7 +17063,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               .map(
                 (cat) => `
                   <div class="member-category-group">
-                    <span class="member-category-badge" title="${escapeHtml(cat.label)}" aria-label="${escapeHtml(cat.label)}">${renderCategoryIcon(state, cat)}</span>
+                    <span class="member-category-badge" title="${escapeHtml(tBackend(cat.label))}" aria-label="${escapeHtml(tBackend(cat.label))}">${renderCategoryIcon(state, cat)}</span>
                     ${cat.items
                       .map((m) => {
                         const chipAttrs = m.isExternal
@@ -17040,8 +17072,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                         const chipTitle = m.isExternal
                           ? t("点击编辑「{0}」直连配置", escapeHtml(m.alias))
                           : m.hasBinding
-                            ? t("已绑定群专属会话 · 点击进入「{0}」({1}) 页面", escapeHtml(m.alias), escapeHtml(cat.label))
-                            : t("点击进入「{0}」({1}) 原生会话页", escapeHtml(m.alias), escapeHtml(cat.label));
+                            ? t("已绑定群专属会话 · 点击进入「{0}」({1}) 页面", escapeHtml(m.alias), escapeHtml(tBackend(cat.label)))
+                            : t("点击进入「{0}」({1}) 原生会话页", escapeHtml(m.alias), escapeHtml(tBackend(cat.label)));
                         return `
                           <button
                             class="group-member-chip ${m.isNeedsAuth ? "warn" : m.isBusy ? "busy" : m.loggedOut ? "offline" : m.warm ? "warm" : ""}"
@@ -17109,33 +17141,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             ? `
           <div class="wx-composer-toolbar">
             <div class="wx-toolbar-left">
-              <div class="workflow-mode-group compact">
-                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("接力")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
-              </div>
-              ${commanderSelectHtml}
-              ${
-                workflowMode === "a2a_relay" || workflowMode === "commander"
-                  ? `<div class="workflow-hops-group compact">
-                      <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${workflowMode === "commander" ? tHtml("2轮") : tHtml("2跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${workflowMode === "commander" ? tHtml("5轮") : tHtml("5跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 8 ? "active" : ""}" data-relay-hops="8" type="button">${workflowMode === "commander" ? tHtml("8轮") : tHtml("8跳")}</button>
-                      <input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" title="${tHtml("自定义上限 (1~15)")}" aria-label="${tHtml("接力上限")}" />
-                    </div>`
-                  : ""
-              }
-              ${
-                workflowMode === "a2a_relay"
-                  ? `<button class="wx-toolbar-chip ${allowRelayReturn ? "active" : ""}" data-toggle-relay-return="1" type="button" title="${tHtml("允许下游 @ 前序成员退回修改")}">${tHtml("允许退回")}</button>`
-                  : ""
-              }
+              <button class="wx-toolbar-chip ${allowRelayReturn ? "active" : ""}" data-toggle-relay-return="1" type="button" title="${tHtml("允许下游 @ 前序成员退回修改")}">${tHtml("允许退回")}</button>
               <span class="wx-toolbar-stop-wrap">${renderGroupStopButtonHtml(activeGroup)}</span>
               ${relayTemplateSelectHtml}
               <button id="wx-group-target-popover-btn" class="wx-toolbar-chip ${selectedTargets.length > 0 || selectedAutoChannels.length > 0 || groupTargetPopoverOpen ? "active" : ""}" type="button" title="${tHtml("指定接收成员（输入 @ 也可快捷点名）")}">@ ${escapeHtml(selectedTargetLabel)}</button>
               <button class="wx-toolbar-chip ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
             </div>
+            ${renderGroupKindChipsHtml(activeGroup)}
             <div class="wx-toolbar-right">
               ${
                 newTopicConfirmGroupId === activeGroup.id
@@ -17150,12 +17162,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               }
             </div>
           </div>
-          ${harkWorkflowHintHtml}
+          ${harkRelayHintHtml}
           ${
             groupTargetPopoverOpen
               ? `<div class="wx-target-popover">
                   <div class="wx-target-popover-head">
-                    <span>${escapeHtml(targetHint)}</span>
+                    <span>${escapeHtml(tBackend(targetHint))}</span>
                     <button id="wx-target-popover-close" class="wx-drawer-close" type="button">×</button>
                   </div>
                   <div class="group-target-chips grouped">
@@ -17168,33 +17180,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           `
             : `
         <div class="group-workflow-bar">
-          <div class="workflow-mode-group">
-            <span class="workflow-label">${tHtml("模式")}</span>
-            <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审流")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A接力")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
-          </div>
-          ${commanderSelectHtml}
-          ${workflowMode === "a2a_relay" || workflowMode === "commander" ? `
-            <div class="workflow-hops-group">
-              <span class="workflow-label">${workflowMode === "commander" ? tHtml("轮次上限") : tHtml("接力上限")}</span>
-              <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${workflowMode === "commander" ? tHtml("2轮") : tHtml("2跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${workflowMode === "commander" ? tHtml("5轮") : tHtml("5跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 8 ? "active" : ""}" data-relay-hops="8" type="button">${workflowMode === "commander" ? tHtml("8轮") : tHtml("8跳")}</button>
-              <input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" aria-label="${tHtml("接力上限")}" />
-            </div>
-          ` : ""}
-          ${
-            workflowMode === "a2a_relay"
-              ? `<button class="workflow-mode-btn ${allowRelayReturn ? "active" : ""}" data-toggle-relay-return="1" type="button">${tHtml("允许退回")}</button>`
-              : ""
-          }
+          <button class="workflow-mode-btn ${allowRelayReturn ? "active" : ""}" data-toggle-relay-return="1" type="button">${tHtml("允许退回")}</button>
           <span class="wx-toolbar-stop-wrap">${renderGroupStopButtonHtml(activeGroup)}</span>
           ${relayTemplateSelectHtml}
           <button class="workflow-mode-btn ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
         </div>
-        ${harkWorkflowHintHtml}
+        ${renderGroupKindChipsHtml(activeGroup)}
+        ${harkRelayHintHtml}
         <div class="group-target-chips grouped">
           <button class="group-target-chip ${selectedTargets.length === 0 && selectedAutoIds.length === 0 ? "active" : ""}" data-group-target="all" type="button">${tHtml("全体成员")}</button>
           ${targetCategories
@@ -17208,7 +17200,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   ? `<button
                       class="group-target-chip target-auto-chip ${isAutoActive ? "active" : ""}"
                       data-group-target-auto="${escapeHtml(cat.id)}"
-                      title="${tHtml("{0} 按剩余额度自动轮换选号（与该类具体 @ 互斥）", escapeHtml(cat.label))}"
+                      title="${tHtml("{0} 按剩余额度自动轮换选号（与该类具体 @ 互斥）", escapeHtml(tBackend(cat.label)))}"
                       type="button"
                     >${tHtml("自动")}</button>`
                   : "";
@@ -17217,8 +17209,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   <button
                     class="target-category-badge ${allCatSelected || isAutoActive ? "active" : ""}"
                     data-group-target-cat="${escapeHtml(cat.id)}"
-                    title="${tHtml("{0} · 点击全选或取消该类全部成员", escapeHtml(cat.label))}"
-                    aria-label="${escapeHtml(cat.label)}"
+                    title="${tHtml("{0} · 点击全选或取消该类全部成员", escapeHtml(tBackend(cat.label)))}"
+                    aria-label="${escapeHtml(tBackend(cat.label))}"
                     type="button"
                   >${renderCategoryIcon(state, cat)}</button>
                   <div class="target-category-items">
@@ -17229,17 +17221,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                           sameAccountKey(t, m.key)
                         );
                         const activeTarget = selectedIdx >= 0;
-                        const orderPrefix =
-                          workflowMode === "review" && activeTarget
-                            ? `${selectedIdx + 1}·`
-                            : "";
                         return `
                           <button
                             class="group-target-chip ${activeTarget ? "active" : ""}"
                             data-group-target-provider="${escapeHtml(m.key.providerId)}"
                             data-group-target-uuid="${escapeHtml(m.key.uuid)}"
                             type="button"
-                          >${orderPrefix}@${escapeHtml(m.alias)}</button>
+                          >@${escapeHtml(m.alias)}</button>
                         `;
                       })
                       .join("")}
@@ -17249,7 +17237,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             })
             .join("")}
         </div>
-        <div id="group-target-hint" class="group-composer-hint">${escapeHtml(targetHint)}</div>
+        <div id="group-target-hint" class="group-composer-hint">${escapeHtml(tBackend(targetHint))}</div>
         `
         }
         <div class="group-input-wrap">
@@ -18003,6 +17991,8 @@ function bindGroupMessageRegionEvents(
           autoChannels: null,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
           replyToId: msg.replyToId ?? null,
+          messageKind: msg.kind ?? null,
+          topicId: msg.topicId ?? null,
         });
       } catch (err) {
         if (snapshot) snapshot.notice = String(err);
@@ -20028,6 +20018,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           autoChannels: null,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
           replyToId: msg.replyToId ?? null,
+          messageKind: msg.kind ?? null,
+          topicId: msg.topicId ?? null,
         });
       } catch (err) {
         if (snapshot) snapshot.notice = String(err);
@@ -20156,67 +20148,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await callCommand("append_group_shared_context", {
       groupId: state.activeGroupId,
       snippet,
-    });
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-workflow-mode]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      if (modal.kind !== "none" || !state.activeGroupId) return;
-      const mode = btn.dataset.workflowMode as GroupWorkflowMode | undefined;
-      const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
-      if (!mode || !activeGroup || (activeGroup.workflowMode ?? "a2a_relay") === mode) return;
-      await callCommand("update_group_workflow", {
-        groupId: activeGroup.id,
-        workflowMode: mode,
-        maxRelayHops: activeGroup.maxRelayHops ?? 2,
-        commander: activeGroup.commander ?? null,
-      });
-    });
-  });
-
-  document.querySelector<HTMLSelectElement>("#group-commander-select")?.addEventListener("change", async (ev) => {
-    if (modal.kind !== "none" || !state.activeGroupId) return;
-    const raw = (ev.currentTarget as HTMLSelectElement).value;
-    const sep = raw.indexOf("::");
-    if (sep <= 0) return;
-    const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
-    if (!activeGroup) return;
-    await callCommand("update_group_workflow", {
-      groupId: activeGroup.id,
-      workflowMode: activeGroup.workflowMode ?? "commander",
-      maxRelayHops: activeGroup.maxRelayHops ?? 2,
-      commander: { providerId: raw.slice(0, sep) as ProviderId, uuid: raw.slice(sep + 2) },
-    });
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-relay-hops]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      if (modal.kind !== "none" || !state.activeGroupId) return;
-      const hops = Number(btn.dataset.relayHops ?? "2");
-      const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
-      if (!activeGroup || !Number.isFinite(hops) || (activeGroup.maxRelayHops ?? 2) === hops) {
-        return;
-      }
-      await callCommand("update_group_workflow", {
-        groupId: activeGroup.id,
-        workflowMode: activeGroup.workflowMode ?? "a2a_relay",
-        maxRelayHops: hops,
-        commander: activeGroup.commander ?? null,
-      });
-    });
-  });
-
-  document.querySelector<HTMLInputElement>("#group-max-hops-input")?.addEventListener("change", async (ev) => {
-    if (modal.kind !== "none" || !state.activeGroupId) return;
-    const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
-    if (!activeGroup) return;
-    const raw = Number((ev.currentTarget as HTMLInputElement).value);
-    const hops = Math.max(1, Math.min(15, Number.isFinite(raw) ? Math.round(raw) : (activeGroup.maxRelayHops ?? 2)));
-    await callCommand("update_group_workflow", {
-      groupId: activeGroup.id,
-      workflowMode: activeGroup.workflowMode ?? "a2a_relay",
-      maxRelayHops: hops,
-      commander: activeGroup.commander ?? null,
     });
   });
 
@@ -20575,6 +20506,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
         replyToId,
         templateId: groupSelectedTemplateIds[gid] || null,
+        messageKind: groupMessageKinds[gid] ?? null,
+        topicId: group?.activeTopicId ?? null,
       });
       if (ok) {
         forceChatScrollBottomKeys.add(`group:${gid}`);
@@ -20743,8 +20676,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       providerShort: memberProviderTag(m.providerId),
       categoryId: resolveMemberCategory(state, m).id,
     }));
-    const activeWorkflowMode: GroupWorkflowMode = activeGroup?.workflowMode ?? "a2a_relay";
-    const activeRelayHops = activeGroup?.maxRelayHops ?? 2;
     const composerCategories = activeGroup
       ? groupByMemberCategory(
           state,
@@ -20875,8 +20806,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupInputEl.value,
         validSelected,
         composerMembers,
-        activeWorkflowMode,
-        activeRelayHops,
         validAutoLabels
       );
     };
@@ -30202,7 +30131,7 @@ function renderImChannelsSettingsCard(
                     ? state.groupChats
                         .map(
                           (g) =>
-                            `<option value="${escapeHtml(g.id)}" ${ed.targetGroupId === g.id ? "selected" : ""}>${escapeHtml(g.name)}</option>`
+                            `<option value="${escapeHtml(g.id)}" ${ed.targetGroupId === g.id ? "selected" : ""}>${escapeHtml(tBackend(g.name))}</option>`
                         )
                         .join("")
                     : `<option value="">${tHtml("未发现可用群聊")}</option>`
