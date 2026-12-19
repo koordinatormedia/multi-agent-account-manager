@@ -3688,7 +3688,7 @@ impl SessionManager {
           break;
         };
         for (extra_key, extra_msg_id, extra_prompt, extra_hop_opt) in spawned_iter {
-          let mgr_extra = Arc::clone(self);
+          let mgr_extra = Arc::clone(&self);
           let app_extra = app.clone();
           let gid_extra = group_id.clone();
           let uid_extra = user_msg_id.clone();
