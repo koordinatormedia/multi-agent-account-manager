@@ -7832,13 +7832,36 @@ function rerenderPreservingScroll(): void {
 // frame dengan snapshot terbaru; rAF juga otomatis menunda saat jendela
 // tersembunyi, jadi tidak ada kerja sia-sia di latar belakang.
 let snapshotRenderRaf = 0;
+let snapshotRenderTimer = 0;
+let lastSnapshotRenderAt = 0;
+let pointerDownAt = 0;
+// Render penuh mengganti seluruh DOM. Bila itu terjadi di antara
+// pointerdown dan pointerup, elemen yang diklik hilang dan event
+// click tidak pernah terkirim — aplikasi terasa tidak bisa diklik.
+// Jadi render snapshot ditunda selama pointer ditekan, dan dibatasi
+// paling cepat sekali per 300ms agar ledakan event backend tidak
+// menyita main thread terus-menerus.
+window.addEventListener("pointerdown", () => { pointerDownAt = Date.now(); }, true);
+window.addEventListener("pointerup", () => { pointerDownAt = 0; }, true);
+window.addEventListener("pointercancel", () => { pointerDownAt = 0; }, true);
 function scheduleSnapshotRender(): void {
-  if (snapshotRenderRaf) return;
-  snapshotRenderRaf = requestAnimationFrame(() => {
-    snapshotRenderRaf = 0;
-    render();
-    restoreScrollPosition();
-  });
+  if (snapshotRenderRaf || snapshotRenderTimer) return;
+  const wait = Math.max(0, 300 - (Date.now() - lastSnapshotRenderAt));
+  const run = (): void => {
+    snapshotRenderTimer = 0;
+    if (pointerDownAt && Date.now() - pointerDownAt < 2000) {
+      snapshotRenderTimer = window.setTimeout(run, 120);
+      return;
+    }
+    snapshotRenderRaf = requestAnimationFrame(() => {
+      snapshotRenderRaf = 0;
+      lastSnapshotRenderAt = Date.now();
+      render();
+      restoreScrollPosition();
+    });
+  };
+  if (wait > 0) snapshotRenderTimer = window.setTimeout(run, wait);
+  else run();
 }
 
 function formatStorageBytes(bytes: number): string {
