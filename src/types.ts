@@ -335,6 +335,8 @@ export interface AppSettings {
   replySoundCustomName?: string | null;
   replySoundCustomDataUrl?: string | null;
   notifyOnlyWhenBackground?: boolean;
+  /** false/undefined = ruang saling chat hanya saat aplikasi terbuka (default); true = tetap jalan di latar belakang. */
+  groupRelayBackgroundEnabled?: boolean;
   aiNoteAccessEnabled?: boolean;
   relayProxy?: RelayProxyConfig;
   webdav?: WebDavConfig;

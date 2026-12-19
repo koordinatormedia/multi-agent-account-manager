@@ -16204,7 +16204,11 @@ body.wx-split-dragging {
 /* Menu bawah mobile: posisi awal tetap, tidak melayang/memanjang. */
 .wx-mobile .mobile-bottom-nav {
   bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
-  height: fit-content;
-  max-height: 76px;
+  height: auto;
+  max-height: 64px;
   align-items: center;
+  box-sizing: border-box;
+  /* safe-area sudah dihitung di bottom; padding bawah jangan dobel,
+     itu yang membuat kapsul memanjang kosong di bawah item. */
+  padding: 5px 6px !important;
 }

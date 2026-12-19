@@ -125,6 +125,34 @@ async function checkSharedTextInbox(): Promise<void> {
 
 // Kartu Pengaturan yang sedang terbuka (ala Remuse, bisa dilipat).
 const settingsOpenCards = new Set<string>(["tampilan"]);
+
+// Minta izin notifikasi saat aplikasi di depan. Mengembalikan true
+// bila granted; bila tidak, peringatan Indonesia ditampilkan di
+// Pengaturan (bila terbuka) agar kegagalan tidak diam-diam.
+let notificationPermissionRequestInFlight = false;
+async function requestNotificationPermissionUi(
+  target?: { notificationPermissionWarning?: string | null } | null
+): Promise<boolean> {
+  if (notificationPermissionRequestInFlight) return false;
+  notificationPermissionRequestInFlight = true;
+  try {
+    const granted = await invoke<boolean>("request_notification_permission");
+    if (target) {
+      target.notificationPermissionWarning = granted
+        ? null
+        : "Izin notifikasi belum diberikan. Izinkan notifikasi Remuse-pro di pengaturan sistem agar pemberitahuan pesan AI dan ruang saling chat di latar belakang bisa tampil.";
+    }
+    return Boolean(granted);
+  } catch {
+    if (target) {
+      target.notificationPermissionWarning =
+        "Izin notifikasi belum bisa diminta. Periksa izin notifikasi Remuse-pro di pengaturan sistem.";
+    }
+    return false;
+  } finally {
+    notificationPermissionRequestInFlight = false;
+  }
+}
 let settingsCardsInitFor: object | null = null;
 let settingsImportMessage = "";
 
@@ -701,6 +729,8 @@ type ModalMode =
       replySoundCustomDataUrl: string | null;
       clearReplySoundCustom: boolean;
       notifyOnlyWhenBackground: boolean;
+      groupRelayBackgroundEnabled: boolean;
+      notificationPermissionWarning?: string | null;
       bridgeEnabled: boolean;
       bridgePort: number;
       bridgeMaxSteps: number;
@@ -6185,15 +6215,15 @@ function renderDesktopDetailDrawer(
           }
           ${
             acc.providerId === "dot"
-              ? `<button id="dot-browser-login-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新授权登录")}</button>
+              ? `<button id="dot-browser-login-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>Login ulang ChatGPT di aplikasi</button>
                  <button id="dot-toggle-paste-btn" class="wx-drawer-btn" type="button">${tHtml("粘贴回调 / Token")}</button>
                  <button id="dot-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
               : ""
           }
           ${
             acc.providerId === "gemini"
-              ? `<button id="gemini-open-browser-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("在应用内打开登录")}</button>
-                 <button id="gemini-toggle-paste-btn" class="wx-drawer-btn" type="button">${tHtml("导入 / 更新 Cookie")}</button>
+              ? `<button id="gemini-open-browser-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>Buka login Gemini di aplikasi</button>
+                 <button id="gemini-toggle-paste-btn" class="wx-drawer-btn" type="button">Impor / perbarui cookie</button>
                  <button id="gemini-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
               : ""
           }
@@ -9378,6 +9408,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <input id="modal-notify-background-only-checkbox" class="setting-checkbox" type="checkbox" ${modal.notifyOnlyWhenBackground ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
         <div class="modal-hint">${tHtml("覆盖协议直聊与群聊 AI 回复，可随时关闭通知或声音；网页模式不触发。")}</div>
+        <div class="setting-field-head" style="margin-top:14px">
+          <span class="modal-desc">Ruang saling chat</span>
+        </div>
+        <label class="setting-row" for="modal-group-relay-foreground-radio">
+          <span class="setting-label">Hanya saat aplikasi terbuka</span>
+          <input id="modal-group-relay-foreground-radio" class="setting-checkbox" type="radio" name="group-relay-background" value="foreground" ${!modal.groupRelayBackgroundEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        <label class="setting-row" for="modal-group-relay-background-radio">
+          <span class="setting-label">Tetap jalan di latar belakang</span>
+          <input id="modal-group-relay-background-radio" class="setting-checkbox" type="radio" name="group-relay-background" value="background" ${modal.groupRelayBackgroundEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        <div class="modal-hint">Bila tetap jalan di latar belakang, saat grup saling chat (estafet AI) sedang berjalan akan tampil notifikasi tetap &quot;Remuse-pro · Ruang saling chat berjalan&quot; dan grup diteruskan walau aplikasi ditutup ke latar belakang. Notifikasi berhenti sendiri bila grup selesai atau pilihan dikembalikan ke hanya saat aplikasi terbuka.</div>
+        ${modal.notificationPermissionWarning ? `<div class="update-error-box" role="alert">${escapeHtml(modal.notificationPermissionWarning)}</div>` : ""}
       </div>
     `;
 
@@ -13164,9 +13207,15 @@ async function measureMonitorPing(): Promise<void> {
   monitorPing.status = "measuring";
   monitorPing.error = "";
   syncMonitorPingDom();
-  const samples: number[] = [];
+  let samples: number[] = [];
   let lastError = "";
-  for (let i = 0; i < 3; i += 1) {
+  try {
+    // Native dulu: fetch no-cors WebView Android gagal walau online.
+    samples = await invoke<number[]>("measure_muse_ping");
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err ?? "");
+  }
+  for (let i = 0; samples.length === 0 && i < 3; i += 1) {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = controller
       ? window.setTimeout(() => controller.abort(), 8000)
@@ -13775,7 +13824,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                 ${renderAppLogoSvg("me-profile-logo")}
                 <div class="me-profile-meta">
                   <div class="me-profile-name">Remuse-pro</div>
-                  <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊", state.accounts.length, state.groupChats.length)}</div>
+                  <div class="me-profile-sub">${tHtml("{0} akun · {1} grup", state.accounts.length, state.groupChats.length)}</div>
                 </div>
               </div>
             `;
@@ -14724,10 +14773,10 @@ function renderNativeDirectStageCard(
       ? `
         <div class="cue-token-box">
           <div class="cue-token-head">
-            <span>${tHtml("粘贴回调 URL / OpenAI Token")}</span>
+            <span>Tempel URL callback / Token OpenAI</span>
             <button id="dot-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>
           </div>
-          <textarea id="dot-callback-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="${tHtml("粘贴 http://localhost:1455/auth/callback?code=... 或 Access Token")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(dotCallbackDraft)}</textarea>
+          <textarea id="dot-callback-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="Tempel http://localhost:1455/auth/callback?code=... atau Access Token" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(dotCallbackDraft)}</textarea>
           <div class="cue-token-actions">
             <button id="dot-complete-callback-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并写入")}</button>
           </div>
@@ -14740,10 +14789,10 @@ function renderNativeDirectStageCard(
       ? `
         <div class="cue-token-box">
           <div class="cue-token-head">
-            <span>${tHtml("导入 / 更新 Gemini Cookie")}</span>
+            <span>Impor / perbarui cookie Gemini</span>
             <button id="gemini-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>
           </div>
-          <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴包含 __Secure-1PSID / __Secure-1PSIDTS 的 Cookie（Header / Netscape / JSON）")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
+          <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="Tempel Cookie berisi __Secure-1PSID / __Secure-1PSIDTS (Header / Netscape / JSON)" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
           <div class="cue-token-actions">
             <button id="gemini-import-cookie-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并更新")}</button>
           </div>
@@ -14948,32 +14997,14 @@ function renderNativeDirectStageCard(
   }
 
   if (isGemini) {
-    const isWaiting = state.geminiBrowserWaitingUuid === acc.uuid;
     const isMobile = isMobilePlatform(state.platform);
-    const geminiManualBoxHtml =
-      geminiShowCookiePaste || isMobile
-        ? `
-          <div class="cue-token-box">
-            <div class="cue-token-head">
-              <span>${tHtml("导入 Cookie（需含 __Secure-1PSID / __Secure-1PSIDTS）")}</span>
-              ${!isMobile ? `<button id="gemini-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>` : ""}
-            </div>
-            <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie 请求头（__Secure-1PSID=...; __Secure-1PSIDTS=...）、Netscape cookies.txt 或 JSON 数组...")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
-            <div class="cue-stage-actions">
-              <button id="gemini-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("导入 Cookie 并验证")}</button>
-              ${isMobile ? `<button id="gemini-open-browser-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("在应用内打开 Gemini 登录")}</button>` : ""}
-            </div>
-          </div>
-        `
-        : "";
+    // Login Gemini selalu di dalam aplikasi: WebView akun (mobile)
+    // atau impor cookie pada dialog ini. Tidak ada tombol/jalur ke
+    // browser eksternal.
     return `
       <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-gemini-uuid="${escapeHtml(acc.uuid)}">
-        ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("Gemini · 原生协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
-        ${
-          isWaiting
-            ? `<div class="stage-logo-orbit"><span class="stage-orbit-ring"></span>${avatarHtml}</div>`
-            : avatarHtml
-        }
+        ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">Gemini · Akun protokol native</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="Tutup">✕</button></div>` : ""}
+        ${avatarHtml}
         <div class="cue-stage-heading">
           <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
           ${authBadge}
@@ -14981,49 +15012,40 @@ function renderNativeDirectStageCard(
         <div class="placeholder-desc">
           ${
             isMobile
-              ? t("为防止内置 WebView 触发 Google 风控封号，Gemini 采用纯原生协议直连。请在系统浏览器登录 gemini.google.com 后导入 Cookie 接入，建议固定代理线路使用。")
-              : isWaiting
-                ? t("已在系统默认浏览器打开 Google 账号选择页，选择已登录账号进入 Gemini 后将自动回填 Cookie。")
-                : t("为防止内置 WebView 触发 Google 风控封号，Gemini 采用纯原生协议直连。点击下方按钮将在系统默认浏览器打开 Google 账号选择页，可直接选择已登录账号并自动回填 Cookie。")
+              ? "Masuk ke Gemini di dalam aplikasi lewat tombol di bawah, atau impor cookie pada kotak ini. Setelah masuk, kembali ke halaman ini dan cookie sesi akun akan dipakai protokol native. Disarankan memakai jalur proksi tetap."
+              : "Di desktop, masuk lewat impor cookie pada kotak ini (di dalam aplikasi). Gemini tidak dibuka di browser eksternal dari aplikasi ini."
           }
         </div>
-        ${isWaiting ? `<div class="progress-track"><div class="progress-bar"></div></div>` : ""}
         <div class="cue-meta-rows">
-          ${effectiveProxy ? `<div class="modal-hint">${tHtml("协议代理：")}<code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
+          ${effectiveProxy ? `<div class="modal-hint">Proksi protokol: <code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
         </div>
         ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
-        ${
-          !isMobile
-            ? `
-              <div class="cue-stage-actions">
-                ${
-                  isWaiting
-                    ? `<button id="gemini-start-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新打开登录页")}</button>
-                       <button id="gemini-cancel-browser-login-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("取消等待")}</button>`
-                    : `<button id="gemini-start-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("正在启动登录浏览器...") : t("在外部浏览器登录 Gemini")}</button>
-                       <button id="gemini-toggle-paste-btn" class="btn" type="button">${tHtml("手动粘贴 Cookie")}</button>`
-                }
-              </div>
-              ${isWaiting && !geminiShowCookiePaste ? `<div class="cue-stage-actions"><button id="gemini-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("无法自动吸取？手动粘贴 Cookie")}</button></div>` : ""}
-            `
-            : ""
-        }
-        ${geminiManualBoxHtml}
-        <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button></div>
+        <div class="cue-token-box">
+          <div class="cue-token-head">
+            <span>Impor cookie (harus berisi __Secure-1PSID / __Secure-1PSIDTS)</span>
+          </div>
+          <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="Tempel header Cookie (__Secure-1PSID=...; __Secure-1PSIDTS=...), Netscape cookies.txt, atau array JSON..." ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
+          <div class="cue-stage-actions">
+            <button id="gemini-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "Memverifikasi..." : "Impor cookie dan verifikasi"}</button>
+            ${isMobile ? `<button id="gemini-open-browser-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>Buka login Gemini di aplikasi</button>` : ""}
+          </div>
+        </div>
+        <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">Hapus akun ini</button></div>
       </div>
     `;
   }
 
   if (isDot) {
     const isWaiting = state.dotBrowserWaitingUuid === acc.uuid;
+    const isMobile = isMobilePlatform(state.platform);
+    // OAuth ChatGPT di dalam aplikasi (WebView akun di mobile).
+    // Jujur: OpenAI/Google bisa menolak login di WebView; kotak
+    // tempel callback/token di bawah adalah jalur utama cadangan,
+    // tetap di dalam aplikasi. Tidak ada browser sistem/Custom Tab.
     return `
       <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-dot-uuid="${escapeHtml(acc.uuid)}">
-        ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("ChatGPT · Dot 协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
-        ${
-          isWaiting
-            ? `<div class="stage-logo-orbit"><span class="stage-orbit-ring"></span>${avatarHtml}</div>`
-            : avatarHtml
-        }
+        ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">ChatGPT · Akun protokol Dot</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="Tutup">✕</button></div>` : ""}
+        ${isWaiting ? `<div class="stage-logo-orbit"><span class="stage-orbit-ring"></span>${avatarHtml}</div>` : avatarHtml}
         <div class="cue-stage-heading">
           <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
           ${authBadge}
@@ -15031,29 +15053,37 @@ function renderNativeDirectStageCard(
         <div class="placeholder-desc">
           ${
             isWaiting
-              ? t("请在打开的系统浏览器中完成 OpenAI / ChatGPT 登录授权；完成后将自动回调 localhost:1455 并接入 Dot 原生协议。")
-              : t("OpenAI 已禁止内嵌 WebView 登录；点击下方按钮将在系统浏览器完成官方 OAuth 授权并自动回传凭据（支持多号无痕登录与代理线路）。")
+              ? "Selesaikan login OpenAI / ChatGPT pada halaman di dalam aplikasi. Setelah selesai, aplikasi menerima callback secara otomatis."
+              : isMobile
+                ? "Masuk ke ChatGPT di dalam aplikasi lewat tombol di bawah. Bila OpenAI menolak login di WebView, gunakan kotak tempel token/callback di bawah sebagai jalur utama."
+                : "Di desktop, jalur utama adalah menempel Access Token atau URL callback pada kotak di bawah (di dalam aplikasi). ChatGPT tidak dibuka di browser sistem dari aplikasi ini."
           }
         </div>
         ${isWaiting ? `<div class="progress-track"><div class="progress-bar"></div></div>` : ""}
         <div class="cue-meta-rows">
-          ${effectiveProxy ? `<div class="modal-hint">${tHtml("协议代理：")}<code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
+          ${effectiveProxy ? `<div class="modal-hint">Proksi protokol: <code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
         </div>
         ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
         <div class="cue-stage-actions">
           ${
             isWaiting
-              ? `<button id="dot-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新打开浏览器")}</button>
-                 ${state.dotOauthAuthorizeUrl ? `<button id="dot-copy-oauth-url-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("复制授权链接（无痕多号）")}</button>` : ""}
-                 <button id="dot-cancel-waiting-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("取消等待")}</button>`
-              : `<button id="dot-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("正在发起授权...") : t("打开系统浏览器授权登录")}</button>
-                 <button id="dot-toggle-paste-btn" class="btn" type="button">${tHtml("手动粘贴回调 / Token")}</button>`
+              ? `<button id="dot-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>Buka lagi login di aplikasi</button>
+                 <button id="dot-cancel-waiting-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>Batalkan penantian</button>`
+              : isMobile
+                ? `<button id="dot-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "Menyiapkan login..." : "Buka login ChatGPT di aplikasi"}</button>`
+                : ""
           }
-          ${canSwitchWebView ? `<button class="btn" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="1" type="button">${tHtml("切换网页隔离模式")}</button>` : ""}
         </div>
-        ${isWaiting && !dotShowManualPaste ? `<div class="cue-stage-actions"><button id="dot-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("浏览器未自动跳回？手动粘贴回调链接 / Token")}</button></div>` : ""}
-        ${dotPasteSection}
-        <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button></div>
+        <div class="cue-token-box">
+          <div class="cue-token-head">
+            <span>Tempel URL callback / Access Token OpenAI</span>
+          </div>
+          <textarea id="dot-callback-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="Tempel http://localhost:1455/auth/callback?code=... atau Access Token" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(dotCallbackDraft)}</textarea>
+          <div class="cue-token-actions">
+            <button id="dot-complete-callback-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "Memverifikasi..." : "Verifikasi dan simpan"}</button>
+          </div>
+        </div>
+        <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">Hapus akun ini</button></div>
       </div>
     `;
   }
@@ -15942,7 +15972,7 @@ function formatComposerHintText(
   draft: string,
   selectedTargets: AccountKey[],
   members: Array<{ key: AccountKey; alias: string; categoryId: string }>,
-  workflowMode: GroupWorkflowMode = "parallel",
+  workflowMode: GroupWorkflowMode = "a2a_relay",
   maxRelayHops = 2,
   selectedAutoChannels: Array<{ id: string; label: string }> = []
 ): string {
@@ -15957,7 +15987,17 @@ function formatComposerHintText(
           : "";
   if (inline.hasMention) {
     if (inline.isAll) {
+      if (workflowMode === "a2a_relay") {
+        return t("检测到 @全体成员：轮流模式下仍一位一位轮流回复{0}", modeSuffix);
+      }
       return t("检测到 @全体成员：将按排队限流向全员转发{0}", modeSuffix);
+    }
+    if (workflowMode === "a2a_relay") {
+      return t(
+        "检测到正文 @{0}：由其先答，随后继续轮流{1}",
+        inline.labels[0] ?? "",
+        modeSuffix
+      );
     }
     const inlineCats = new Set(
       inline.targets
@@ -15996,6 +16036,9 @@ function formatComposerHintText(
     if (workflowMode === "review" && parts.length >= 2) {
       return t("评审流顺序：{0}", formatReviewStageChain(parts));
     }
+    if (workflowMode === "a2a_relay") {
+      return t("由 {0} 先答，随后继续轮流{1}", parts[0] ?? "", modeSuffix);
+    }
     return t("仅向 {0} 发送{1}", parts.join("、"), modeSuffix);
   }
   if (workflowMode === "commander") {
@@ -16005,7 +16048,7 @@ function formatComposerHintText(
     return t("评审流模式：按成员顺序串行执行（初稿 → 交叉评审 → 综合定稿）；按顺序点选上方成员或在正文按顺序 @ 可自定义先后顺序");
   }
   if (workflowMode === "a2a_relay") {
-    return t("A2A 接力模式：成员回复正文包含 @成员 将自动触发下一跳（上限 {0} 跳）", maxRelayHops);
+    return t("轮流群聊模式：无 @ 时从第一位成员开始轮流回复，读完前面的回复后自动轮到下一位（最多 {0} 位）；@ 仅指定一位先答", maxRelayHops);
   }
   return t("向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）");
 }
@@ -16532,7 +16575,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     `;
   }
 
-  const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "parallel";
+  const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "a2a_relay";
   const maxRelayHops = activeGroup.maxRelayHops ?? 2;
   const allowRelayReturn = activeGroup.allowRelayReturn !== false;
   const relayTemplates = activeGroup.relayTemplates ?? [];
@@ -19925,7 +19968,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.kind !== "none" || !state.activeGroupId) return;
       const mode = btn.dataset.workflowMode as GroupWorkflowMode | undefined;
       const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
-      if (!mode || !activeGroup || (activeGroup.workflowMode ?? "parallel") === mode) return;
+      if (!mode || !activeGroup || (activeGroup.workflowMode ?? "a2a_relay") === mode) return;
       await callCommand("update_group_workflow", {
         groupId: activeGroup.id,
         workflowMode: mode,
@@ -20018,7 +20061,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const current = activeGroup.crossMemberContext !== false;
       await callCommand("update_group_workflow", {
         groupId: activeGroup.id,
-        workflowMode: activeGroup.workflowMode ?? "parallel",
+        workflowMode: activeGroup.workflowMode ?? "a2a_relay",
         maxRelayHops: activeGroup.maxRelayHops ?? 2,
         commander: activeGroup.commander ?? null,
         crossMemberContext: !current,
@@ -20504,7 +20547,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       providerShort: memberProviderTag(m.providerId),
       categoryId: resolveMemberCategory(state, m).id,
     }));
-    const activeWorkflowMode: GroupWorkflowMode = activeGroup?.workflowMode ?? "parallel";
+    const activeWorkflowMode: GroupWorkflowMode = activeGroup?.workflowMode ?? "a2a_relay";
     const activeRelayHops = activeGroup?.maxRelayHops ?? 2;
     const composerCategories = activeGroup
       ? groupByMemberCategory(
@@ -20863,6 +20906,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       replySoundCustomDataUrl: state.settings.replySoundCustomDataUrl ?? null,
       clearReplySoundCustom: false,
       notifyOnlyWhenBackground: Boolean(state.settings.notifyOnlyWhenBackground),
+      groupRelayBackgroundEnabled: Boolean(state.settings.groupRelayBackgroundEnabled),
+      notificationPermissionWarning: null,
       bridgeEnabled: Boolean(bridgeCfg?.enabled),
       bridgePort: bridgeCfg?.port && bridgeCfg.port >= 1024 ? bridgeCfg.port : 17865,
       bridgeMaxSteps: bridgeCfg?.maxAgentSteps && bridgeCfg.maxAgentSteps >= 1 ? bridgeCfg.maxAgentSteps : 12,
@@ -20884,6 +20929,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     await setModal(openingModal);
     void refreshAppPinStatus();
+    if (initialTab === "notifications") {
+      void requestNotificationPermissionUi(openingModal).then(() => {
+        if (modal === openingModal) rerenderPreservingScroll();
+      });
+    }
     if (!isMobilePlatform(state.platform)) {
       invoke<BrowserBridgeStatus>("get_browser_bridge_status")
         .then((st) => {
@@ -20922,6 +20972,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         settingsOpenCards.delete(cardId);
       } else {
         settingsOpenCards.add(cardId);
+        if (cardId === "notifikasi" && modal.kind === "settings") {
+          const currentModal = modal;
+          void requestNotificationPermissionUi(currentModal).then(() => {
+            if (modal === currentModal) rerenderPreservingScroll();
+          });
+        }
       }
       rerenderPreservingScroll();
     });
@@ -20932,6 +20988,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const cardId = btn.dataset.settingsCardLink;
       if (!cardId) return;
       settingsOpenCards.add(cardId);
+      if (cardId === "notifikasi" && modal.kind === "settings") {
+        const currentModal = modal;
+        void requestNotificationPermissionUi(currentModal).then(() => {
+          if (modal === currentModal) rerenderPreservingScroll();
+        });
+      }
       rerenderPreservingScroll();
       document
         .querySelector<HTMLElement>(`[data-settings-card="${cardId}"]`)
@@ -21035,6 +21097,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         replySoundPreset: modal.replySoundPreset,
         replySoundVolume: modal.replySoundVolume,
         notifyOnlyWhenBackground: modal.notifyOnlyWhenBackground,
+        groupRelayBackgroundEnabled: modal.groupRelayBackgroundEnabled,
         silentSyncIntervalMins: modal.silentSyncIntervalMins,
         autoApprove: modal.autoApprove,
         telemetryEnabled: modal.telemetryEnabled,
@@ -21175,6 +21238,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       draftNum("replySoundVolume", 10, 100, (v) => (cur.replySoundVolume = v));
       draftBool("notifyOnlyWhenBackground", (v) => (cur.notifyOnlyWhenBackground = v));
+      draftBool("groupRelayBackgroundEnabled", (v) => (cur.groupRelayBackgroundEnabled = v));
       draftNum("silentSyncIntervalMins", 0, 120, (v) => (cur.silentSyncIntervalMins = v));
       draftBool("autoApprove", (v) => (cur.autoApprove = v));
       draftBool("telemetryEnabled", (v) => (cur.telemetryEnabled = v));
@@ -23959,21 +24023,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-    document.querySelector("#dot-copy-oauth-url-btn")?.addEventListener("click", async () => {
-      const url = snapshot?.dotOauthAuthorizeUrl;
-      if (!url) return;
-      try {
-        await navigator.clipboard.writeText(url);
-        if (snapshot) {
-          snapshot = { ...snapshot, notice: t("已复制 OpenAI 授权链接，可粘贴到无痕窗口登录") };
-          rerenderPreservingScroll();
-        }
-      } catch (err) {
-        cueStageError = String(err);
-        rerenderPreservingScroll();
-      }
-    });
-
     document.querySelector("#dot-toggle-paste-btn")?.addEventListener("click", () => {
       dotShowManualPaste = !dotShowManualPaste;
       cueStageError = "";
@@ -24013,25 +24062,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-    document.querySelector("#gemini-start-browser-login-btn")?.addEventListener("click", () => {
-      void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("start_gemini_browser_login", {
-          uuid: activeCueUuid,
-        });
-      });
-    });
-
-    document.querySelector("#gemini-cancel-browser-login-btn")?.addEventListener("click", () => {
-      void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("cancel_gemini_browser_login", {
-          uuid: activeCueUuid,
-        });
-      });
-    });
-
     document.querySelector("#gemini-open-browser-btn")?.addEventListener("click", () => {
-      // Remuse-pro: buka akun di WebView dalam aplikasi, bukan browser eksternal.
-      void callCommand("switch_account", { providerId: "gemini", uuid: activeCueUuid });
+      // Login Gemini di WebView akun dalam aplikasi; cookie sesi
+      // dipanen protokol saat halaman ditutup.
+      void runCueStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("open_gemini_login_in_app", {
+          uuid: activeCueUuid,
+        });
+      });
     });
 
     document.querySelector("#gemini-toggle-paste-btn")?.addEventListener("click", () => {
@@ -25415,6 +25453,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.notifyOnlyWhenBackground = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelectorAll<HTMLInputElement>('input[name="group-relay-background"]').forEach((radio) => {
+    radio.addEventListener("change", async () => {
+      if (modal.kind !== "settings" || !radio.checked) return;
+      const currentModal = modal;
+      currentModal.groupRelayBackgroundEnabled = radio.value === "background";
+      if (currentModal.groupRelayBackgroundEnabled) {
+        // Aplikasi sedang di depan: momen yang sah meminta izin.
+        await requestNotificationPermissionUi(currentModal);
+        if (modal === currentModal) rerenderPreservingScroll();
+      } else {
+        currentModal.notificationPermissionWarning = null;
+      }
+    });
+  });
   document.querySelector("#modal-test-notify-btn")?.addEventListener("click", async () => {
     const currentModal = modal;
     if (currentModal.kind !== "settings" || currentModal.saving) return;
@@ -25428,6 +25480,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     }
     try {
+      if (currentModal.replyNotificationEnabled) {
+        const granted = await requestNotificationPermissionUi(currentModal);
+        if (!granted && modal === currentModal) {
+          currentModal.error =
+            currentModal.notificationPermissionWarning ??
+            "Izin notifikasi belum diberikan.";
+          render();
+          return;
+        }
+      }
       await invoke("test_reply_notification", {
         enablePopup: currentModal.replyNotificationEnabled,
         enableSound: false,
@@ -27591,6 +27653,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             : currentModal.replySoundCustomDataUrl,
           clearReplySoundCustom: currentModal.clearReplySoundCustom,
           notifyOnlyWhenBackground: currentModal.notifyOnlyWhenBackground,
+          groupRelayBackgroundEnabled: currentModal.groupRelayBackgroundEnabled,
           downloadDirectory: !isMobilePlatform(state.platform) &&
             currentModal.downloadDirectory !== (snapshot?.settings.downloadDirectory ?? "")
             ? currentModal.downloadDirectory
@@ -28950,7 +29013,7 @@ async function bootstrap(): Promise<void> {
         nextGroup &&
         prevGroup.name === nextGroup.name &&
         prevGroup.members.length === nextGroup.members.length &&
-        (prevGroup.workflowMode ?? "parallel") === (nextGroup.workflowMode ?? "parallel") &&
+        (prevGroup.workflowMode ?? "a2a_relay") === (nextGroup.workflowMode ?? "a2a_relay") &&
         (prevGroup.maxRelayHops ?? 2) === (nextGroup.maxRelayHops ?? 2) &&
         (prevGroup.crossMemberContext !== false) === (nextGroup.crossMemberContext !== false);
       const msgContainer = nextGroup
@@ -29157,6 +29220,21 @@ async function bootstrap(): Promise<void> {
       "listen:ai-reply-notify"
     ),
     withBootTimeout(
+      listen<{ message?: string }>("notification-permission-denied", (event) => {
+        const message =
+          event.payload?.message ||
+          "Izin notifikasi belum diberikan, jadi pemberitahuan pesan AI tidak bisa tampil. Izinkan notifikasi Remuse-pro di pengaturan sistem.";
+        if (modal.kind === "settings") {
+          modal.notificationPermissionWarning = message;
+          rerenderPreservingScroll();
+        } else {
+          showInlineNotice(message);
+        }
+      }),
+      3000,
+      "listen:notification-permission-denied"
+    ),
+    withBootTimeout(
       listen<DesktopControlProgressPayload>("desktop-control-progress", (event) => {
     const evt = event.payload;
     desktopControlProgress = evt.active ? evt : null;
@@ -29231,6 +29309,24 @@ async function bootstrap(): Promise<void> {
     const href = anchor.getAttribute("href") ?? "";
     if (/^https?:\/\//i.test(href)) {
       ev.preventDefault();
+      // Gemini/ChatGPT tidak dibuka di browser eksternal.
+      try {
+        const host = new URL(href).hostname.toLowerCase();
+        if (
+          host === "gemini.google.com" ||
+          host.endsWith(".gemini.google.com") ||
+          host === "chatgpt.com" ||
+          host.endsWith(".chatgpt.com") ||
+          host === "auth.openai.com"
+        ) {
+          showInlineNotice(
+            "Gemini/ChatGPT dibuka di dalam aplikasi, bukan browser eksternal. Pilih akunnya di daftar akun."
+          );
+          return;
+        }
+      } catch {
+        // URL tidak valid: biarkan jalur lama menolaknya.
+      }
       void invoke("open_external_url", { url: href });
     }
   });

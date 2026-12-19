@@ -988,6 +988,21 @@ pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), Str
   if parsed.scheme() != "https" {
     return Err("仅支持打开 HTTPS 链接".to_string());
   }
+  // Gemini/ChatGPT tidak pernah dibuka di browser eksternal dari
+  // aplikasi ini; login/impor cookie di dalam aplikasi.
+  if let Some(host) = parsed.host_str() {
+    let host = host.to_ascii_lowercase();
+    if host == "gemini.google.com"
+      || host.ends_with(".gemini.google.com")
+      || host == "chatgpt.com"
+      || host.ends_with(".chatgpt.com")
+      || host == "auth.openai.com"
+    {
+      return Err(
+        "Gemini/ChatGPT dibuka di dalam aplikasi, bukan browser eksternal.".to_string(),
+      );
+    }
+  }
 
   #[cfg(desktop)]
   {

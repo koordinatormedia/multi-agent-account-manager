@@ -160,6 +160,8 @@ impl SessionManager {
       "小豆"
     } else if provider_id.is_dot() {
       "Dot"
+    } else if provider_id.is_gemini() {
+      "Gemini"
     } else if provider_id.is_api() {
       "API"
     } else if provider_id.is_cli() {
@@ -512,6 +514,10 @@ impl SessionManager {
     let (snap, final_name) = {
       let mut locked = self.inner.lock().await;
       let valid_members = Self::normalize_group_members(&locked, members, None)?;
+      // Batas giliran awal = jumlah anggota agar semua kebagian sekali;
+      // pengguna bisa menurunkannya lewat pemilih batas giliran di UI.
+      let default_turn_cap =
+        valid_members.len().clamp(1, MAX_GROUP_RELAY_HOPS as usize) as u8;
       let record = GroupChatRecord {
         id: Uuid::new_v4().hyphenated().to_string(),
         name: clean_name.to_string(),
@@ -521,8 +527,8 @@ impl SessionManager {
         shared_context: String::new(),
         shared_skills: Vec::new(),
         member_roles: Vec::new(),
-        workflow_mode: GroupWorkflowMode::Parallel,
-        max_relay_hops: 2,
+        workflow_mode: GroupWorkflowMode::A2aRelay,
+        max_relay_hops: default_turn_cap,
         commander: None,
         thread_bindings: Vec::new(),
         cross_member_context: true,
@@ -1897,7 +1903,7 @@ impl SessionManager {
         } else {
           (effective_target_members, auto_channels)
         };
-        let target_accounts = Self::resolve_group_dispatch_targets_locked(
+        let mut target_accounts = Self::resolve_group_dispatch_targets_locked(
           &mut locked,
           &group_id,
           &trimmed,
@@ -1917,6 +1923,13 @@ impl SessionManager {
         } else {
           locked.store.group_chats[g_idx].workflow_mode
         };
+        if workflow_mode == GroupWorkflowMode::A2aRelay {
+          // Ruang saling chat anti-rebut: @mention/target eksplisit hanya
+          // menentukan siapa yang menjawab lebih dulu, tetap satu target.
+          // Tanpa target eksplisit resolve di atas sudah memilih anggota
+          // pertama; anggota lain menyusul bergiliran sesudah balasan.
+          target_accounts.truncate(1);
+        }
         let valid_reply_to_id = reply_to_id
           .as_deref()
           .map(str::trim)
@@ -2128,17 +2141,17 @@ impl SessionManager {
           });
         }
         GroupWorkflowMode::A2aRelay => {
-          for (order_idx, member_key, msg_id, _, _) in dispatch_jobs {
+          // Satu target awal saja; run_group_a2a_chain melanjutkan giliran
+          // ke anggota berikutnya satu per satu sesudah tiap balasan.
+          if let Some((_, member_key, msg_id, _, _)) =
+            dispatch_jobs.into_iter().next()
+          {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
             let raw_content = effective_raw_content.clone();
             tauri::async_runtime::spawn(async move {
-              if order_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 150))
-                  .await;
-              }
               mgr
                 .run_group_a2a_chain(
                   app_handle,
@@ -4307,8 +4320,19 @@ impl SessionManager {
       .clamp(1, MAX_GROUP_RELAY_HOPS)
       .max(tpl_min_hops)
       .min(MAX_GROUP_RELAY_HOPS);
+    // Tanpa template, max_relay_hops adalah batas jumlah giliran dalam
+    // satu putaran (bukan jumlah lompatan sesudah penjawab pertama).
+    let turn_cap = group
+      .members
+      .len()
+      .min(effective_max_hops as usize)
+      .max(1);
     let is_a2a_active = (group.workflow_mode == GroupWorkflowMode::A2aRelay || is_a2a_task)
-      && hop_depth < effective_max_hops;
+      && if tpl_min_hops > 0 {
+        hop_depth < effective_max_hops
+      } else {
+        (hop_depth as usize) + 1 < turn_cap
+      };
     let is_commander_stage =
       group.workflow_mode == GroupWorkflowMode::Commander && stage_clean.is_some();
 
@@ -4412,10 +4436,19 @@ impl SessionManager {
         .collect::<Vec<_>>()
         .join("、");
       if !other_names.is_empty() {
-        let instruction = format!(
-          "如需接力或退回修改给其他成员，请在回答末尾原样附上完整 @标记（可选：{other_names}，同名成员需保留括号后缀）；若完成或交接且有产出文件/截图/链接，请另起一行标注 `交付物: 路径或链接`；重要：若仅为确认收到、等待结果或无新产出/新动作，严禁 @ 对方，也不要写「请回复@我」。"
-        );
-        user_sections.push(if is_hark { instruction } else { format!("[接力标记说明]\n{instruction}") });
+        if tpl_min_hops == 0 && group.workflow_mode == GroupWorkflowMode::A2aRelay {
+          // Ruang saling chat bergiliran: giliran lanjut otomatis, @ hanya
+          // untuk menentukan satu anggota yang menjawab berikutnya.
+          let instruction = format!(
+            "Ini ruang saling chat bergiliran dan sekarang giliranmu menjawab. Sesudah kamu selesai, giliran lanjut otomatis ke anggota berikutnya yang belum kebagian dalam putaran ini, jadi tidak perlu memanggil anggota lain. Bila memang ingin anggota tertentu yang menjawab berikutnya, sebut satu saja di akhir jawaban dengan @「Nama」 persis seperti pilihan berikut: {other_names}. Jawab dalam bahasa Indonesia kecuali pengguna meminta bahasa lain. Bila ada berkas, tangkapan layar, atau tautan hasil, tulis di baris tersendiri dengan format `交付物: jalur atau tautan`."
+          );
+          user_sections.push(format!("[Giliran ruang saling chat]\n{instruction}"));
+        } else {
+          let instruction = format!(
+            "如需接力或退回修改给其他成员，请在回答末尾原样附上完整 @标记（可选：{other_names}，同名成员需保留括号后缀）；若完成或交接且有产出文件/截图/链接，请另起一行标注 `交付物: 路径或链接`；重要：若仅为确认收到、等待结果或无新产出/新动作，严禁 @ 对方，也不要写「请回复@我」。"
+          );
+          user_sections.push(if is_hark { instruction } else { format!("[接力标记说明]\n{instruction}") });
+        }
       }
     }
 

@@ -2953,6 +2953,7 @@ impl SessionManager {
     reply_sound_custom_data_url: Option<String>,
     clear_reply_sound_custom: Option<bool>,
     notify_only_when_background: Option<bool>,
+    group_relay_background_enabled: Option<bool>,
     download_directory: Option<String>,
     translation_engine: Option<String>,
     translation_target_lang: Option<String>,
@@ -3071,6 +3072,8 @@ impl SessionManager {
       };
       let next_notify_bg_only =
         notify_only_when_background.unwrap_or(previous.notify_only_when_background);
+      let next_group_relay_background = group_relay_background_enabled
+        .unwrap_or(previous.group_relay_background_enabled);
       if let Some(eng) = translation_engine
         .as_deref()
         .map(str::trim)
@@ -3117,6 +3120,7 @@ impl SessionManager {
       locked.store.settings.reply_sound_custom_name = next_custom_name;
       locked.store.settings.reply_sound_custom_data_url = next_custom_data;
       locked.store.settings.notify_only_when_background = next_notify_bg_only;
+      locked.store.settings.group_relay_background_enabled = next_group_relay_background;
       #[cfg(desktop)]
       if let Some(directory) = download_directory {
         locked.store.settings.download_directory = directory;
@@ -3222,16 +3226,24 @@ impl SessionManager {
       let _ = (warm_labels, suspended_labels, should_trigger_prewarm);
     }
 
-    if snap.settings.reply_notification_enabled {
+    // Pilihan latar belakang baru disimpan saat aplikasi di depan: ini
+    // momen yang sah untuk meminta izin notifikasi dan menyalakan/
+    // mematikan foreground service sesuai grup a2a yang sedang aktif.
+    Self::sync_group_relay_background(app, &snap);
+    if snap.settings.reply_notification_enabled || snap.settings.group_relay_background_enabled {
       let app_perm = app.clone();
       let _ = tokio::task::spawn_blocking(move || {
         use tauri_plugin_notification::{NotificationExt, PermissionState};
         let notif = app_perm.notification();
-        if matches!(
-          notif.permission_state(),
-          Ok(PermissionState::Prompt | PermissionState::PromptWithRationale)
-        ) {
-          let _ = notif.request_permission();
+        let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
+        if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
+          perm = notif.request_permission().unwrap_or(PermissionState::Denied);
+        }
+        if perm != PermissionState::Granted {
+          Self::warn_notification_permission(
+            &app_perm,
+            &format!("izin setelah simpan pengaturan={perm:?}"),
+          );
         }
       });
     }

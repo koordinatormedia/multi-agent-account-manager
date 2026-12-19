@@ -149,6 +149,11 @@ class SetAppPinArgs {
 }
 
 @InvokeArg
+class SetGroupRelayBackgroundArgs {
+    var enabled: Boolean = false
+}
+
+@InvokeArg
 class ClearAppPinArgs {
     var pin: String = ""
 }
@@ -711,6 +716,38 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Start/stop foreground service ruang saling chat.
+     * Balasan: { running: Boolean, notificationGranted: Boolean }.
+     * Start hanya sah saat aplikasi di depan (aturan Android 12+);
+     * kegagalan di-reject dengan pesan Indonesia, tidak diam-diam.
+     */
+    @Command
+    fun setGroupRelayBackground(invoke: Invoke) {
+        val args = invoke.parseArgs(SetGroupRelayBackgroundArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                if (args.enabled) {
+                    GroupRelayForegroundService.start(activity)
+                } else {
+                    GroupRelayForegroundService.stop(activity)
+                }
+                invoke.resolve(JSObject().apply {
+                    put("running", args.enabled)
+                    put(
+                        "notificationGranted",
+                        GroupRelayForegroundService.notificationGranted(activity),
+                    )
+                })
+            } catch (t: Throwable) {
+                invoke.reject(
+                    t.message
+                        ?: "Gagal menjalankan ruang saling chat di latar belakang.",
+                )
+            }
+        }
+    }
+
     @Command
     fun openExternalUrl(invoke: Invoke) {
         val args = invoke.parseArgs(OpenExternalUrlArgs::class.java)
@@ -720,6 +757,13 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 val scheme = uri.scheme?.lowercase() ?: ""
                 if (scheme != "http" && scheme != "https") {
                     invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https 外部链接", "Only http/https external URLs are allowed"))
+                    return@runOnUiThread
+                }
+                // Gemini tidak pernah dibuka di browser eksternal;
+                // login/impor cookie di dalam aplikasi.
+                val host = uri.host?.lowercase() ?: ""
+                if (host == "gemini.google.com" || host.endsWith(".gemini.google.com")) {
+                    invoke.reject("Gemini dibuka di dalam aplikasi, bukan browser eksternal.")
                     return@runOnUiThread
                 }
                 val intent = Intent(Intent.ACTION_VIEW, uri).apply {
@@ -743,6 +787,11 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 val scheme = uri.scheme?.lowercase() ?: ""
                 if (scheme != "http" && scheme != "https") {
                     invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https 授权链接", "Only http/https authorization URLs are allowed"))
+                    return@runOnUiThread
+                }
+                val host = uri.host?.lowercase() ?: ""
+                if (host == "gemini.google.com" || host.endsWith(".gemini.google.com")) {
+                    invoke.reject("Gemini dibuka di dalam aplikasi, bukan browser eksternal.")
                     return@runOnUiThread
                 }
                 val customTabPkg = runCatching {

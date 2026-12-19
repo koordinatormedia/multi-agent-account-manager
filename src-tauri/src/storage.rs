@@ -775,6 +775,11 @@ pub struct AppSettings {
   pub reply_sound_custom_data_url: Option<String>,
   #[serde(default)]
   pub notify_only_when_background: bool,
+  /// Ruang saling chat (a2a_relay): false = hanya saat aplikasi terbuka
+  /// (default aman), true = tetap jalan di latar belakang (Android
+  /// foreground service). JSON lama tanpa field ini -> false.
+  #[serde(default)]
+  pub group_relay_background_enabled: bool,
   #[serde(default)]
   pub ai_note_access_enabled: bool,
   #[serde(default)]
@@ -827,6 +832,7 @@ impl Default for AppSettings {
       reply_sound_custom_name: None,
       reply_sound_custom_data_url: None,
       notify_only_when_background: false,
+      group_relay_background_enabled: false,
       ai_note_access_enabled: false,
       relay_proxy: RelayProxyConfig::default(),
       webdav: WebDavConfig::default(),
@@ -1194,9 +1200,11 @@ impl Default for GroupAutomationConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupWorkflowMode {
-  #[default]
   Parallel,
   Review,
+  // Grup baru (dan data lama tanpa field workflow) default ruang saling
+  // chat bergiliran; mode eksplisit yang tersimpan tidak diubah.
+  #[default]
   A2aRelay,
   Commander,
 }

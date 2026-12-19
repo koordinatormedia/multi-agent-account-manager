@@ -77,6 +77,8 @@ const APP_COMMANDS: &[&str] = &[
   "update_app_settings",
   "translate_text",
   "test_reply_notification",
+  "request_notification_permission",
+  "open_gemini_login_in_app",
   "switch_direct_chat_topic",
   "delete_direct_chat_topic",
   "save_prompt_template",

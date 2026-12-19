@@ -223,6 +223,39 @@ pub async fn subscribe_events(
     .map_err(|e| e.to_string())
 }
 
+/// Start/stop Android foreground service ruang saling chat.
+/// Ok(notification_granted). Di iOS tidak ada service: Ok(true).
+#[cfg(mobile)]
+pub async fn set_group_relay_background(
+  app: &AppHandle,
+  enabled: bool,
+) -> Result<bool, String> {
+  #[cfg(target_os = "android")]
+  {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Resp {
+      #[serde(default)]
+      notification_granted: bool,
+    }
+    let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+    let resp: Resp = bridge
+      .0
+      .run_mobile_plugin_async(
+        "setGroupRelayBackground",
+        serde_json::json!({ "enabled": enabled }),
+      )
+      .await
+      .map_err(|e| e.to_string())?;
+    Ok(resp.notification_granted)
+  }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = (app, enabled);
+    Ok(true)
+  }
+}
+
 #[cfg(mobile)]
 pub async fn set_ui_language(app: &AppHandle, language: &str) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();

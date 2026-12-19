@@ -481,6 +481,9 @@ pub(crate) struct InnerState {
   group_member_context_ids: HashMap<(String, AccountKey), HashSet<String>>,
   group_member_locks: HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>,
   group_commander_locks: HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>,
+  // Kunci giliran per grup: satu putaran ruang saling chat berjalan utuh
+  // (satu akun aktif pada satu waktu), putaran berikutnya antre.
+  group_turn_locks: HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
   #[cfg_attr(not(desktop), allow(dead_code))]
   group_channel_last_account: HashMap<(String, ProviderId), AccountKey>,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -1291,6 +1294,7 @@ impl SessionManager {
         group_member_context_ids: HashMap::new(),
         group_member_locks: HashMap::new(),
         group_commander_locks: HashMap::new(),
+        group_turn_locks: HashMap::new(),
         group_channel_last_account: HashMap::new(),
         account_last_assigned_ms: HashMap::new(),
         account_cooldown_until_ms: HashMap::new(),
@@ -1905,15 +1909,124 @@ impl SessionManager {
     self.store_mutation_version.fetch_add(1, Ordering::SeqCst);
   }
 
+  /// Emit peringatan izin notifikasi ke frontend (maks 1x/60 dtk) +
+  /// catat log, agar kegagalan tidak diam-diam.
+  fn warn_notification_permission(app: &AppHandle, detail: &str) {
+    static LAST_WARN_MS: AtomicU64 = AtomicU64::new(0);
+    crate::observability::log_event(
+      "WARN",
+      "notification",
+      &format!("notifikasi sistem tidak tampil: {detail}"),
+    );
+    let now = now_ms();
+    let last = LAST_WARN_MS.load(Ordering::SeqCst);
+    if now.saturating_sub(last) < 60_000 {
+      return;
+    }
+    LAST_WARN_MS.store(now, Ordering::SeqCst);
+    let _ = app.emit(
+      "notification-permission-denied",
+      serde_json::json!({
+        "message": "Izin notifikasi belum diberikan, jadi pemberitahuan pesan AI tidak bisa tampil. Izinkan notifikasi Remuse-pro di pengaturan sistem, lalu buka Pengaturan > Notifikasi.",
+        "detail": detail,
+      }),
+    );
+  }
+
   fn send_system_notification(app: &AppHandle, notif_id: i32, title: &str, body: &str) {
     use tauri_plugin_notification::{NotificationExt, PermissionState};
     let notif = app.notification();
-    let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
-    if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
-      perm = notif.request_permission().unwrap_or(PermissionState::Denied);
+    // JANGAN request_permission di sini: fungsi ini berjalan saat pesan
+    // AI tiba, bisa saat aplikasi di latar belakang — dialog izin dari
+    // latar belakang tidak tampil/gagal diam-diam di Android. Izin
+    // diminta saat aplikasi di depan lewat request_notification_permission
+    // (mengaktifkan latar belakang / membuka Pengaturan Notifikasi / tes).
+    let perm = notif.permission_state().unwrap_or(PermissionState::Denied);
+    if perm != PermissionState::Granted {
+      Self::warn_notification_permission(app, &format!("izin={perm:?}"));
+      return;
     }
-    if perm == PermissionState::Granted {
-      let _ = notif.builder().id(notif_id).title(title).body(body).show();
+    if let Err(err) = notif.builder().id(notif_id).title(title).body(body).show() {
+      Self::warn_notification_permission(app, &format!("gagal menampilkan: {err}"));
+    }
+  }
+
+  /// Minta izin notifikasi saat aplikasi di depan. Ok(true) = granted.
+  pub async fn request_notification_permission(
+    &self,
+    app: &AppHandle,
+  ) -> Result<bool, String> {
+    let app_h = app.clone();
+    tokio::task::spawn_blocking(move || {
+      use tauri_plugin_notification::{NotificationExt, PermissionState};
+      let notif = app_h.notification();
+      let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
+      if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
+        perm = notif.request_permission().unwrap_or(PermissionState::Denied);
+      }
+      perm == PermissionState::Granted
+    })
+    .await
+    .map_err(|e| format!("Tugas izin notifikasi gagal: {e}"))
+  }
+
+  /// Sinkronkan Android foreground service ruang saling chat dengan
+  /// snapshot: jalan hanya bila pilihan latar belakang aktif DAN ada
+  /// grup a2a_relay dengan pesan queued/sending/streaming. Dipanggil
+  /// dari emit_snapshot + simpan pengaturan; dedup agar tidak spam
+  /// start/stop. Logika giliran grup tidak disentuh.
+  pub(crate) fn sync_group_relay_background(app: &AppHandle, snap: &ManagerSnapshot) {
+    #[cfg(target_os = "android")]
+    {
+      static LAST_DESIRED: AtomicBool = AtomicBool::new(false);
+      let desired = snap.settings.group_relay_background_enabled
+        && snap.group_chats.iter().any(|g| {
+          g.workflow_mode == GroupWorkflowMode::A2aRelay
+            && g.messages.iter().any(|m| {
+              matches!(
+                m.status,
+                GroupReplyStatus::Queued
+                  | GroupReplyStatus::Sending
+                  | GroupReplyStatus::Streaming
+              )
+            })
+        });
+      if LAST_DESIRED.swap(desired, Ordering::SeqCst) == desired {
+        return;
+      }
+      let app_h = app.clone();
+      tauri::async_runtime::spawn(async move {
+        match crate::platform::mobile::set_group_relay_background(&app_h, desired).await {
+          Ok(notification_granted) => {
+            if desired && !notification_granted {
+              Self::warn_notification_permission(
+                &app_h,
+                "foreground service jalan tetapi izin notifikasi belum granted",
+              );
+            }
+          }
+          Err(err) => {
+            crate::observability::log_event(
+              "WARN",
+              "background",
+              &format!("foreground service ruang saling chat gagal (desired={desired}): {err}"),
+            );
+            if desired {
+              let _ = app_h.emit(
+                "notification-permission-denied",
+                serde_json::json!({
+                  "message": "Ruang saling chat belum bisa berjalan di latar belakang. Pastikan izin notifikasi Remuse-pro diberikan, lalu coba lagi.",
+                  "detail": err,
+                }),
+              );
+            }
+          }
+        }
+      });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+      let _ = (app, snap);
     }
   }
 
@@ -2732,6 +2845,7 @@ impl SessionManager {
   }
 
   pub(crate) fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
+    Self::sync_group_relay_background(app, snap);
     let _ = app.emit("manager-state-changed", snap);
   }
 

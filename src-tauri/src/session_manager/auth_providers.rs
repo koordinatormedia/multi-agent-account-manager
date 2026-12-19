@@ -2982,21 +2982,42 @@ impl SessionManager {
       }
     });
 
-    #[cfg(desktop)]
-    {
-      let open_url = auth_url.clone();
-      tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
-        .await
-        .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
-    }
+    // OAuth ChatGPT di DALAM aplikasi, bukan browser sistem/Custom
+    // Tab. Mobile: halaman authorize dibuka di WebView akun Dot;
+    // redirect http://localhost:1455/... diizinkan khusus di
+    // AccountWebActivity agar callback sampai ke listener lokal ini.
+    // Catatan jujur: OpenAI/Google dapat menolak login di WebView
+    // (disallowed_useragent/Cloudflare); jalur utama cadangan adalah
+    // tempel callback/token di dialog akun (dalam aplikasi).
     #[cfg(mobile)]
     {
-      if let Err(err) = platform::mobile::open_external_url(app, &auth_url).await {
-        return Err(err);
-      }
+      return self
+        .open_account_login_in_app(
+          app,
+          AccountKey {
+            provider_id: ProviderId::dot(),
+            uuid,
+          },
+          Some(auth_url),
+        )
+        .await;
     }
-
-    Ok(self.get_snapshot().await)
+    #[cfg(desktop)]
+    {
+      let _ = auth_url;
+      // Desktop tidak membuka browser sistem lagi. Listener tetap
+      // menunggu callback yang ditempel manual; beri tahu pengguna.
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some(
+          "OAuth ChatGPT di desktop tidak membuka browser sistem. Tempel Access Token, atau tempel URL callback, pada kotak manual di dialog akun ini."
+            .to_string(),
+        );
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      Ok(snap)
+    }
   }
 
   pub async fn cancel_dot_browser_login(
@@ -3048,7 +3069,7 @@ impl SessionManager {
             .filter(|p| p.uuid == uuid)
             .map(|p| (p.state.clone(), p.code_verifier.clone(), p.redirect_uri.clone()))
         }
-        .ok_or_else(|| "当前没有进行中的 OAuth 授权会话，请先点击「打开系统浏览器登录」".to_string())?;
+        .ok_or_else(|| "Belum ada sesi OAuth yang berjalan; ketuk dulu login ChatGPT di dalam aplikasi".to_string())?;
         if let Some(ref st) = state {
           if st != &pending.0 {
             return Err("回调链接中的 state 与当前授权会话不匹配，请使用本次打开的链接".to_string());
@@ -3106,268 +3127,16 @@ impl SessionManager {
     }
   }
 
+  /// Nama lama dipertahankan untuk kompatibilitas perintah, tetapi
+  /// TIDAK lagi membuka browser eksternal/sistem: login Gemini
+  /// selalu di dalam aplikasi (WebView akun di mobile; impor cookie
+  /// di dialog pada desktop).
   pub async fn start_gemini_browser_login(
     self: &Arc<Self>,
     app: &AppHandle,
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
-    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    #[cfg(not(desktop))]
-    {
-      let _ = (app, uuid);
-      return Err("移动端暂不支持自动拉起外部浏览器，请展开下方导入 Cookie 接入".to_string());
-    }
-    #[cfg(desktop)]
-    {
-      let profile_dir = {
-        let locked = self.inner.lock().await;
-        let _acc = locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id.is_gemini() && a.uuid == uuid)
-          .ok_or_else(|| "未找到对应的 Gemini 账号".to_string())?;
-        locked.app_data_dir.join("profiles").join(&uuid)
-      };
-
-      self.cancel_pending_gemini_browser_login();
-
-      let mut monitor =
-        crate::protocol_gemini::desktop_browser_login::SystemBrowserLoginMonitor::capture_baseline()
-          .await;
-      let login_url =
-        crate::protocol_gemini::desktop_browser_login::GEMINI_BROWSER_LOGIN_URL.to_string();
-
-      let mut bridge_tab_id: Option<i64> = None;
-      let mut bridge_open_notice: Option<String> = None;
-      if self.browser_bridge.has_connected_client() {
-        match self.browser_bridge.gemini_open_login(&login_url).await {
-          Ok(tid) => {
-            bridge_tab_id = Some(tid);
-          }
-          Err(err) => {
-            bridge_open_notice = Some(err);
-          }
-        }
-      }
-
-      if bridge_tab_id.is_none() {
-        let open_url = login_url.clone();
-        tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
-          .await
-          .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
-      }
-
-      let can_auto_monitor = bridge_tab_id.is_some()
-        || self.browser_bridge.has_connected_client()
-        || monitor.has_monitorable_browsers();
-
-      let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-      {
-        let mut guard = self
-          .gemini_browser_pending
-          .lock()
-          .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(GeminiBrowserLoginPending {
-          uuid: uuid.clone(),
-          cancel_tx: Some(cancel_tx),
-        });
-      }
-
-      let snap = {
-        let mut locked = self.inner.lock().await;
-        locked.gemini_browser_waiting_uuid = Some(uuid.clone());
-        locked.notice = if let Some(msg) = bridge_open_notice {
-          Some(msg)
-        } else if can_auto_monitor {
-          None
-        } else {
-          Some("已在系统默认浏览器打开 Google 账号选择页；macOS 限制第三方应用直接读取 Chrome 目录，请启用「叠号浏览器伴侣」扩展以自动回填 Cookie，或登录后点击下方「手动粘贴 Cookie」".to_string())
-        };
-        Self::snapshot_from_locked(&locked)
-      };
-      self.emit_snapshot(app, &snap);
-
-      let mgr_task = Arc::clone(self);
-      let app_task = app.clone();
-      let uuid_task = uuid.clone();
-      tauri::async_runtime::spawn(async move {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
-        let mut import_failures: u8 = 0;
-        let mut wait_psidts_rounds: u8 = 0;
-        let mut bridge_poll_err_notified = false;
-        loop {
-          tokio::select! {
-            _ = &mut cancel_rx => {
-              break;
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {
-              if tokio::time::Instant::now() >= deadline {
-                {
-                  let mut guard = mgr_task.gemini_browser_pending.lock().unwrap_or_else(|e| e.into_inner());
-                  if guard.as_ref().is_some_and(|p| p.uuid == uuid_task) {
-                    *guard = None;
-                  }
-                }
-                let snap_timeout = {
-                  let mut locked = mgr_task.inner.lock().await;
-                  if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
-                    locked.gemini_browser_waiting_uuid = None;
-                  }
-                  locked.notice = Some("等待系统浏览器 Gemini 登录超时，请重新点击登录或手动粘贴 Cookie".to_string());
-                  Self::snapshot_from_locked(&locked)
-                };
-                mgr_task.emit_snapshot(&app_task, &snap_timeout);
-                break;
-              }
-
-              let mut captured_opt = None;
-              if bridge_tab_id.is_some() || mgr_task.browser_bridge.has_connected_client() {
-                match mgr_task.browser_bridge.gemini_poll_login(bridge_tab_id).await {
-                  Ok(crate::browser_bridge::GeminiBridgePollResult::Captured(c)) => {
-                    captured_opt = Some(c);
-                  }
-                  Ok(crate::browser_bridge::GeminiBridgePollResult::TabClosed) => {
-                    bridge_tab_id = None;
-                  }
-                  Ok(crate::browser_bridge::GeminiBridgePollResult::Pending) => {}
-                  Err(err) => {
-                    if !bridge_poll_err_notified && !monitor.has_monitorable_browsers() {
-                      bridge_poll_err_notified = true;
-                      let snap_warn = {
-                        let mut locked = mgr_task.inner.lock().await;
-                        locked.notice = Some(err);
-                        Self::snapshot_from_locked(&locked)
-                      };
-                      mgr_task.emit_snapshot(&app_task, &snap_warn);
-                    }
-                  }
-                }
-              }
-
-              if captured_opt.is_none() {
-                match monitor.poll().await {
-                  Ok(Some(c)) => {
-                    captured_opt = Some(c);
-                  }
-                  Ok(None) => {}
-                  Err(err) => {
-                    if !mgr_task.browser_bridge.has_connected_client() {
-                      {
-                        let mut guard = mgr_task.gemini_browser_pending.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.as_ref().is_some_and(|p| p.uuid == uuid_task) {
-                          *guard = None;
-                        }
-                      }
-                      let snap_err = {
-                        let mut locked = mgr_task.inner.lock().await;
-                        if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
-                          locked.gemini_browser_waiting_uuid = None;
-                        }
-                        locked.notice = Some(err);
-                        Self::snapshot_from_locked(&locked)
-                      };
-                      mgr_task.emit_snapshot(&app_task, &snap_err);
-                      break;
-                    }
-                  }
-                }
-              }
-
-              let Some(captured) = captured_opt else {
-                continue;
-              };
-
-              if !crate::protocol_gemini::desktop_browser_login::cookies_json_has_psidts(&captured.cookies_json)
-                && wait_psidts_rounds < 2
-              {
-                wait_psidts_rounds = wait_psidts_rounds.saturating_add(1);
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                continue;
-              }
-
-              crate::protocol_gemini::save_persisted_auth_user_for_psid(
-                &profile_dir,
-                &captured.psid,
-                captured.auth_user,
-              );
-
-              match mgr_task
-                .import_account_cookies(&app_task, "gemini", &uuid_task, &captured.cookies_json)
-                .await
-              {
-                Ok(mut imported_snap) => {
-                  let is_authed = imported_snap
-                    .accounts
-                    .iter()
-                    .find(|a| a.provider_id.is_gemini() && a.uuid == uuid_task)
-                    .is_some_and(|a| a.auth_state == AuthState::Authenticated);
-                  if is_authed {
-                    {
-                      let mut guard = mgr_task.gemini_browser_pending.lock().unwrap_or_else(|e| e.into_inner());
-                      if guard.as_ref().is_some_and(|p| p.uuid == uuid_task) {
-                        *guard = None;
-                      }
-                    }
-                    imported_snap = {
-                      let mut locked = mgr_task.inner.lock().await;
-                      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
-                        locked.gemini_browser_waiting_uuid = None;
-                      }
-                      locked.notice = Some("已从系统浏览器自动导入 Gemini 登录凭据".to_string());
-                      Self::snapshot_from_locked(&locked)
-                    };
-                    mgr_task.emit_snapshot(&app_task, &imported_snap);
-                    break;
-                  }
-                  import_failures = import_failures.saturating_add(1);
-                  if import_failures >= 3 {
-                    {
-                      let mut guard = mgr_task.gemini_browser_pending.lock().unwrap_or_else(|e| e.into_inner());
-                      if guard.as_ref().is_some_and(|p| p.uuid == uuid_task) {
-                        *guard = None;
-                      }
-                    }
-                    let snap_fail = {
-                      let mut locked = mgr_task.inner.lock().await;
-                      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
-                        locked.gemini_browser_waiting_uuid = None;
-                      }
-                      Self::snapshot_from_locked(&locked)
-                    };
-                    mgr_task.emit_snapshot(&app_task, &snap_fail);
-                    break;
-                  }
-                }
-                Err(err) => {
-                  import_failures = import_failures.saturating_add(1);
-                  if import_failures >= 3 {
-                    {
-                      let mut guard = mgr_task.gemini_browser_pending.lock().unwrap_or_else(|e| e.into_inner());
-                      if guard.as_ref().is_some_and(|p| p.uuid == uuid_task) {
-                        *guard = None;
-                      }
-                    }
-                    let snap_err = {
-                      let mut locked = mgr_task.inner.lock().await;
-                      if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
-                        locked.gemini_browser_waiting_uuid = None;
-                      }
-                      locked.notice = Some(format!("Gemini 自动回填 Cookie 失败: {err}"));
-                      Self::snapshot_from_locked(&locked)
-                    };
-                    mgr_task.emit_snapshot(&app_task, &snap_err);
-                    break;
-                  }
-                }
-              }
-            }
-          }
-        }
-      });
-
-      Ok(snap)
-    }
+    self.open_gemini_login_in_app(app, raw_uuid).await
   }
 
   pub async fn cancel_gemini_browser_login(

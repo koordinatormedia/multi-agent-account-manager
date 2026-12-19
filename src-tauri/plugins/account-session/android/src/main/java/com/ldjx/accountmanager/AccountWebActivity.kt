@@ -2484,7 +2484,10 @@ class AccountWebActivity : AppCompatActivity() {
         addRow("↻", "Muat ulang") { reloadCurrentPage() }
         addRow("⌂", "Beranda akun") { mainWebView?.loadUrl(spec.entryUrl) }
         addRow("⧉", "Salin tautan") { copyCurrentLink() }
-        addRow("↗", "Buka di browser luar") { openInExternalBrowser() }
+        // Gemini/ChatGPT: tidak ada jalur ke browser eksternal, termasuk menu ini.
+        if (spec.providerId != "gemini" && spec.providerId != "dot") {
+            addRow("↗", "Buka di browser luar") { openInExternalBrowser() }
+        }
         addRow("▦", "Semua akun") { showAccountPicker() }
         addRow("⌕", "Cari di halaman") { findInPage() }
         addRow(
@@ -2678,6 +2681,14 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun openInExternalBrowser() {
+        if (currentSpec?.providerId == "gemini" || currentSpec?.providerId == "dot") {
+            Toast.makeText(
+                this,
+                "Gemini/ChatGPT tetap di dalam aplikasi, tidak dibuka di browser luar.",
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
         val url = (popupWebView ?: mainWebView)?.url
         val uri = url?.let { runCatching { Uri.parse(it) }.getOrNull() }
         if (uri == null || (uri.scheme != "http" && uri.scheme != "https")) {
@@ -2827,6 +2838,14 @@ class AccountWebActivity : AppCompatActivity() {
                         LegacyCookieVault.activeUuid(applicationContext) == spec.uuid
                     }
                     val uri = Uri.parse(url)
+                    if (isDotOAuthCallback(uri)) {
+                        // Halaman sukses callback OAuth lokal; sesi tetap
+                        // terbuka agar pengguna membaca hasilnya lalu kembali.
+                        loadingView.visibility = View.GONE
+                        mainWebView?.visibility = View.VISIBLE
+                        mainInputEnabled = true
+                        return
+                    }
                     if (!boundOk ||
                         !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
                     ) {
@@ -3163,6 +3182,12 @@ class AccountWebActivity : AppCompatActivity() {
                     LegacyCookieVault.activeUuid(applicationContext) == spec.uuid
                 }
                 val uri = Uri.parse(url)
+                if (isDotOAuthCallback(uri)) {
+                    popupOverlayRoot.visibility = View.VISIBLE
+                    view.visibility = View.VISIBLE
+                    popupInputEnabled = true
+                    return
+                }
                 if (!boundOk ||
                     !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
                 ) {
@@ -3585,6 +3610,14 @@ class AccountWebActivity : AppCompatActivity() {
         mediaPermissionLauncher.launch(missingPerms.toTypedArray())
     }
 
+    private fun isDotOAuthCallback(uri: Uri): Boolean {
+        val host = uri.host?.lowercase() ?: return false
+        return uri.scheme.equals("http", ignoreCase = true) &&
+            (host == "localhost" || host == "127.0.0.1") &&
+            (uri.port == 1455 || uri.port == 1457) &&
+            (uri.path ?: "").startsWith("/auth/callback")
+    }
+
     private fun decideMainFrameOverride(
         view: WebView,
         spec: AndroidAccountSessionSpec,
@@ -3593,6 +3626,12 @@ class AccountWebActivity : AppCompatActivity() {
     ): Boolean {
         val uri = request.url
         val raw = uri.toString()
+        // Callback OAuth ChatGPT Dot di dalam aplikasi:
+        // http://localhost:1455|1457/auth/callback harus sampai ke
+        // listener lokal Rust, bukan diblokir/dilempar keluar.
+        if (isDotOAuthCallback(uri)) {
+            return false
+        }
         if (isPopup && raw == "about:blank") {
             return false
         }

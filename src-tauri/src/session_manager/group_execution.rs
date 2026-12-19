@@ -1131,7 +1131,7 @@ impl SessionManager {
                 msg_id,
                 GroupReplyStatus::Error,
                 None,
-                Some(Some("移动端群聊仅支持协议直连成员（Muse / Hark / Cue / 小豆 / Dot）或 OpenAI API 成员，当前账号暂不支持移动端后台网页发送".to_string())),
+                Some(Some("移动端群聊仅支持协议直连成员（Muse / Gemini / Hark / Cue / 小豆 / Dot）或 OpenAI API 成员，当前账号暂不支持移动端后台网页发送".to_string())),
                 true,
               )
               .await;
@@ -2518,6 +2518,87 @@ impl SessionManager {
     prompt
   }
 
+  /// Anggota berikutnya dalam putaran ruang saling chat: @mention
+  /// eksplisit (satu target, belum kebagian) didahulukan; bila tidak ada,
+  /// anggota pertama menurut urutan grup yang belum kebagian.
+  pub(super) fn next_turn_member(
+    eligible_members: &[(AccountKey, String)],
+    visited: &[AccountKey],
+    explicit: &[AccountKey],
+  ) -> Option<AccountKey> {
+    explicit
+      .iter()
+      .find(|k| !visited.contains(k))
+      .cloned()
+      .or_else(|| {
+        eligible_members
+          .iter()
+          .map(|(k, _)| k)
+          .find(|k| !visited.contains(k))
+          .cloned()
+      })
+  }
+
+  /// Prompt giliran berikutnya (bahasa Indonesia): pesan asli pengguna +
+  /// semua jawaban sebelumnya dalam putaran ini, agar penjawab berikutnya
+  /// membaca konteks putaran, bukan hanya jawaban terakhir.
+  pub(super) fn build_turn_relay_prompt(
+    original_user_content: &str,
+    previous_answers: &[(String, String)],
+    deliverables: &[TaskDeliverable],
+  ) -> String {
+    let clip = |text: &str, max: usize| -> String {
+      let trimmed = text.trim();
+      if trimmed.chars().count() > max {
+        let mut clipped: String = trimmed.chars().take(max).collect();
+        clipped.push_str("\n...(dipotong)");
+        clipped
+      } else {
+        trimmed.to_string()
+      }
+    };
+    let original = clip(original_user_content, 6000);
+    let original = if original.is_empty() {
+      "(pengguna mengirim lampiran tanpa teks)".to_string()
+    } else {
+      original
+    };
+    let mut prompt = format!(
+      "Ini ruang saling chat bergiliran. Sekarang giliranmu menjawab; sesudah kamu selesai, giliran lanjut otomatis ke anggota berikutnya yang belum kebagian dalam putaran ini.\n\n[Pesan asli pengguna]\n{original}"
+    );
+    if !previous_answers.is_empty() {
+      prompt.push_str("\n\n[Jawaban sebelumnya dalam putaran ini]");
+      for (idx, (alias, text)) in previous_answers.iter().enumerate() {
+        let body = clip(text, 2000);
+        let body = if body.is_empty() {
+          "(tidak ada teks jawaban)".to_string()
+        } else {
+          body
+        };
+        prompt.push_str(&format!("\n\n{}. {}:\n{}", idx + 1, alias, body));
+      }
+    }
+    if !deliverables.is_empty() {
+      let lines: Vec<String> = deliverables
+        .iter()
+        .take(8)
+        .map(|d| {
+          if d.label.trim().is_empty() || d.label.trim() == d.path_or_url.trim() {
+            format!("- [{}] {}", d.kind, d.path_or_url)
+          } else {
+            format!("- [{}] {}: {}", d.kind, d.label, d.path_or_url)
+          }
+        })
+        .collect();
+      prompt.push_str("\n\n[Hasil/berkas dari jawaban sebelumnya]\n");
+      prompt.push_str(&lines.join("\n"));
+    }
+    prompt.push_str(
+      "\n\n[Tugasmu]\nBaca pesan asli dan semua jawaban sebelumnya, lalu beri jawabanmu sendiri dalam bahasa Indonesia, kecuali pengguna meminta bahasa lain. Tanggapi, lengkapi, atau koreksi jawaban sebelumnya bila perlu; jangan sekadar mengulang. Tidak perlu memanggil anggota lain; bila memang ingin anggota tertentu yang menjawab berikutnya, sebut satu saja dengan @Nama di akhir jawaban.",
+    );
+    prompt
+  }
+
   pub async fn stop_group_relay(
     &self,
     app: &AppHandle,
@@ -2846,15 +2927,33 @@ impl SessionManager {
     self: Arc<Self>,
     app: AppHandle,
     group_id: String,
-    member_key: AccountKey,
-    msg_id: String,
+    mut member_key: AccountKey,
+    mut msg_id: String,
     user_msg_id: String,
-    raw_user_content: String,
-    hop_depth: u8,
-    recovered_reply: Option<String>,
+    mut raw_user_content: String,
+    mut hop_depth: u8,
+    mut recovered_reply: Option<String>,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
     let stop_ver = self.group_stop_version(&group_id);
+    // Satu putaran utuh memegang kunci giliran grup: satu akun aktif pada
+    // satu waktu dan putaran pesan berikutnya antre, tidak berebut.
+    let turn_lock = {
+      let mut locked = self.inner.lock().await;
+      locked.group_turn_locks.retain(|_, lock| lock.strong_count() > 0);
+      let entry = locked.group_turn_locks.entry(group_id.clone()).or_default();
+      entry.upgrade().unwrap_or_else(|| {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        *entry = Arc::downgrade(&lock);
+        lock
+      })
+    };
+    let _turn_guard = turn_lock.lock().await;
+    if self.group_stop_version(&group_id) != stop_ver {
+      return;
+    }
+    loop {
+    let mut turn_failed = false;
     let (task_instruction, auto_ch) = {
       let locked = self.inner.lock().await;
       let msg = locked
@@ -2878,12 +2977,12 @@ impl SessionManager {
     let stage_hint = if let Some(instr) = task_instruction.filter(|s| !s.trim().is_empty()) {
       Some(instr)
     } else if hop_depth > 0 {
-      Some(format!("A2A 接力第 {hop_depth} 跳"))
+      Some(format!("Giliran ke-{} dalam ruang saling chat bergiliran.", hop_depth + 1))
     } else {
       None
     };
-    let (actual_key, reply_text) = if let Some(reply) = recovered_reply {
-      (member_key, reply)
+    let (actual_key, reply_text) = if let Some(reply) = recovered_reply.take() {
+      (member_key.clone(), reply)
     } else {
       match self
         .run_group_member_turn_with_failover(
@@ -2895,79 +2994,126 @@ impl SessionManager {
         Some(reply) => reply,
         None => {
           if self.group_stop_version(&group_id) != stop_ver {
-            return;
+            break;
           }
-          let snap_opt = {
+          // Anggota yang gagal (mis. Gemini native belum login) tidak
+          // mematikan ruangan: dalam mode bergiliran tanpa template,
+          // giliran lanjut ke anggota berikutnya yang belum kebagian.
+          // Menunggu persetujuan manual tetap menghentikan putaran.
+          let (snap_opt, continue_reply) = {
             let mut locked = self.inner.lock().await;
-            if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
-              let msg_meta = g
-                .messages
-                .iter()
-                .find(|m| m.id == msg_id)
-                .map(|m| (m.status, m.error.clone(), m.task.as_ref().and_then(|t| t.task_card_id.clone())));
-              let (msg_status, msg_err, linked_card_id) = msg_meta
-                .unwrap_or((GroupReplyStatus::Error, None, None));
-              let has_other_active_branch = g.messages.iter().any(|m| {
-                m.id != msg_id
-                  && m.role == "assistant"
-                  && m.task.as_ref().is_some_and(|t| t.user_msg_id == user_msg_id)
-                  && matches!(
-                    m.status,
-                    GroupReplyStatus::Queued
-                      | GroupReplyStatus::Sending
-                      | GroupReplyStatus::Streaming
-                      | GroupReplyStatus::WaitingApproval
-                  )
-              });
-              let card_idx = g.task_cards.iter().position(|c| {
+            let Some(g_idx) = locked
+              .store
+              .group_chats
+              .iter()
+              .position(|g| g.id == group_id)
+            else {
+              break;
+            };
+            let (msg_status, msg_err, linked_card_id) = locked.store.group_chats[g_idx]
+              .messages
+              .iter()
+              .find(|m| m.id == msg_id)
+              .map(|m| {
+                (
+                  m.status,
+                  m.error.clone(),
+                  m.task.as_ref().and_then(|t| t.task_card_id.clone()),
+                )
+              })
+              .unwrap_or((GroupReplyStatus::Error, None, None));
+            let err_reason = if msg_status == GroupReplyStatus::WaitingApproval {
+              "等待人工审批确认".to_string()
+            } else {
+              msg_err.unwrap_or_else(|| "成员执行失败".to_string())
+            };
+            let has_template = locked.store.group_chats[g_idx].task_cards.iter().any(|c| {
+              (linked_card_id.as_deref().is_some_and(|cid| c.id == cid)
+                || c.root_user_msg_id.as_deref() == Some(user_msg_id.as_str()))
+                && c.template_id.is_some()
+            });
+            let eligible_members =
+              Self::collect_group_eligible_members_locked(&locked, g_idx);
+            let mut visited: Vec<AccountKey> = locked.store.group_chats[g_idx]
+              .messages
+              .iter()
+              .filter(|m| {
+                m.task.as_ref().is_some_and(|t| {
+                  t.kind == GroupTaskKind::A2aRelay && t.user_msg_id == user_msg_id
+                })
+              })
+              .filter_map(|m| m.sender.clone())
+              .collect();
+            if !visited.contains(&member_key) {
+              visited.push(member_key.clone());
+            }
+            let turn_cap = eligible_members
+              .len()
+              .min(
+                locked.store.group_chats[g_idx]
+                  .max_relay_hops
+                  .clamp(1, MAX_GROUP_RELAY_HOPS) as usize,
+              );
+            let is_nudge = locked.store.group_chats[g_idx]
+              .messages
+              .iter()
+              .find(|m| m.id == user_msg_id)
+              .is_some_and(|m| m.content.trim_start().starts_with("[进度催办]"));
+            let can_continue = locked.store.group_chats[g_idx].workflow_mode
+              == GroupWorkflowMode::A2aRelay
+              && !has_template
+              && !is_nudge
+              && msg_status != GroupReplyStatus::WaitingApproval
+              && visited.len() < turn_cap
+              && Self::next_turn_member(&eligible_members, &visited, &[]).is_some();
+            let card_idx = locked.store.group_chats[g_idx]
+              .task_cards
+              .iter()
+              .position(|c| {
                 linked_card_id.as_deref().is_some_and(|cid| c.id == cid)
                   || c.root_user_msg_id.as_deref() == Some(user_msg_id.as_str())
               });
-              if let Some(c_idx) = card_idx {
-                let prev_card = g.task_cards[c_idx].clone();
-                let err_reason = if msg_status == GroupReplyStatus::WaitingApproval {
-                  "等待人工审批确认".to_string()
-                } else {
-                  msg_err.unwrap_or_else(|| "成员执行失败".to_string())
-                };
-                if has_other_active_branch {
-                  if g.task_cards[c_idx].last_error.is_none() {
-                    g.task_cards[c_idx].last_error = Some(err_reason);
-                  }
-                  g.task_cards[c_idx].updated_at_ms = now_ms();
-                } else {
-                  g.task_cards[c_idx].status = GroupTaskCardStatus::Blocked;
-                  g.task_cards[c_idx].last_error = Some(err_reason);
-                  g.task_cards[c_idx].updated_at_ms = now_ms();
-                }
-                if locked.persist_metadata().is_err() {
-                  if let Some(g_mut) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
-                    if let Some(c_mut) = g_mut.task_cards.get_mut(c_idx) {
-                      *c_mut = prev_card;
-                    }
-                  }
-                  None
-                } else {
-                  self.mark_store_dirty();
-                  Some(Self::snapshot_from_locked(&locked))
-                }
+            let mut snap_opt = None;
+            if let Some(c_idx) = card_idx {
+              let prev_card = locked.store.group_chats[g_idx].task_cards[c_idx].clone();
+              let card = &mut locked.store.group_chats[g_idx].task_cards[c_idx];
+              if can_continue {
+                card.status = GroupTaskCardStatus::InProgress;
               } else {
-                None
+                card.status = GroupTaskCardStatus::Blocked;
               }
-            } else {
-              None
+              card.last_error = Some(err_reason.clone());
+              card.updated_at_ms = now_ms();
+              if locked.persist_metadata().is_err() {
+                locked.store.group_chats[g_idx].task_cards[c_idx] = prev_card;
+              } else {
+                self.mark_store_dirty();
+                snap_opt = Some(Self::snapshot_from_locked(&locked));
+              }
             }
+            let continue_reply = can_continue.then(|| {
+              format!(
+                "(anggota ini belum bisa menjawab pada gilirannya: {err_reason})"
+              )
+            });
+            (snap_opt, continue_reply)
           };
           if let Some(snap) = snap_opt {
             self.emit_snapshot(&app, &snap);
           }
-          return;
+          match continue_reply {
+            Some(placeholder) => {
+              turn_failed = true;
+              (member_key.clone(), placeholder)
+            }
+            None => break,
+          }
         }
       }
     };
 
     if self.group_stop_version(&group_id) != stop_ver {
-      return;
+      break;
     }
 
     let group_automation_allowed = crate::extensions::is_group_automation_available(&app).await;
@@ -2983,7 +3129,7 @@ impl SessionManager {
     let outcome = {
       let mut locked = self.inner.lock().await;
       if self.group_stop_version(&group_id) != stop_ver {
-        return;
+        break;
       }
       let Some(g_idx) = locked
         .store
@@ -2991,7 +3137,7 @@ impl SessionManager {
         .iter()
         .position(|g| g.id == group_id)
       else {
-        return;
+        break;
       };
 
       let ts = now_ms();
@@ -3013,7 +3159,7 @@ impl SessionManager {
           )
         })
       else {
-        return;
+        break;
       };
 
       let extracted_deliverables =
@@ -3092,8 +3238,13 @@ impl SessionManager {
       let mut blocked_reason: Option<String> = None;
       let mut pingpong_intercepted_msg: Option<Option<String>> = None;
 
-      if is_a2a_mode && hop_depth < effective_max_hops {
-        let mut visited: Vec<AccountKey> = locked.store.group_chats[g_idx]
+      // Tanpa template aktif, ini putaran ruang saling chat bergiliran:
+      // berhenti sesudah semua anggota yang tersedia kebagian sekali,
+      // atau sesudah max_relay_hops giliran bila batas itu lebih kecil.
+      let is_rotation = active_tpl.is_none() && !is_nudge_turn;
+      if is_a2a_mode && (is_rotation || hop_depth < effective_max_hops) {
+        let mut visited: Vec<AccountKey> = Vec::new();
+        for sender in locked.store.group_chats[g_idx]
           .messages
           .iter()
           .filter(|message| {
@@ -3102,23 +3253,47 @@ impl SessionManager {
             })
           })
           .filter_map(|message| message.sender.clone())
-          .collect();
-        visited.push(actual_key.clone());
+        {
+          if !visited.contains(&sender) {
+            visited.push(sender);
+          }
+        }
+        if !visited.contains(&actual_key) {
+          visited.push(actual_key.clone());
+        }
+        let turn_cap = eligible_members.len().min(max_hops as usize);
 
-        let explicit_targets = if reply_text.trim().is_empty() {
+        let explicit_targets = if turn_failed || reply_text.trim().is_empty() {
           Vec::new()
+        } else if is_rotation {
+          // @mention eksplisit dihormati sebagai penjawab berikutnya,
+          // tapi tetap satu target dan hanya yang belum kebagian.
+          Self::select_a2a_relay_targets(
+            &reply_text,
+            &actual_key,
+            &eligible_members,
+            &visited,
+            1,
+            false,
+            1,
+          )
         } else {
           Self::select_a2a_relay_targets(
             &reply_text,
             &actual_key,
             &eligible_members,
             &visited,
-            2,
+            1,
             allow_return,
             max_revisits,
           )
         };
-        if !explicit_targets.is_empty() {
+        if is_rotation && !explicit_targets.is_empty() {
+          if visited.len() < turn_cap {
+            explicit_handoff_used = true;
+            next_targets = explicit_targets;
+          }
+        } else if !explicit_targets.is_empty() {
           let mut chain_done: Vec<&GroupChatMessage> = locked.store.group_chats[g_idx]
             .messages
             .iter()
@@ -3185,6 +3360,16 @@ impl SessionManager {
                   mapped_idx <= *cur_step_idx as usize,
                 ));
               }
+            }
+          }
+        } else if is_rotation {
+          // Tanpa @mention: lanjut otomatis ke anggota berikutnya
+          // menurut urutan grup yang belum kebagian dalam putaran ini.
+          if visited.len() < turn_cap {
+            if let Some(next) =
+              Self::next_turn_member(&eligible_members, &visited, &[])
+            {
+              next_targets.push(next);
             }
           }
         } else if let (Some(tpl), Some((_, cur_step_idx))) = (active_tpl.as_ref(), card_template_info.as_ref()) {
@@ -3326,16 +3511,72 @@ impl SessionManager {
           }
         };
         let primary_template_step = resolve_step_for_target(&next_targets[0]).or(next_template_step);
+        let turn_cap = eligible_members.len().min(max_hops as usize).max(1);
         let stage_label = primary_template_step
           .as_ref()
           .map(|s| s.1.clone())
-          .unwrap_or_else(|| format!("A2A 接力 #{next_hop}"));
+          .unwrap_or_else(|| {
+            if active_tpl.is_none() && !is_nudge_turn {
+              format!("Bergiliran {}/{}", next_hop + 1, turn_cap)
+            } else {
+              format!("A2A 接力 #{next_hop}")
+            }
+          });
 
-        let relay_prompt = Self::build_a2a_relay_prompt(
-          &speaker_alias,
-          &reply_text,
-          &extracted_deliverables,
-        );
+        let relay_prompt = if active_tpl.is_none() && !is_nudge_turn {
+          let original_user_content = locked.store.group_chats[g_idx]
+            .messages
+            .iter()
+            .find(|m| m.id == user_msg_id)
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+          let mut previous_answers: Vec<(String, String)> = Vec::new();
+          let mut round_msgs: Vec<&GroupChatMessage> = locked.store.group_chats[g_idx]
+            .messages
+            .iter()
+            .filter(|m| {
+              m.role == "assistant"
+                && m.task.as_ref().is_some_and(|t| {
+                  t.kind == GroupTaskKind::A2aRelay && t.user_msg_id == user_msg_id
+                })
+            })
+            .collect();
+          round_msgs.sort_by_key(|m| m.created_at_ms);
+          for m in round_msgs {
+            let text = if m.id == msg_id {
+              reply_text.clone()
+            } else if m.status == GroupReplyStatus::Done {
+              m.content.clone()
+            } else if matches!(
+              m.status,
+              GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+            ) {
+              format!(
+                "(anggota ini belum bisa menjawab pada gilirannya: {})",
+                m.error.as_deref().unwrap_or("gagal")
+              )
+            } else {
+              continue;
+            };
+            let alias = m
+              .sender
+              .as_ref()
+              .and_then(|k| Self::resolve_member_alias_locked(&locked, k))
+              .unwrap_or_else(|| m.sender_name.clone());
+            previous_answers.push((alias, text));
+          }
+          Self::build_turn_relay_prompt(
+            &original_user_content,
+            &previous_answers,
+            &extracted_deliverables,
+          )
+        } else {
+          Self::build_a2a_relay_prompt(
+            &speaker_alias,
+            &reply_text,
+            &extracted_deliverables,
+          )
+        };
         let mut spawned = Vec::with_capacity(next_targets.len());
         let previous_len = locked.store.group_chats[g_idx].messages.len();
         let first_next = next_targets[0].clone();
@@ -3358,7 +3599,7 @@ impl SessionManager {
               if target_count == 1 {
                 stage_label.clone()
               } else {
-                format!("A2A 接力 #{next_hop}")
+                format!("Bergiliran {}/{}", next_hop + 1, turn_cap)
               }
             });
           let target_step_instr = target_step.as_ref().map(|s| s.2.clone());
@@ -3408,7 +3649,7 @@ impl SessionManager {
         if locked.persist_metadata().is_err() {
           locked.store.group_chats[g_idx].messages.truncate(previous_len);
           locked.store.group_chats[g_idx].task_cards = prev_cards;
-          return;
+          break;
         }
         self.mark_store_dirty();
         let snap = Self::snapshot_from_locked(&locked);
@@ -3425,31 +3666,29 @@ impl SessionManager {
     match outcome {
       Some(NextHopOutcome::EmitOnly(snap)) => {
         self.emit_snapshot(&app, &snap);
+        break;
       }
       Some(NextHopOutcome::Spawn { snap, spawned }) => {
         if self.group_stop_version(&group_id) != stop_ver {
-          return;
+          break;
         }
         self.emit_snapshot(&app, &snap);
-        for (target_key, new_msg_id, relay_prompt, next_hop_opt) in spawned {
-          let next_hop = next_hop_opt.unwrap_or(hop_depth + 1);
-          let mgr = Arc::clone(&self);
-          let app_h = app.clone();
-          let gid = group_id.clone();
-          let uid = user_msg_id.clone();
-          tauri::async_runtime::spawn(mgr.run_group_a2a_chain(
-            app_h,
-            gid,
-            target_key,
-            new_msg_id,
-            uid,
-            relay_prompt,
-            next_hop,
-            None,
-          ));
-        }
+        // Lanjut dalam loop yang sama (kunci giliran tetap dipegang),
+        // bukan spawn paralel: satu target, satu akun aktif.
+        let Some((target_key, new_msg_id, relay_prompt, next_hop_opt)) =
+          spawned.into_iter().next()
+        else {
+          break;
+        };
+        member_key = target_key;
+        msg_id = new_msg_id;
+        raw_user_content = relay_prompt;
+        hop_depth = next_hop_opt.unwrap_or(hop_depth + 1);
+        recovered_reply = None;
+        continue;
       }
-      None => {}
+      None => break,
+    }
     }
     })
   }

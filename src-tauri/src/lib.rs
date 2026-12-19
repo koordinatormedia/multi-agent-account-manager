@@ -61,6 +61,30 @@ struct TrayItems {
 }
 
 #[tauri::command]
+async fn measure_muse_ping() -> Result<Vec<f64>, String> {
+  // Native request: fetch no-cors dari WebView Android gagal walau online
+  // (CSP/opaque), jadi ukur dari Rust. Status HTTP apa pun = terhubung.
+  let client = reqwest::Client::builder()
+    .timeout(std::time::Duration::from_secs(8))
+    .build()
+    .map_err(|e| e.to_string())?;
+  let mut samples = Vec::new();
+  let mut last_error = String::new();
+  for _ in 0..3 {
+    let started = std::time::Instant::now();
+    match client.get("https://muse.ai/").send().await {
+      Ok(_resp) => samples.push(started.elapsed().as_secs_f64() * 1000.0),
+      Err(e) => last_error = e.to_string(),
+    }
+  }
+  if samples.is_empty() {
+    Err(last_error)
+  } else {
+    Ok(samples)
+  }
+}
+
+#[tauri::command]
 async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
   if let Some(error) = mgr.storage_error().await {
     return Err(error);
@@ -458,9 +482,24 @@ async fn start_gemini_browser_login(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("仅账号管理页可以发起 Gemini 外部浏览器登录".to_string());
+    return Err("Hanya halaman pengelola akun yang bisa membuka login Gemini".to_string());
   }
   mgr.start_gemini_browser_login(&app, &uuid).await
+}
+
+/// Login Gemini di dalam aplikasi (WebView akun di Android); tidak
+/// pernah membuka browser eksternal/Custom Tab.
+#[tauri::command]
+async fn open_gemini_login_in_app(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola akun yang bisa membuka login Gemini".to_string());
+  }
+  mgr.open_gemini_login_in_app(&app, &uuid).await
 }
 
 #[tauri::command]
@@ -1472,6 +1511,7 @@ async fn update_app_settings(
   reply_sound_custom_data_url: Option<String>,
   clear_reply_sound_custom: Option<bool>,
   notify_only_when_background: Option<bool>,
+  group_relay_background_enabled: Option<bool>,
   download_directory: Option<String>,
   translation_engine: Option<String>,
   translation_target_lang: Option<String>,
@@ -1503,6 +1543,7 @@ async fn update_app_settings(
       reply_sound_custom_data_url,
       clear_reply_sound_custom,
       notify_only_when_background,
+      group_relay_background_enabled,
       download_directory,
       translation_engine,
       translation_target_lang,
@@ -1526,6 +1567,20 @@ async fn translate_text(
   mgr
     .translate_text(&app, &text, target_lang_override.as_deref())
     .await
+}
+
+/// Minta izin notifikasi saat aplikasi di depan (mengaktifkan pilihan
+/// latar belakang / membuka Pengaturan Notifikasi). Ok(true)=granted.
+#[tauri::command]
+async fn request_notification_permission(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<bool, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola akun yang bisa meminta izin notifikasi".to_string());
+  }
+  mgr.request_notification_permission(&app).await
 }
 
 #[tauri::command]
@@ -3517,6 +3572,7 @@ pub fn run() {
       Ok(())
     })
     .invoke_handler(tauri::generate_handler![
+      measure_muse_ping,
       get_manager_state,
       select_provider,
       add_account,
@@ -3595,6 +3651,8 @@ pub fn run() {
       update_app_settings,
       translate_text,
       test_reply_notification,
+      request_notification_permission,
+      open_gemini_login_in_app,
       switch_direct_chat_topic,
       delete_direct_chat_topic,
       save_prompt_template,

@@ -721,7 +721,7 @@
       .await
       .unwrap();
     assert!(sys.contains("[背景资料]\n背景约束：低功耗"));
-    assert!(usr.contains("[接力标记说明]"));
+    assert!(usr.contains("[Giliran ruang saling chat]"));
     assert!(full.contains("ClaudeCLI"));
 
     let wf_snap = mgr
@@ -2358,6 +2358,59 @@
     assert!(prompt.contains("[上一跳交付物]"));
     assert!(prompt.contains("[image] 图片 1: /tmp/poster.png"));
     assert!(prompt.contains("[url] https://example.com/ref"));
+  }
+
+  #[test]
+  fn turn_rotation_next_member_and_prompt() {
+    let muse = AccountKey { provider_id: ProviderId::muse(), uuid: "m1".into() };
+    let gemini = AccountKey { provider_id: ProviderId::gemini(), uuid: "g1".into() };
+    let dot = AccountKey { provider_id: ProviderId::dot(), uuid: "d1".into() };
+    let members = vec![
+      (muse.clone(), "MuseA".to_string()),
+      (gemini.clone(), "GeminiB".to_string()),
+      (dot.clone(), "ChatGPTC".to_string()),
+    ];
+    // Tanpa @mention: urutan grup, yang belum kebagian (Gemini native ikut).
+    assert_eq!(
+      SessionManager::next_turn_member(&members, &[muse.clone()], &[]),
+      Some(gemini.clone())
+    );
+    // @mention eksplisit didahulukan, tetap satu target.
+    assert_eq!(
+      SessionManager::next_turn_member(&members, &[muse.clone()], &[dot.clone()]),
+      Some(dot.clone())
+    );
+    // Mention ke yang sudah kebagian diabaikan, lanjut urutan.
+    assert_eq!(
+      SessionManager::next_turn_member(
+        &members,
+        &[muse.clone(), gemini.clone()],
+        &[muse.clone()]
+      ),
+      Some(dot.clone())
+    );
+    // Semua kebagian: berhenti.
+    assert_eq!(
+      SessionManager::next_turn_member(&members, &[muse, gemini, dot], &[]),
+      None
+    );
+    assert_eq!(
+      SessionManager::member_mention_provider_tag(&ProviderId::gemini()),
+      "Gemini"
+    );
+
+    let prompt = SessionManager::build_turn_relay_prompt(
+      "Apa pendapat kalian?",
+      &[
+        ("MuseA".to_string(), "Pendapat pertama".to_string()),
+        ("GeminiB".to_string(), "Pendapat kedua".to_string()),
+      ],
+      &[],
+    );
+    assert!(prompt.contains("[Pesan asli pengguna]\nApa pendapat kalian?"));
+    assert!(prompt.contains("1. MuseA:\nPendapat pertama"));
+    assert!(prompt.contains("2. GeminiB:\nPendapat kedua"));
+    assert!(prompt.contains("bahasa Indonesia"));
   }
 
   #[test]

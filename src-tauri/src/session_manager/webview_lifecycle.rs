@@ -386,6 +386,12 @@ impl SessionManager {
     raw_provider: &str,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    if provider_id.is_gemini() || provider_id.is_dot() {
+      return Err(
+        "Gemini/ChatGPT dibuka di dalam aplikasi, bukan browser eksternal. Pilih akunnya lalu login atau impor cookie/token di dialog akun."
+          .to_string(),
+      );
+    }
     let homepage = {
       let locked = self.inner.lock().await;
       let _ = locked;
@@ -3712,7 +3718,12 @@ impl SessionManager {
             return;
           };
           locked.active_slot = None;
-          let xd_key = if active_key.provider_id.is_xiaodou() {
+          // Xiaodou/Gemini/Dot: halaman login dalam aplikasi baru
+          // ditutup -> panen cookie sesi WebView ke protokol.
+          let xd_key = if active_key.provider_id.is_xiaodou()
+            || active_key.provider_id.is_gemini()
+            || active_key.provider_id.is_dot()
+          {
             Some(active_key)
           } else {
             None
@@ -4145,6 +4156,87 @@ impl SessionManager {
     }
   }
 
+  /// Buka halaman login akun di WebView DALAM aplikasi (mobile),
+  /// melewati pintasan tahap protokol native. Dipakai login Gemini
+  /// dan OAuth ChatGPT Dot; tidak pernah ke browser eksternal /
+  /// Custom Tab. entry_override = URL authorize Dot bila ada.
+  pub(super) async fn open_account_login_in_app(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    entry_override: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    #[cfg(mobile)]
+    {
+      let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+      let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
+      let account_record = {
+        let mut locked = self.inner.lock().await;
+        let Some(acc) = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .cloned()
+        else {
+          return Err("Akun tidak ditemukan".to_string());
+        };
+        platform::parse_account_proxy(acc.proxy_url.as_deref().unwrap_or_default())?;
+        locked.active_group_id = None;
+        locked.selected_provider_id = key.provider_id.clone();
+        locked.notice = None;
+        if let Some(url) = entry_override {
+          locked.pending_open_urls.insert(key.clone(), url);
+        }
+        self.hide_foreground_slot(app, next_seq, &mut locked).await;
+        acc
+      };
+      self
+        .open_mobile_session(app, account_record, next_seq, view_instance_id, false)
+        .await
+    }
+    #[cfg(not(mobile))]
+    {
+      let _ = (app, key, entry_override);
+      Err(
+        "Login lewat jendela dalam aplikasi hanya tersedia di Android/iOS. Di desktop, gunakan Impor Cookie / tempel token pada dialog akun ini."
+          .to_string(),
+      )
+    }
+  }
+
+  /// Login Gemini di dalam aplikasi. Mobile: WebView akun Gemini
+  /// (cookie sesi yang sama dipanen protokol saat halaman ditutup).
+  /// Desktop: impor cookie di dialog adalah jalur utama.
+  pub async fn open_gemini_login_in_app(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "UUID akun tidak valid".to_string())?;
+    {
+      let locked = self.inner.lock().await;
+      if !locked
+        .store
+        .accounts
+        .iter()
+        .any(|a| a.provider_id.is_gemini() && a.uuid == uuid)
+      {
+        return Err("Akun Gemini tidak ditemukan".to_string());
+      }
+    }
+    self
+      .open_account_login_in_app(
+        app,
+        AccountKey {
+          provider_id: ProviderId::gemini(),
+          uuid,
+        },
+        None,
+      )
+      .await
+  }
+
   pub(super) async fn open_account_login_in_browser(
     &self,
     app: &AppHandle,
@@ -4161,6 +4253,20 @@ impl SessionManager {
       if !is_current(&locked) {
         return;
       }
+    }
+    // Gemini & ChatGPT Dot tidak pernah dilempar ke browser eksternal;
+    // login/impor cookie di dalam aplikasi.
+    if key.provider_id.is_gemini() || key.provider_id.is_dot() {
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some(
+          "Login tetap di dalam aplikasi: buka dialog akun lalu pilih login dalam aplikasi atau impor cookie/token."
+            .to_string(),
+        );
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      return;
     }
     let entry = resolve_provider(&key.provider_id).and_then(|spec| {
       let url = Url::parse(&spec.info.entry_url).ok()?;

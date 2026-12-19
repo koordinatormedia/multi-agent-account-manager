@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-gemini-login-in-app"
+description = "Enables the open_gemini_login_in_app command without any pre-configured scope."
+commands.allow = ["open_gemini_login_in_app"]
+
+[[permission]]
+identifier = "deny-open-gemini-login-in-app"
+description = "Denies the open_gemini_login_in_app command without any pre-configured scope."
+commands.deny = ["open_gemini_login_in_app"]
