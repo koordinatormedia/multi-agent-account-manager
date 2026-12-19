@@ -2566,7 +2566,9 @@ const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
 const DEFAULT_APPEARANCE: AppearanceConfig = {
   accent: "#2563eb",
   density: "comfortable",
-  glassBlurPx: 28,
+  // Blur kaca besar (28px) di banyak permukaan adalah beban GPU terbesar
+  // di HP/laptop lemah; 16px terlihat hampir sama, jauh lebih ringan.
+  glassBlurPx: 16,
   reduceMotion: false,
   performanceMode: false,
   // Bawaan = tampilan yang sudah berjalan: latar Aurora, daftar baris,
@@ -2611,10 +2613,34 @@ function resolveWallpaper(value: unknown): WallpaperId {
   return id === "custom" && !customWallpaperDataUrl ? "aurora" : id;
 }
 
+const PERF_AUTO_MIGRATION_KEY = "remusepro_perf_auto_v1";
+
+// Perangkat lemah: inti CPU sedikit, RAM kecil, atau layar sentuh kecil.
+// Di perangkat seperti itu mode performa dinyalakan sekali secara
+// otomatis (pengguna tetap bisa mematikannya; migrasi tidak mengulang).
+function isWeakDevice(): boolean {
+  try {
+    const cores = navigator.hardwareConcurrency || 8;
+    const mem = (navigator as { deviceMemory?: number }).deviceMemory;
+    const coarseSmall =
+      window.matchMedia?.("(pointer: coarse)").matches && window.innerWidth < 900;
+    return cores <= 4 || (typeof mem === "number" && mem <= 4) || Boolean(coarseSmall);
+  } catch {
+    return false;
+  }
+}
+
 function loadAppearanceConfig(): AppearanceConfig {
   try {
     const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_APPEARANCE };
+    if (!raw) {
+      const fresh = { ...DEFAULT_APPEARANCE };
+      if (isWeakDevice()) fresh.performanceMode = true;
+      try {
+        localStorage.setItem(PERF_AUTO_MIGRATION_KEY, "1");
+      } catch {}
+      return fresh;
+    }
     const parsed = JSON.parse(raw) as Partial<AppearanceConfig>;
     const accent =
       typeof parsed.accent === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.accent.trim())
@@ -2624,12 +2650,19 @@ function loadAppearanceConfig(): AppearanceConfig {
     const glassBlurPx = Number.isFinite(Number(parsed.glassBlurPx))
       ? Math.max(0, Math.min(60, Math.round(Number(parsed.glassBlurPx))))
       : DEFAULT_APPEARANCE.glassBlurPx;
+    let performanceMode = Boolean(parsed.performanceMode);
+    try {
+      if (!localStorage.getItem(PERF_AUTO_MIGRATION_KEY)) {
+        localStorage.setItem(PERF_AUTO_MIGRATION_KEY, "1");
+        if (!performanceMode && isWeakDevice()) performanceMode = true;
+      }
+    } catch {}
     return {
       accent,
       density,
       glassBlurPx,
       reduceMotion: Boolean(parsed.reduceMotion),
-      performanceMode: Boolean(parsed.performanceMode),
+      performanceMode,
       wallpaper: resolveWallpaper(parsed.wallpaper),
       accountLayout: parsed.accountLayout === "grid" ? "grid" : "list",
       liquidGlass: parsed.liquidGlass !== false,
@@ -7791,6 +7824,21 @@ function restoreScrollPosition(): void {
 
 function rerenderPreservingScroll(): void {
   render();
+}
+
+// Render penuh membangun ulang seluruh DOM + memasang ulang ~900 listener,
+// jadi ledakan event snapshot dari backend (kuota, status, sinkronisasi)
+// tidak boleh memicu render satu-satu. Gabungkan jadi satu render per
+// frame dengan snapshot terbaru; rAF juga otomatis menunda saat jendela
+// tersembunyi, jadi tidak ada kerja sia-sia di latar belakang.
+let snapshotRenderRaf = 0;
+function scheduleSnapshotRender(): void {
+  if (snapshotRenderRaf) return;
+  snapshotRenderRaf = requestAnimationFrame(() => {
+    snapshotRenderRaf = 0;
+    render();
+    restoreScrollPosition();
+  });
 }
 
 function formatStorageBytes(bytes: number): string {
@@ -29174,8 +29222,7 @@ async function bootstrap(): Promise<void> {
     if (snapshot!.activeAccount || !snapshot!.switchingAccount) {
       optimisticSwitching = null;
     }
-    render();
-    restoreScrollPosition();
+    scheduleSnapshotRender();
       }),
       3000,
       "listen:manager-state-changed"
@@ -29184,7 +29231,7 @@ async function bootstrap(): Promise<void> {
       listen<DownloadNoticeEvent>("download-event", (event) => {
     downloadToast = event.payload;
     clearDownloadToastTimer();
-    rerenderPreservingScroll();
+    scheduleSnapshotRender();
     scheduleDownloadToastDismiss();
       }),
       3000,

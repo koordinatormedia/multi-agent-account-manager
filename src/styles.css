@@ -12892,6 +12892,15 @@ body.wx-col-resizing * {
   animation-duration: 0.001ms !important;
 }
 
+/* Mode performa: matikan SEMUA backdrop blur (ada 50+ aturan), bukan
+   hanya permukaan utama — blur latar adalah beban GPU terbesar. */
+:root[data-perf-mode="true"] *,
+:root[data-perf-mode="true"] *::before,
+:root[data-perf-mode="true"] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
 :root[data-perf-mode="true"] .desktop-shell.wx-desktop {
   background: var(--stage-bg);
 }
