@@ -1,5 +1,33 @@
 use super::*;
 
+/// Anggota CLI lokal hanya bisa jalan di desktop; di mobile ditolak dengan
+/// pesan jelas, sedangkan jalur grup dan akun biasa tetap jalan.
+#[cfg(desktop)]
+async fn execute_local_cli_bridge_turn(
+  ext: &ExternalAgentRecord,
+  prompt: &str,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<String, String> {
+  crate::group_transport::execute_local_cli_turn(ext, prompt, |partial| {
+    if let Some(ref tx) = progress_tx {
+      let _ = tx.send(partial);
+    }
+  })
+  .await
+}
+
+#[cfg(not(desktop))]
+async fn execute_local_cli_bridge_turn(
+  _ext: &ExternalAgentRecord,
+  _prompt: &str,
+  _progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<String, String> {
+  Err(
+    "Anggota CLI lokal hanya bisa dijalankan di desktop, bukan di HP. Pilih akun/anggota API atau target grup."
+      .to_string(),
+  )
+}
+
 impl SessionManager {
   #[cfg(desktop)]
   pub(crate) async fn list_bridge_accounts(&self) -> Vec<crate::browser_bridge::BridgeAccountItem> {
@@ -43,7 +71,6 @@ impl SessionManager {
     items
   }
 
-  #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn execute_bridge_ai_turn(
     self: &Arc<Self>,
@@ -69,7 +96,6 @@ impl SessionManager {
       .await
   }
 
-  #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn execute_bridge_ai_turn_with_options(
     self: &Arc<Self>,
@@ -165,12 +191,7 @@ impl SessionManager {
               .await
             }
             ExternalAgentKind::LocalCli => {
-              crate::group_transport::execute_local_cli_turn(&ext, prompt, |partial| {
-                if let Some(ref tx) = progress_tx {
-                  let _ = tx.send(partial);
-                }
-              })
-              .await
+              execute_local_cli_bridge_turn(&ext, prompt, progress_tx.clone()).await
             }
           }
         } => r,
@@ -397,7 +418,6 @@ impl SessionManager {
     Ok(dir.to_string_lossy().to_string())
   }
 
-  #[cfg(desktop)]
   pub async fn get_im_channel_statuses(&self) -> Vec<crate::storage::ImChannelRuntimeStatus> {
     let configs = {
       let locked = self.inner.lock().await;
@@ -406,7 +426,6 @@ impl SessionManager {
     self.im_channels.statuses(&configs)
   }
 
-  #[cfg(desktop)]
   pub(crate) async fn get_im_channel_config(
     &self,
     channel_id: &str,
@@ -421,13 +440,11 @@ impl SessionManager {
       .cloned()
   }
 
-  #[cfg(desktop)]
   pub(crate) async fn lookup_account_display(&self, key: &AccountKey) -> Option<String> {
     let locked = self.inner.lock().await;
     Self::resolve_member_alias_locked(&locked, key)
   }
 
-  #[cfg(desktop)]
   pub(crate) async fn list_im_group_summaries(&self) -> Vec<(String, String, &'static str)> {
     let locked = self.inner.lock().await;
     locked
@@ -436,17 +453,16 @@ impl SessionManager {
       .iter()
       .map(|g| {
         let mode = match g.workflow_mode {
-          GroupWorkflowMode::Parallel => "并发问答",
-          GroupWorkflowMode::Review => "协作评审",
-          GroupWorkflowMode::A2aRelay => "AI互传接力",
-          GroupWorkflowMode::Commander => "指挥官统筹",
+          GroupWorkflowMode::Parallel => "Paralel",
+          GroupWorkflowMode::Review => "Review kolaboratif",
+          GroupWorkflowMode::A2aRelay => "Relay AI (A2A)",
+          GroupWorkflowMode::Commander => "Komandan",
         };
         (g.id.clone(), g.name.clone(), mode)
       })
       .collect()
   }
 
-  #[cfg(desktop)]
   pub(crate) async fn update_im_wechat_cursor(&self, channel_id: &str, updates_buf: &str) {
     let mut locked = self.inner.lock().await;
     if let Some(ch) = locked
@@ -463,7 +479,50 @@ impl SessionManager {
     }
   }
 
-  #[cfg(desktop)]
+  pub(crate) async fn update_im_telegram_cursor(
+    &self,
+    channel_id: &str,
+    update_id: i64,
+    learn_chat_id: Option<&str>,
+  ) {
+    let mut locked = self.inner.lock().await;
+    if let Some(ch) = locked
+      .store
+      .settings
+      .im_channels
+      .iter_mut()
+      .find(|c| c.id == channel_id)
+    {
+      let mut changed = false;
+      if update_id > ch.telegram_last_update_id {
+        ch.telegram_last_update_id = update_id;
+        changed = true;
+      }
+      if let Some(chat_id) = learn_chat_id.map(str::trim).filter(|c| !c.is_empty()) {
+        if ch.telegram_chat_id.trim().is_empty() {
+          ch.telegram_chat_id = chat_id.to_string();
+          changed = true;
+        }
+      }
+      if changed {
+        locked.persist_or_notify(MessageWrites::Unchanged);
+      }
+    }
+  }
+
+  /// Cerminkan satu teks grup ke kanal IM yang terikat ke grup itu.
+  /// Kegagalan kanal tidak menggagalkan operasi grup pemanggilnya.
+  pub(crate) async fn mirror_group_text_to_im(&self, group_id: &str, text: &str) {
+    let configs = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.im_channels.clone()
+    };
+    self
+      .im_channels
+      .push_to_bound_group_channels(&configs, group_id, text)
+      .await;
+  }
+
   pub(crate) async fn rebind_im_channel_group(
     &self,
     app: &AppHandle,
@@ -486,14 +545,14 @@ impl SessionManager {
             .find(|g| g.name.to_ascii_lowercase().contains(&needle))
         })
         .map(|g| (g.id.clone(), g.name.clone()))
-        .ok_or_else(|| format!("未找到包含「{}」的群聊", keyword.trim()))?;
+        .ok_or_else(|| format!("Tidak ada grup yang mengandung \"{}\"", keyword.trim()))?;
       let ch = locked
         .store
         .settings
         .im_channels
         .iter_mut()
         .find(|c| c.id == channel_id)
-        .ok_or_else(|| "未找到对应的消息通道".to_string())?;
+        .ok_or_else(|| "Kanal pesan tidak ditemukan".to_string())?;
       ch.target_kind = crate::storage::ImChannelTargetKind::Group;
       ch.target_group_id = Some(matched.0.clone());
       locked.persist_metadata()?;
@@ -504,7 +563,6 @@ impl SessionManager {
     Ok((gid, gname))
   }
 
-  #[cfg(desktop)]
   pub(crate) async fn list_im_account_summaries(
     &self,
   ) -> Vec<(AccountKey, String, String, bool)> {
@@ -534,7 +592,6 @@ impl SessionManager {
     out
   }
 
-  #[cfg(desktop)]
   pub(crate) async fn rebind_im_channel_account(
     &self,
     app: &AppHandle,
@@ -544,7 +601,7 @@ impl SessionManager {
     let raw_kw = keyword.trim();
     let needle = raw_kw.to_ascii_lowercase();
     if needle.is_empty() {
-      return Err("请指定账号别名或平台名".to_string());
+      return Err("Sebutkan alias akun atau nama platform".to_string());
     }
     let (acc_key, display, snap) = {
       let mut locked = self.inner.lock().await;
@@ -589,7 +646,7 @@ impl SessionManager {
       let (key, display, _, _) = candidates
         .into_iter()
         .next()
-        .ok_or_else(|| format!("未找到包含「{raw_kw}」的账号"))?;
+        .ok_or_else(|| format!("Tidak ada akun yang mengandung \"{raw_kw}\""))?;
 
       let ch = locked
         .store
@@ -597,7 +654,7 @@ impl SessionManager {
         .im_channels
         .iter_mut()
         .find(|c| c.id == channel_id)
-        .ok_or_else(|| "未找到对应的消息通道".to_string())?;
+        .ok_or_else(|| "Kanal pesan tidak ditemukan".to_string())?;
       ch.target_kind = crate::storage::ImChannelTargetKind::Direct;
       ch.target_account = Some(key.clone());
       locked.persist_metadata()?;
@@ -608,7 +665,6 @@ impl SessionManager {
     Ok((acc_key, display))
   }
 
-  #[cfg(desktop)]
   pub(crate) async fn list_im_group_members(
     &self,
     group_id: &str,
@@ -619,7 +675,7 @@ impl SessionManager {
       .group_chats
       .iter()
       .find(|g| g.id == group_id)
-      .ok_or_else(|| "目标群聊不存在".to_string())?;
+      .ok_or_else(|| "Grup tujuan tidak ada".to_string())?;
     let mut rows = Vec::with_capacity(grp.members.len());
     for (idx, mk) in grp.members.iter().enumerate() {
       let pname = if mk.provider_id.as_str() == "api" {
@@ -649,7 +705,6 @@ impl SessionManager {
     Ok((grp.name.clone(), grp.workflow_mode, rows))
   }
 
-  #[cfg(desktop)]
   pub(crate) async fn set_im_group_workflow(
     &self,
     app: &AppHandle,
@@ -663,7 +718,7 @@ impl SessionManager {
         .group_chats
         .iter()
         .find(|g| g.id == group_id)
-        .ok_or_else(|| "目标群聊不存在".to_string())?;
+        .ok_or_else(|| "Grup tujuan tidak ada".to_string())?;
       (grp.name.clone(), grp.max_relay_hops)
     };
     let snap = self
@@ -671,15 +726,14 @@ impl SessionManager {
       .await?;
     self.emit_snapshot(app, &snap);
     let label = match mode {
-      GroupWorkflowMode::Parallel => "并发问答",
-      GroupWorkflowMode::Review => "协作评审",
-      GroupWorkflowMode::A2aRelay => "AI互传接力",
-      GroupWorkflowMode::Commander => "指挥官统筹",
+      GroupWorkflowMode::Parallel => "Paralel",
+      GroupWorkflowMode::Review => "Review kolaboratif",
+      GroupWorkflowMode::A2aRelay => "Relay AI (A2A)",
+      GroupWorkflowMode::Commander => "Komandan",
     };
     Ok((gname, label))
   }
 
-  #[cfg(desktop)]
   pub(crate) async fn set_im_group_commander(
     &self,
     app: &AppHandle,
@@ -688,7 +742,7 @@ impl SessionManager {
   ) -> Result<(String, String), String> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
-      return Err("请指定指挥官编号或名称，例如 `/commander 1`".to_string());
+      return Err("Sebutkan nomor atau nama komandan, contoh: `/commander 1`".to_string());
     }
     let (gname, hops, members) = {
       let locked = self.inner.lock().await;
@@ -697,7 +751,7 @@ impl SessionManager {
         .group_chats
         .iter()
         .find(|g| g.id == group_id)
-        .ok_or_else(|| "目标群聊不存在".to_string())?;
+        .ok_or_else(|| "Grup tujuan tidak ada".to_string())?;
       let mut list = Vec::with_capacity(grp.members.len());
       for (idx, mk) in grp.members.iter().enumerate() {
         let pname = resolve_provider(&mk.provider_id)
@@ -724,7 +778,7 @@ impl SessionManager {
           })
         })
     }
-    .ok_or_else(|| format!("群聊中未找到成员「{trimmed}」，发送 `/m` 可查看编号"))?
+    .ok_or_else(|| format!("Anggota \"{trimmed}\" tidak ada di grup. Kirim `/m` untuk melihat nomor anggota"))?
     .clone();
 
     let snap = self
@@ -742,7 +796,6 @@ impl SessionManager {
     Ok((gname, format!("{} · {}", picked.2, picked.3)))
   }
 
-  #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn dispatch_im_inbound_to_group(
     self: &Arc<Self>,
@@ -776,17 +829,17 @@ impl SessionManager {
 
     loop {
       tokio::select! {
-        _ = &mut cancel_rx => return Err("任务已取消".to_string()),
+        _ = &mut cancel_rx => return Err("Tugas dibatalkan".to_string()),
         _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
       }
 
       let (has_active, any_replies, finished_replies, first_err) = {
         let locked = self.inner.lock().await;
         let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
-          return Err("目标群聊已被删除".to_string());
+          return Err("Grup tujuan sudah dihapus".to_string());
         };
         let Some(u_pos) = grp.messages.iter().position(|m| m.id == user_msg_id) else {
-          return Err("未找到已派发的群聊消息".to_string());
+          return Err("Pesan grup yang dikirim tidak ditemukan".to_string());
         };
         let tail = &grp.messages[u_pos + 1..];
         let end_idx = tail
@@ -836,7 +889,7 @@ impl SessionManager {
           if let Some(err) = first_err {
             return Err(err);
           }
-          return Err("群聊成员暂未返回有效回复".to_string());
+          return Err("Anggota grup belum memberi balasan yang valid".to_string());
         }
 
         if reply_mode == crate::storage::ImChannelReplyMode::Summary {
@@ -845,7 +898,7 @@ impl SessionManager {
               .as_deref()
               .is_some_and(|s| s.starts_with("指挥汇总") || s == "综合定稿")
           }) {
-            return Ok(format!("[{speaker} · 汇总]\n{text}"));
+            return Ok(format!("[{speaker} · ringkasan]\n{text}"));
           }
           if finished_replies.len() == 1 {
             return Ok(finished_replies[0].2.clone());
@@ -857,8 +910,8 @@ impl SessionManager {
         let formatted = finished_replies
           .into_iter()
           .map(|(speaker, stage, text)| match stage {
-            Some(s) if !s.trim().is_empty() => format!("【{speaker} · {s}】\n{text}"),
-            _ => format!("【{speaker}】\n{text}"),
+            Some(s) if !s.trim().is_empty() => format!("[{speaker} · {s}]\n{text}"),
+            _ => format!("[{speaker}]\n{text}"),
           })
           .collect::<Vec<_>>()
           .join("\n\n---\n\n");
@@ -867,7 +920,6 @@ impl SessionManager {
     }
   }
 
-  #[cfg(desktop)]
   pub async fn save_im_channel(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -876,8 +928,9 @@ impl SessionManager {
     channel.name = channel.name.trim().to_string();
     if channel.name.is_empty() {
       channel.name = match channel.kind {
-        crate::storage::ImChannelKind::WechatIlink => "微信 iLink 助手".to_string(),
-        crate::storage::ImChannelKind::QqBot => "QQ 机器人".to_string(),
+        crate::storage::ImChannelKind::WechatIlink => "WeChat iLink".to_string(),
+        crate::storage::ImChannelKind::QqBot => "QQ Bot".to_string(),
+        crate::storage::ImChannelKind::Telegram => "Telegram".to_string(),
       };
     }
     if channel.id.trim().is_empty() {
@@ -896,6 +949,8 @@ impl SessionManager {
     channel.wechat_user_id = channel.wechat_user_id.trim().to_string();
     channel.qq_app_id = channel.qq_app_id.trim().to_string();
     channel.qq_client_secret = channel.qq_client_secret.trim().to_string();
+    channel.telegram_bot_token = channel.telegram_bot_token.trim().to_string();
+    channel.telegram_chat_id = channel.telegram_chat_id.trim().to_string();
     channel.allowed_senders = channel
       .allowed_senders
       .into_iter()
@@ -908,15 +963,34 @@ impl SessionManager {
       channel.allowed_senders.push(channel.wechat_user_id.clone());
     }
 
+    if channel.kind == crate::storage::ImChannelKind::Telegram
+      && !channel.telegram_chat_id.is_empty()
+      && channel.telegram_chat_id.parse::<i64>().is_err()
+      && !channel.telegram_chat_id.starts_with('@')
+    {
+      return Err(
+        "Chat ID Telegram harus berupa angka (bisa negatif untuk grup) atau @username kanal"
+          .to_string(),
+      );
+    }
     if channel.enabled {
       match channel.kind {
         crate::storage::ImChannelKind::WechatIlink if channel.wechat_bot_token.is_empty() => {
-          return Err("启用微信 iLink 前请先扫码绑定登录".to_string());
+          return Err(
+            "Login dulu lewat QR WeChat iLink sebelum mengaktifkan kanal ini".to_string(),
+          );
         }
         crate::storage::ImChannelKind::QqBot
           if channel.qq_app_id.is_empty() || channel.qq_client_secret.is_empty() =>
         {
-          return Err("启用 QQ 机器人前请填写 AppID 与 AppSecret".to_string());
+          return Err(
+            "Isi AppID dan AppSecret QQ Bot sebelum mengaktifkan kanal ini".to_string(),
+          );
+        }
+        crate::storage::ImChannelKind::Telegram if channel.telegram_bot_token.is_empty() => {
+          return Err(
+            "Isi token bot Telegram dari @BotFather sebelum mengaktifkan kanal ini".to_string(),
+          );
         }
         _ => {}
       }
@@ -924,16 +998,32 @@ impl SessionManager {
 
     let (all_channels, snap) = {
       let mut locked = self.inner.lock().await;
-      let existing_buf = locked
+      let existing = locked
         .store
         .settings
         .im_channels
         .iter()
         .find(|c| c.id == channel.id)
-        .map(|c| c.wechat_updates_buf.clone())
-        .unwrap_or_default();
-      if channel.wechat_updates_buf.is_empty() && !existing_buf.is_empty() {
-        channel.wechat_updates_buf = existing_buf;
+        .cloned();
+      if let Some(existing) = existing {
+        if channel.wechat_updates_buf.is_empty() && !existing.wechat_updates_buf.is_empty() {
+          channel.wechat_updates_buf = existing.wechat_updates_buf.clone();
+        }
+        if channel.telegram_chat_id.is_empty() && !existing.telegram_chat_id.is_empty() {
+          channel.telegram_chat_id = existing.telegram_chat_id.clone();
+        }
+        // Token diganti = bot lain; update_id bot lama tidak berlaku untuk
+        // bot baru, jadi cursor diulang dari awal agar pesan tidak terlewat.
+        let token_changed = !existing.telegram_bot_token.trim().is_empty()
+          && !channel.telegram_bot_token.is_empty()
+          && existing.telegram_bot_token.trim() != channel.telegram_bot_token;
+        if token_changed {
+          channel.telegram_last_update_id = 0;
+        } else if channel.telegram_last_update_id == 0
+          && existing.telegram_last_update_id != 0
+        {
+          channel.telegram_last_update_id = existing.telegram_last_update_id;
+        }
       }
       if let Some(pos) = locked
         .store
@@ -961,7 +1051,6 @@ impl SessionManager {
     Ok((snap, statuses))
   }
 
-  #[cfg(desktop)]
   pub async fn delete_im_channel(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -973,7 +1062,7 @@ impl SessionManager {
       let before = locked.store.settings.im_channels.len();
       locked.store.settings.im_channels.retain(|c| c.id != trimmed);
       if locked.store.settings.im_channels.len() == before {
-        return Err("未找到对应的外部消息通道".to_string());
+        return Err("Kanal pesan eksternal tidak ditemukan".to_string());
       }
       locked.persist_metadata()?;
       self.mark_store_dirty();

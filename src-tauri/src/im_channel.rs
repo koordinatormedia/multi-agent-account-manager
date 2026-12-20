@@ -171,7 +171,7 @@ pub fn split_text_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Vec
       break;
     }
     if chunks.len() + 1 == cap {
-      let suffix = "\n…（回复过长已截断，请在叠号桌面端查看全文）";
+      let suffix = "\n…（balasan terlalu panjang dan dipotong, lihat teks lengkap di aplikasi Remuse-pro）";
       let take_len = limit.saturating_sub(suffix.chars().count()).max(80);
       let mut s: String = chars[idx..(idx + take_len).min(chars.len())]
         .iter()
@@ -212,6 +212,13 @@ pub fn is_sender_allowed(cfg: &ImChannelConfig, sender_id: &str) -> bool {
   if cfg.kind == ImChannelKind::WechatIlink
     && !cfg.wechat_user_id.trim().is_empty()
     && cfg.wechat_user_id.trim() == target
+  {
+    return true;
+  }
+  // DM Telegram pemilik: chat_id DM sama dengan id pengirimnya sendiri.
+  if cfg.kind == ImChannelKind::Telegram
+    && !cfg.telegram_chat_id.trim().is_empty()
+    && cfg.telegram_chat_id.trim() == target
   {
     return true;
   }
@@ -329,31 +336,83 @@ pub enum OutboundSink {
     is_group_peer: bool,
     msg_id: String,
   },
+  Telegram {
+    client: reqwest::Client,
+    bot_token: String,
+    chat_id: String,
+  },
+}
+
+/// Token bot Telegram tidak boleh pernah muncul di log/error/status:
+/// pesan error reqwest memuat URL lengkap (yang berisi token), jadi URL
+/// dibuang dan sisa teks dibersihkan dari token bila masih tersisa.
+fn redact_telegram_token(text: &str, bot_token: &str) -> String {
+  let token = bot_token.trim();
+  if token.is_empty() {
+    return text.to_string();
+  }
+  text.replace(token, "***")
+}
+
+fn telegram_request_error(err: reqwest::Error, bot_token: &str) -> String {
+  redact_telegram_token(&err.without_url().to_string(), bot_token)
+}
+
+fn telegram_api_url(bot_token: &str, method: &str) -> String {
+  format!(
+    "https://api.telegram.org/bot{}/{method}",
+    bot_token.trim()
+  )
+}
+
+fn telegram_chat_id_value(chat_id: &str) -> Value {
+  let trimmed = chat_id.trim();
+  match trimmed.parse::<i64>() {
+    Ok(n) => json!(n),
+    Err(_) => json!(trimmed),
+  }
 }
 
 impl OutboundSink {
   pub async fn send_typing(&self) {
-    if let OutboundSink::Wechat {
-      client,
-      base_url,
-      bot_token,
-      to_user_id,
-      context_token,
-    } = self
-    {
-      let url = format!("{}/ilink/bot/sendtyping", normalize_wechat_base_url(base_url));
-      let _ = client
-        .post(&url)
-        .headers(build_wechat_headers(Some(bot_token)))
-        .json(&json!({
-          "ilink_user_id": to_user_id,
-          "typing_ticket": "",
-          "status": 1,
-          "context_token": context_token,
-          "base_info": { "channel_version": "1.0.3" }
-        }))
-        .send()
-        .await;
+    match self {
+      OutboundSink::Wechat {
+        client,
+        base_url,
+        bot_token,
+        to_user_id,
+        context_token,
+      } => {
+        let url = format!("{}/ilink/bot/sendtyping", normalize_wechat_base_url(base_url));
+        let _ = client
+          .post(&url)
+          .headers(build_wechat_headers(Some(bot_token)))
+          .json(&json!({
+            "ilink_user_id": to_user_id,
+            "typing_ticket": "",
+            "status": 1,
+            "context_token": context_token,
+            "base_info": { "channel_version": "1.0.3" }
+          }))
+          .send()
+          .await;
+      }
+      OutboundSink::Telegram {
+        client,
+        bot_token,
+        chat_id,
+      } => {
+        // Best-effort saja: kegagalan indikator mengetik tidak menggagalkan balasan.
+        let _ = client
+          .post(telegram_api_url(bot_token, "sendChatAction"))
+          .json(&json!({
+            "chat_id": telegram_chat_id_value(chat_id),
+            "action": "typing",
+          }))
+          .send()
+          .await;
+      }
+      OutboundSink::Qq { .. } => {}
     }
   }
 
@@ -362,7 +421,7 @@ impl OutboundSink {
     let final_text = if cleaned.is_empty() {
       let low = raw_text.to_ascii_lowercase();
       if low.contains("```note_action") || low.contains("```note-action") || low.contains("```noteaction") {
-        "已完成笔记本操作。".to_string()
+        "Operasi catatan selesai.".to_string()
       } else {
         raw_text.trim().to_string()
       }
@@ -467,6 +526,54 @@ impl OutboundSink {
         }
         Ok(())
       }
+      OutboundSink::Telegram {
+        client,
+        bot_token,
+        chat_id,
+      } => {
+        if chat_id.trim().is_empty() {
+          return Err(
+            "Chat ID Telegram belum diketahui, kirim pesan ke bot dulu agar terdeteksi"
+              .to_string(),
+          );
+        }
+        let url = telegram_api_url(bot_token, "sendMessage");
+        // Batas Telegram 4096 karakter per pesan; 3500 memberi ruang aman.
+        for chunk in split_text_chunks(&final_text, 3500, 8) {
+          let resp = client
+            .post(&url)
+            .json(&json!({
+              "chat_id": telegram_chat_id_value(chat_id),
+              "text": chunk,
+            }))
+            .send()
+            .await
+            .map_err(|e| {
+              format!(
+                "Gagal mengirim pesan Telegram: {}",
+                telegram_request_error(e, bot_token)
+              )
+            })?;
+          let status = resp.status();
+          let body = resp.text().await.unwrap_or_default();
+          let parsed = serde_json::from_str::<Value>(&body).ok();
+          let ok = parsed
+            .as_ref()
+            .and_then(|v| v.get("ok"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+          if !status.is_success() || !ok {
+            let description = parsed
+              .as_ref()
+              .and_then(|v| v.get("description"))
+              .and_then(|v| v.as_str())
+              .map(|d| redact_telegram_token(d, bot_token))
+              .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(format!("Telegram menolak pesan: {description}"));
+          }
+        }
+        Ok(())
+      }
     }
   }
 }
@@ -494,6 +601,7 @@ pub fn build_wechat_send_payload(to_user_id: &str, context_token: &str, text: &s
   })
 }
 
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub async fn start_wechat_qr_login(raw_base_url: &str) -> Result<ImWechatQrStartResult, String> {
   let base_url = validate_wechat_base_url(raw_base_url)?;
   let client = crate::platform::new_reqwest_client_builder()
@@ -537,6 +645,7 @@ pub async fn start_wechat_qr_login(raw_base_url: &str) -> Result<ImWechatQrStart
   })
 }
 
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub async fn poll_wechat_qr_login(
   raw_base_url: &str,
   qrcode: &str,
@@ -821,6 +930,102 @@ pub fn parse_qq_dispatch_event(
   }
 }
 
+/// Satu update Telegram hasil parse. `message` None berarti update diabaikan
+/// (tanpa teks, dari bot, perintah untuk bot lain), tetapi `update_id` tetap
+/// dikembalikan agar offset long-poll bisa dimajukan dan update yang sama
+/// tidak diambil berulang-ulang.
+#[derive(Debug, Clone)]
+pub struct TelegramParsedUpdate {
+  pub update_id: i64,
+  pub chat_id: String,
+  pub message: Option<InboundMessage>,
+}
+
+pub fn parse_telegram_updates(
+  val: &Value,
+  cfg: &ImChannelConfig,
+  bot_username: &str,
+) -> Vec<TelegramParsedUpdate> {
+  let Some(updates) = val.get("result").and_then(|v| v.as_array()) else {
+    return Vec::new();
+  };
+  let own_username = bot_username.trim().trim_start_matches('@');
+  let mut out = Vec::with_capacity(updates.len());
+  for update in updates {
+    let Some(update_id) = update.get("update_id").and_then(|v| v.as_i64()) else {
+      continue;
+    };
+    let message = update.get("message");
+    let chat = message.and_then(|m| m.get("chat"));
+    let chat_id = chat
+      .and_then(|c| c.get("id"))
+      .and_then(|v| v.as_i64())
+      .map(|n| n.to_string())
+      .unwrap_or_default();
+    let parsed = (|| -> Option<InboundMessage> {
+      let message = message?;
+      let text = message.get("text")?.as_str()?.trim().to_string();
+      if text.is_empty() {
+        return None;
+      }
+      let from = message.get("from")?;
+      if from.get("is_bot").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+      }
+      let sender_id = from.get("id")?.as_i64()?.to_string();
+      if chat_id.is_empty() {
+        return None;
+      }
+      // Perintah grup Telegram berbentuk /m@NamaBot. Perintah yang ditujukan
+      // ke bot lain bukan untuk kita.
+      if let Some(first_token) = text.split_whitespace().next() {
+        if first_token.starts_with('/') {
+          if let Some((_, mentioned)) = first_token.split_once('@') {
+            if !mentioned.eq_ignore_ascii_case(own_username) {
+              return None;
+            }
+          }
+        }
+      }
+      let display_name = from
+        .get("first_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+          from
+            .get("username")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(&sender_id)
+        .to_string();
+      let chat_type = chat
+        .and_then(|c| c.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("private");
+      Some(InboundMessage {
+        channel_id: cfg.id.clone(),
+        channel_name: cfg.name.clone(),
+        kind: ImChannelKind::Telegram,
+        sender_id,
+        sender_label: format!("Telegram · {display_name}"),
+        peer_id: chat_id.clone(),
+        is_group_peer: chat_type != "private",
+        reply_token: String::new(),
+        text,
+      })
+    })();
+    out.push(TelegramParsedUpdate {
+      update_id,
+      chat_id,
+      message: parsed,
+    });
+  }
+  out
+}
+
 pub enum ImCommand {
   Help,
   ListGroups,
@@ -837,20 +1042,24 @@ pub enum ImCommand {
 
 pub fn parse_workflow_mode_arg(raw: &str) -> Option<GroupWorkflowMode> {
   match raw.trim().to_ascii_lowercase().as_str() {
-    "1" | "并行" | "并发" | "并发问答" | "parallel" => Some(GroupWorkflowMode::Parallel),
+    "1" | "paralel" | "并行" | "并发" | "并发问答" | "parallel" => {
+      Some(GroupWorkflowMode::Parallel)
+    }
     "2" | "评审" | "协作评审" | "review" => Some(GroupWorkflowMode::Review),
     "3" | "接力" | "互传" | "ai互传接力" | "a2a" | "relay" => Some(GroupWorkflowMode::A2aRelay),
-    "4" | "指挥官" | "统筹" | "指挥官统筹" | "commander" => Some(GroupWorkflowMode::Commander),
+    "4" | "komandan" | "指挥官" | "统筹" | "指挥官统筹" | "commander" => {
+      Some(GroupWorkflowMode::Commander)
+    }
     _ => None,
   }
 }
 
 pub fn workflow_mode_label(mode: GroupWorkflowMode) -> &'static str {
   match mode {
-    GroupWorkflowMode::Parallel => "并发问答",
-    GroupWorkflowMode::Review => "协作评审",
-    GroupWorkflowMode::A2aRelay => "AI互传接力",
-    GroupWorkflowMode::Commander => "指挥官统筹",
+    GroupWorkflowMode::Parallel => "Paralel",
+    GroupWorkflowMode::Review => "Review kolaboratif",
+    GroupWorkflowMode::A2aRelay => "Relay AI (A2A)",
+    GroupWorkflowMode::Commander => "Komandan",
   }
 }
 
@@ -940,7 +1149,13 @@ pub fn parse_im_command(raw_text: &str) -> Option<ImCommand> {
     return None;
   };
   let mut split = normalized.splitn(2, char::is_whitespace);
-  let cmd = split.next().unwrap_or("").to_ascii_lowercase();
+  // Di grup Telegram perintah berbentuk /m@NamaBot; akhiran @... dibuang.
+  let cmd_token = split.next().unwrap_or("");
+  let cmd = cmd_token
+    .split('@')
+    .next()
+    .unwrap_or("")
+    .to_ascii_lowercase();
   let arg = split.next().unwrap_or("").trim().to_string();
   Some(match cmd.as_str() {
     "/help" | "/h" | "/?" | "/start" => ImCommand::Help,
@@ -979,6 +1194,12 @@ pub fn is_im_admin(cfg: &ImChannelConfig, sender_id: &str) -> bool {
   let owner = cfg.wechat_user_id.trim();
   if !owner.is_empty() && clean_sender == owner {
     return true;
+  }
+  if cfg.kind == ImChannelKind::Telegram {
+    let chat_id = cfg.telegram_chat_id.trim();
+    if !chat_id.is_empty() && clean_sender == chat_id {
+      return true;
+    }
   }
   cfg
     .allowed_senders
@@ -1032,9 +1253,9 @@ impl ImChannelRuntime {
             running: false,
             connected: false,
             state_label: if cfg.enabled {
-              "待启动".to_string()
+              "Menunggu start".to_string()
             } else {
-              "未启用".to_string()
+              "Tidak aktif".to_string()
             },
             last_error: None,
             last_inbound_at_ms: None,
@@ -1057,7 +1278,7 @@ impl ImChannelRuntime {
       for st in st_map.values_mut() {
         st.running = false;
         st.connected = false;
-        st.state_label = "已停止".to_string();
+        st.state_label = "Berhenti".to_string();
       }
     }
     if let Ok(mut sinks) = self.last_sinks.lock() {
@@ -1082,12 +1303,37 @@ impl ImChannelRuntime {
             && cfg.target_kind == ImChannelTargetKind::Group
             && cfg.target_group_id.as_deref() == Some(group_id)
         })
-        .filter_map(|cfg| map.get(&cfg.id).cloned())
+        .filter_map(|cfg| {
+          // Telegram cukup token + chat_id dari konfigurasi, jadi cermin grup
+          // jalan walau belum pernah ada pesan masuk. WeChat/QQ butuh sink
+          // dari pesan masuk terakhir (context token / msg id).
+          if cfg.kind == ImChannelKind::Telegram
+            && !cfg.telegram_bot_token.trim().is_empty()
+            && !cfg.telegram_chat_id.trim().is_empty()
+          {
+            match crate::platform::new_reqwest_client_builder()
+              .timeout(Duration::from_secs(30))
+              .build()
+            {
+              Ok(client) => {
+                return Some(OutboundSink::Telegram {
+                  client,
+                  bot_token: cfg.telegram_bot_token.trim().to_string(),
+                  chat_id: cfg.telegram_chat_id.trim().to_string(),
+                });
+              }
+              Err(err) => {
+                eprintln!("[im_channel] Gagal membuat klien Telegram untuk cermin grup: {err}");
+              }
+            }
+          }
+          map.get(&cfg.id).cloned()
+        })
         .collect()
     };
     for sink in sinks {
       if let Err(err) = sink.send_text(text).await {
-        eprintln!("[im_channel] 群汇报推送 IM 失败 ({group_id}): {err}");
+        eprintln!("[im_channel] Gagal mencerminkan pesan grup ke kanal IM ({group_id}): {err}");
       }
     }
   }
@@ -1110,9 +1356,9 @@ impl ImChannelRuntime {
             running: ch.enabled,
             connected: false,
             state_label: if ch.enabled {
-              "正在连接...".to_string()
+              "Menghubungkan...".to_string()
             } else {
-              "未启用".to_string()
+              "Tidak aktif".to_string()
             },
             last_error: None,
             last_inbound_at_ms: None,
@@ -1143,6 +1389,11 @@ impl ImChannelRuntime {
         ImChannelKind::QqBot => {
           tauri::async_runtime::spawn(async move {
             run_qq_bot_worker(runtime, mgr_clone, app_clone, ch, gen_id, stop_rx).await;
+          });
+        }
+        ImChannelKind::Telegram => {
+          tauri::async_runtime::spawn(async move {
+            run_telegram_worker(runtime, mgr_clone, app_clone, ch, gen_id, stop_rx).await;
           });
         }
       }
@@ -1186,7 +1437,7 @@ async fn handle_inbound_message(
 
   if !is_sender_allowed(&cfg, &msg.sender_id) {
     let reject = format!(
-      "未授权访问（你的发送者 ID：{}）。\n请先在叠号桌面端「设置 → 外部消息通道」把该 ID 加入白名单。",
+      "Akses belum diizinkan (ID pengirim kamu: {}).\nTambahkan ID itu ke daftar putih di aplikasi Remuse-pro (Pengaturan → Kanal pesan eksternal).",
       msg.sender_id
     );
     let _ = sink.send_text(&reject).await;
@@ -1198,7 +1449,7 @@ async fn handle_inbound_message(
   }
 
   if let Some(cmd) = parse_im_command(&msg.text) {
-    let help_text = "叠号控制指令：\n• /m：查看当前群成员与编号（配合 @1 或 @平台名 点名）\n• /mode [并行|评审|接力|指挥官]：查看或切换群聊模式\n• /commander 编号或名称：指定群指挥官\n• /group [群名]：查看全部群聊 / 切换目标群\n• /accounts：查看全部账号，/chat 账号名：切单聊\n• /status：查看当前绑定目标与模式\n• @1 @3 问题 或 @muse 问题：指定 1 个或多个成员回复";
+    let help_text = "Perintah kontrol Remuse-pro:\n• /m — lihat anggota grup dan nomornya (pakai @1 atau @nama untuk menyebut anggota)\n• /mode [paralel|review|relay|komandan] — lihat atau ganti mode grup\n• /commander <nomor/nama> — tentukan komandan grup\n• /group [nama grup] — lihat semua grup / pindah grup tujuan\n• /accounts — lihat semua akun; /chat <nama akun> — pindah ke chat langsung\n• /status — lihat tujuan dan mode saat ini\n• @1 @3 pertanyaan atau @muse pertanyaan — minta anggota tertentu menjawab";
     let needs_admin = matches!(
       cmd,
       ImCommand::ListMembers
@@ -1211,16 +1462,16 @@ async fn handle_inbound_message(
         | ImCommand::UseTarget(_)
     );
     let reply = if needs_admin && !is_im_admin(&cfg, &msg.sender_id) {
-      "仅管理员白名单内的发送者可执行管理指令（开启“允许所有人”时普通成员仅可正常提问）。".to_string()
+      "Hanya pengirim di daftar putih admin yang bisa memakai perintah pengelolaan (bila \"izinkan semua\" aktif, anggota biasa hanya bisa bertanya seperti biasa).".to_string()
     } else {
       match cmd {
       ImCommand::Help => help_text.to_string(),
       ImCommand::Unknown(raw_cmd) => {
-        format!("未知指令：{raw_cmd}\n（以 `/` 开头为叠号控制命令，不会发给 AI）\n\n{help_text}")
+        format!("Perintah tidak dikenal: {raw_cmd}\n(Pesan diawali `/` adalah perintah kontrol Remuse-pro dan tidak diteruskan ke AI)\n\n{help_text}")
       }
       ImCommand::ListMembers => {
         if cfg.target_kind != ImChannelTargetKind::Group || cfg.target_group_id.is_none() {
-          "当前处于单聊模式，请先发送 `/group 群名` 切换到群聊。".to_string()
+          "Saat ini mode chat langsung. Kirim `/group <nama grup>` dulu untuk pindah ke grup.".to_string()
         } else {
           let gid = cfg.target_group_id.as_deref().unwrap_or("");
           match mgr.list_im_group_members(gid).await {
@@ -1230,10 +1481,10 @@ async fn handle_inbound_message(
                 .map(|(num, _, pname, alias, is_cmd, avail)| {
                   let mut tags = Vec::new();
                   if is_cmd {
-                    tags.push("指挥官");
+                    tags.push("komandan");
                   }
                   if !avail {
-                    tags.push("未登录");
+                    tags.push("belum login");
                   }
                   let tag_str = if tags.is_empty() {
                     String::new()
@@ -1245,7 +1496,7 @@ async fn handle_inbound_message(
                 .collect::<Vec<_>>()
                 .join("\n");
               format!(
-                "群聊「{gname}」（模式：{}）：\n{lines}\n\n支持发 `@1 @2 问题` 或 `@muse 问题` 指定成员回复。",
+                "Grup \"{gname}\" (mode: {}):\n{lines}\n\nKirim `@1 @2 pertanyaan` atau `@muse pertanyaan` untuk meminta anggota tertentu menjawab.",
                 workflow_mode_label(gmode)
               )
             }
@@ -1255,37 +1506,37 @@ async fn handle_inbound_message(
       }
       ImCommand::Mode(arg) => {
         if cfg.target_kind != ImChannelTargetKind::Group || cfg.target_group_id.is_none() {
-          "当前处于单聊模式，请先发送 `/group 群名` 切换到群聊后再切模式。".to_string()
+          "Saat ini mode chat langsung. Kirim `/group <nama grup>` dulu, baru ganti mode.".to_string()
         } else {
           let gid = cfg.target_group_id.as_deref().unwrap_or("");
           if arg.is_empty() {
             match mgr.list_im_group_members(gid).await {
               Ok((gname, gmode, _)) => format!(
-                "群聊「{gname}」当前模式：{}\n\n发送 `/mode <模式>` 切换：\n1. 并行（并发问答）\n2. 评审（协作评审）\n3. 接力（AI互传接力）\n4. 指挥官（指挥官统筹）",
+                "Mode grup \"{gname}\" saat ini: {}\n\nKirim `/mode <mode>` untuk mengganti:\n1. paralel\n2. review\n3. relay\n4. komandan",
                 workflow_mode_label(gmode)
               ),
               Err(err) => err,
             }
           } else if let Some(next_mode) = parse_workflow_mode_arg(&arg) {
             match mgr.set_im_group_workflow(&app, gid, next_mode).await {
-              Ok((gname, label)) => format!("群聊「{gname}」已切换为：{label}"),
+              Ok((gname, label)) => format!("Mode grup \"{gname}\" diganti menjadi: {label}"),
               Err(err) => err,
             }
           } else {
-            "未识别的模式「".to_string()
+            "Mode tidak dikenal: \"".to_string()
               + &arg
-              + "」。可选：并行 / 评审 / 接力 / 指挥官（或数字 1~4）。"
+              + "\". Pilihan: paralel / review / relay / komandan (atau angka 1-4)."
           }
         }
       }
       ImCommand::Commander(arg) => {
         if cfg.target_kind != ImChannelTargetKind::Group || cfg.target_group_id.is_none() {
-          "当前处于单聊模式，请先发送 `/group 群名` 切换到群聊。".to_string()
+          "Saat ini mode chat langsung. Kirim `/group <nama grup>` dulu untuk pindah ke grup.".to_string()
         } else {
           let gid = cfg.target_group_id.as_deref().unwrap_or("");
           match mgr.set_im_group_commander(&app, gid, &arg).await {
             Ok((gname, label)) => {
-              format!("群聊「{gname}」已切换为指挥官模式，指挥官：{label}")
+              format!("Grup \"{gname}\" kini mode komandan, komandannya: {label}")
             }
             Err(err) => err,
           }
@@ -1294,7 +1545,7 @@ async fn handle_inbound_message(
       ImCommand::ListGroups => {
         let groups = mgr.list_im_group_summaries().await;
         if groups.is_empty() {
-          "当前叠号中暂无群聊，请先在桌面端创建一个群聊。".to_string()
+          "Belum ada grup di Remuse-pro. Buat grup dulu di aplikasi.".to_string()
         } else {
           let lines = groups
             .into_iter()
@@ -1302,21 +1553,21 @@ async fn handle_inbound_message(
               let active_mark = if cfg.target_kind == ImChannelTargetKind::Group
                 && cfg.target_group_id.as_deref() == Some(gid.as_str())
               {
-                " [当前]"
+                " [aktif]"
               } else {
                 ""
               };
-              format!("• {name}（{mode}）{active_mark}")
+              format!("• {name} ({mode}){active_mark}")
             })
             .collect::<Vec<_>>()
             .join("\n");
-          format!("可用群聊：\n{lines}\n\n发送 `/group 群名` 或 `/use 群名` 可切换目标群。")
+          format!("Grup yang tersedia:\n{lines}\n\nKirim `/group <nama grup>` atau `/use <nama grup>` untuk pindah grup tujuan.")
         }
       }
       ImCommand::ListAccounts => {
         let accounts = mgr.list_im_account_summaries().await;
         if accounts.is_empty() {
-          "当前叠号中暂无账号，请先在桌面端添加或登录账号。".to_string()
+          "Belum ada akun di Remuse-pro. Tambahkan atau login akun dulu di aplikasi.".to_string()
         } else {
           let lines = accounts
             .into_iter()
@@ -1324,22 +1575,22 @@ async fn handle_inbound_message(
               let active_mark = if cfg.target_kind == ImChannelTargetKind::Direct
                 && cfg.target_account.as_ref() == Some(&key)
               {
-                " [当前]"
+                " [aktif]"
               } else {
                 ""
               };
-              let auth_tag = if authed { "" } else { "（未登录）" };
+              let auth_tag = if authed { "" } else { " (belum login)" };
               format!("• {pname} · {alias}{auth_tag}{active_mark}")
             })
             .collect::<Vec<_>>()
             .join("\n");
-          format!("可用账号：\n{lines}\n\n发送 `/chat 账号名` 可切换到该账号单聊。")
+          format!("Akun yang tersedia:\n{lines}\n\nKirim `/chat <nama akun>` untuk pindah ke chat langsung akun itu.")
         }
       }
       ImCommand::Status => {
         let mode_label = match cfg.reply_mode {
-          ImChannelReplyMode::Summary => "智能汇总",
-          ImChannelReplyMode::All => "全部成员回复",
+          ImChannelReplyMode::Summary => "Ringkasan cerdas",
+          ImChannelReplyMode::All => "Semua balasan anggota",
         };
         let target_desc = match cfg.target_kind {
           ImChannelTargetKind::Group => {
@@ -1350,10 +1601,10 @@ async fn handle_inbound_message(
                 .into_iter()
                 .find(|(id, _, _)| id == gid)
                 .map(|(_, n, _)| n)
-                .unwrap_or_else(|| "未找到群聊".to_string()),
-              None => "未绑定群聊".to_string(),
+                .unwrap_or_else(|| "grup tidak ditemukan".to_string()),
+              None => "belum terikat ke grup".to_string(),
             };
-            format!("群聊「{gname}」")
+            format!("Grup \"{gname}\"")
           }
           ImChannelTargetKind::Direct => {
             if let Some(ref key) = cfg.target_account {
@@ -1361,19 +1612,19 @@ async fn handle_inbound_message(
                 .lookup_account_display(key)
                 .await
                 .unwrap_or_else(|| format!("{}::{}", key.provider_id.as_str(), key.uuid));
-              format!("单聊「{alias}」")
+              format!("Chat langsung \"{alias}\"")
             } else {
-              "未绑定单聊账号".to_string()
+              "belum terikat ke akun chat langsung".to_string()
             }
           }
         };
         format!(
-          "通道：{}（{}）\n绑定目标：{}\n回复模式：{}",
+          "Kanal: {} ({})\nTujuan: {}\nMode balasan: {}",
           cfg.name,
-          if cfg.kind == ImChannelKind::WechatIlink {
-            "微信 iLink"
-          } else {
-            "QQ 机器人"
+          match cfg.kind {
+            ImChannelKind::WechatIlink => "WeChat iLink",
+            ImChannelKind::QqBot => "QQ Bot",
+            ImChannelKind::Telegram => "Telegram",
           },
           target_desc,
           mode_label
@@ -1381,45 +1632,45 @@ async fn handle_inbound_message(
       }
       ImCommand::UseGroup(keyword) => {
         if keyword.is_empty() {
-          "请指定群名关键词，例如：`/group 研发群`".to_string()
+          "Sebutkan kata kunci nama grup, contoh: `/group Grup Saya`".to_string()
         } else {
           match mgr
             .rebind_im_channel_group(&app, &channel_id, &keyword)
             .await
           {
-            Ok((_gid, name)) => format!("已切换绑定群聊为：「{name}」"),
+            Ok((_gid, name)) => format!("Grup tujuan diganti menjadi: \"{name}\""),
             Err(err) => err,
           }
         }
       }
       ImCommand::UseAccount(keyword) => {
         if keyword.is_empty() {
-          "请指定账号名称关键词，例如：`/chat muse`".to_string()
+          "Sebutkan kata kunci nama akun, contoh: `/chat muse`".to_string()
         } else {
           match mgr
             .rebind_im_channel_account(&app, &channel_id, &keyword)
             .await
           {
-            Ok((_key, label)) => format!("已切换绑定单聊账号为：「{label}」"),
+            Ok((_key, label)) => format!("Akun chat langsung diganti menjadi: \"{label}\""),
             Err(err) => err,
           }
         }
       }
       ImCommand::UseTarget(keyword) => {
         if keyword.is_empty() {
-          "请指定目标群聊或账号关键词，例如：`/use 群聊1` 或 `/use muse`".to_string()
+          "Sebutkan kata kunci grup atau akun tujuan, contoh: `/use Grup 1` atau `/use muse`".to_string()
         } else {
           match mgr
             .rebind_im_channel_group(&app, &channel_id, &keyword)
             .await
           {
-            Ok((_gid, name)) => format!("已切换绑定群聊为：「{name}」"),
+            Ok((_gid, name)) => format!("Grup tujuan diganti menjadi: \"{name}\""),
             Err(_) => match mgr
               .rebind_im_channel_account(&app, &channel_id, &keyword)
               .await
             {
-              Ok((_key, label)) => format!("已切换绑定单聊账号为：「{label}」"),
-              Err(_) => format!("未找到包含「{keyword}」的群聊或账号，可发送 `/groups` 或 `/accounts` 查看列表。"),
+              Ok((_key, label)) => format!("Akun chat langsung diganti menjadi: \"{label}\""),
+              Err(_) => format!("Tidak ada grup atau akun yang mengandung \"{keyword}\". Kirim `/groups` atau `/accounts` untuk melihat daftar."),
             },
           }
         }
@@ -1449,7 +1700,7 @@ async fn handle_inbound_message(
         cancel_fwd.abort();
         if !*stop_rx.borrow() {
           let _ = sink
-            .send_text("当前通道尚未绑定目标群聊，请在叠号设置或发送 `/group 群名` 进行绑定。")
+            .send_text("Kanal ini belum terikat ke grup tujuan. Atur di pengaturan Remuse-pro atau kirim `/group <nama grup>`.")
             .await;
         }
         return;
@@ -1482,7 +1733,7 @@ async fn handle_inbound_message(
         cancel_fwd.abort();
         if !*stop_rx.borrow() {
           let _ = sink
-            .send_text("当前通道尚未绑定单聊账号，请在叠号「设置 → 外部消息通道」选择目标账号。")
+            .send_text("Kanal ini belum terikat ke akun chat langsung. Pilih akun tujuan di Remuse-pro (Pengaturan → Kanal pesan eksternal).")
             .await;
         }
         return;
@@ -1523,7 +1774,7 @@ async fn handle_inbound_message(
         st.last_error = Some(clip_err_body(&err));
       });
       let _ = sink
-        .send_text("执行失败，请稍后重试或查看桌面端通道日志。")
+        .send_text("Gagal menjalankan permintaan. Coba lagi nanti atau periksa status kanal di aplikasi Remuse-pro.")
         .await;
     }
   }
@@ -2127,6 +2378,333 @@ async fn run_qq_bot_worker(
   });
 }
 
+struct TelegramApiFailure {
+  code: i64,
+  message: String,
+}
+
+/// Panggil Bot API Telegram. Error yang dikembalikan tidak pernah memuat
+/// token: URL reqwest dibuang dan description dibersihkan.
+async fn telegram_api_call(
+  client: &reqwest::Client,
+  bot_token: &str,
+  method: &str,
+  payload: Value,
+) -> Result<Value, TelegramApiFailure> {
+  let resp = client
+    .post(telegram_api_url(bot_token, method))
+    .json(&payload)
+    .send()
+    .await
+    .map_err(|e| TelegramApiFailure {
+      code: 0,
+      message: format!(
+        "Gagal menghubungi Telegram: {}",
+        telegram_request_error(e, bot_token)
+      ),
+    })?;
+  let http_status = resp.status();
+  let body = resp.text().await.unwrap_or_default();
+  let parsed = serde_json::from_str::<Value>(&body).ok();
+  let ok = parsed
+    .as_ref()
+    .and_then(|v| v.get("ok"))
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  if http_status.is_success() && ok {
+    return Ok(parsed
+      .and_then(|v| v.get("result").cloned())
+      .unwrap_or(Value::Null));
+  }
+  let code = parsed
+    .as_ref()
+    .and_then(|v| v.get("error_code"))
+    .and_then(|v| v.as_i64())
+    .unwrap_or_else(|| http_status.as_u16() as i64);
+  let description = parsed
+    .as_ref()
+    .and_then(|v| v.get("description"))
+    .and_then(|v| v.as_str())
+    .map(|d| redact_telegram_token(d, bot_token))
+    .unwrap_or_else(|| format!("HTTP {http_status}"));
+  Err(TelegramApiFailure {
+    code,
+    message: description,
+  })
+}
+
+async fn run_telegram_worker(
+  runtime: Arc<ImChannelRuntime>,
+  mgr: Arc<SessionManager>,
+  app: AppHandle,
+  cfg: ImChannelConfig,
+  gen_id: u64,
+  mut stop_rx: watch::Receiver<bool>,
+) {
+  let channel_id = cfg.id.clone();
+  let bot_token = cfg.telegram_bot_token.trim().to_string();
+  if bot_token.is_empty() {
+    runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+      st.running = false;
+      st.connected = false;
+      st.state_label = "Token Telegram belum diisi".to_string();
+      st.last_error =
+        Some("Isi token bot Telegram dari @BotFather lalu simpan kanal ini.".to_string());
+    });
+    return;
+  }
+
+  // Long-poll getUpdates 25 detik, jadi timeout HTTP harus lebih lama.
+  let client = match crate::platform::new_reqwest_client_builder()
+    .timeout(Duration::from_secs(40))
+    .build()
+  {
+    Ok(c) => c,
+    Err(e) => {
+      runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+        st.running = false;
+        st.connected = false;
+        st.state_label = "Gagal memulai Telegram".to_string();
+        st.last_error = Some(format!("Gagal membuat klien HTTP: {e}"));
+      });
+      return;
+    }
+  };
+
+  let mut backoff_secs = 3u64;
+
+  // Validasi token lewat getMe; kegagalan jaringan dicoba lagi dengan
+  // backoff (mis. HP sedang offline saat aplikasi dibuka), token yang
+  // ditolak Telegram menghentikan worker dengan pesan yang jelas.
+  let bot_username = loop {
+    if *stop_rx.borrow() || runtime.generation.load(Ordering::SeqCst) != gen_id {
+      return;
+    }
+    let call = telegram_api_call(&client, &bot_token, "getMe", json!({}));
+    let result = tokio::select! {
+      _ = stop_rx.changed() => return,
+      res = call => res,
+    };
+    match result {
+      Ok(me) => {
+        break me
+          .get("username")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .unwrap_or("")
+          .to_string();
+      }
+      Err(failure) if failure.code == 401 || failure.code == 404 => {
+        runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+          st.running = false;
+          st.connected = false;
+          st.state_label = "Token Telegram tidak valid".to_string();
+          st.last_error = Some(format!(
+            "Token bot Telegram ditolak Telegram ({}). Periksa token dari @BotFather lalu simpan lagi.",
+            failure.code
+          ));
+        });
+        return;
+      }
+      Err(failure) => {
+        runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+          st.running = true;
+          st.connected = false;
+          st.state_label = "Menghubungkan ulang ke Telegram".to_string();
+          st.last_error = Some(clip_err_body(&failure.message));
+        });
+        let wait = backoff_secs;
+        backoff_secs = (backoff_secs * 2).min(30);
+        tokio::select! {
+          _ = stop_rx.changed() => return,
+          _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+        }
+      }
+    }
+  };
+  backoff_secs = 3;
+
+  let connected_label = if bot_username.is_empty() {
+    "Telegram terhubung".to_string()
+  } else {
+    format!("Telegram terhubung (@{bot_username})")
+  };
+  runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+    st.running = true;
+    st.connected = true;
+    st.state_label = connected_label.clone();
+    st.last_error = None;
+  });
+
+  // Webhook aktif membuat getUpdates gagal 409; hapus best-effort.
+  {
+    let call = telegram_api_call(
+      &client,
+      &bot_token,
+      "deleteWebhook",
+      json!({ "drop_pending_updates": false }),
+    );
+    tokio::select! {
+      _ = stop_rx.changed() => return,
+      _ = call => {}
+    }
+  }
+
+  let mut last_update_id = cfg.telegram_last_update_id;
+  let mut known_chat_id = cfg.telegram_chat_id.trim().to_string();
+
+  loop {
+    if *stop_rx.borrow() || runtime.generation.load(Ordering::SeqCst) != gen_id {
+      break;
+    }
+
+    let call = telegram_api_call(
+      &client,
+      &bot_token,
+      "getUpdates",
+      json!({
+        "offset": last_update_id + 1,
+        "timeout": 25,
+        "allowed_updates": ["message"],
+      }),
+    );
+    let result = tokio::select! {
+      _ = stop_rx.changed() => break,
+      res = call => res,
+    };
+
+    match result {
+      Ok(updates_val) => {
+        backoff_secs = 3;
+        runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+          st.running = true;
+          st.connected = true;
+          st.state_label = connected_label.clone();
+          st.last_error = None;
+        });
+
+        // telegram_api_call mengembalikan field "result"; bungkus lagi agar
+        // parse_telegram_updates menerima bentuk respons Bot API utuh.
+        let wrapped = json!({ "result": updates_val });
+        for parsed in parse_telegram_updates(&wrapped, &cfg, &bot_username) {
+          if parsed.update_id > last_update_id {
+            last_update_id = parsed.update_id;
+          }
+          // Chat ID belum terkonfigurasi: pelajari dari pesan masuk pertama
+          // supaya cermin grup tahu tujuannya. Bila daftar putih terisi,
+          // hanya pengirim yang diizinkan yang boleh mengajarkan chat ID,
+          // agar orang asing tidak merebut tujuan cermin.
+          let mut learn_chat_id: Option<String> = None;
+          if known_chat_id.is_empty() && !parsed.chat_id.is_empty() {
+            if let Some(ref inbound) = parsed.message {
+              if cfg.allowed_senders.is_empty()
+                || is_sender_allowed(&cfg, &inbound.sender_id)
+              {
+                known_chat_id = parsed.chat_id.clone();
+                learn_chat_id = Some(parsed.chat_id.clone());
+              }
+            }
+          }
+          mgr
+            .update_im_telegram_cursor(
+              &channel_id,
+              parsed.update_id,
+              learn_chat_id.as_deref(),
+            )
+            .await;
+
+          let Some(inbound) = parsed.message else {
+            continue;
+          };
+          // Pesan dari chat lain selain yang terkonfigurasi diabaikan tanpa
+          // balasan (offset tetap dimajukan di atas), agar bot tidak bisa
+          // dipakai orang lain di grup/chat lain.
+          if !known_chat_id.is_empty() && parsed.chat_id != known_chat_id {
+            continue;
+          }
+          let sink = OutboundSink::Telegram {
+            client: client.clone(),
+            bot_token: bot_token.clone(),
+            chat_id: inbound.peer_id.clone(),
+          };
+          let rt = Arc::clone(&runtime);
+          let mgr_task = Arc::clone(&mgr);
+          let app_task = app.clone();
+          let ch_id = channel_id.clone();
+          let stop_child = stop_rx.clone();
+          tauri::async_runtime::spawn(async move {
+            handle_inbound_message(
+              rt,
+              mgr_task,
+              app_task,
+              ch_id,
+              gen_id,
+              stop_child,
+              inbound,
+              sink,
+            )
+            .await;
+          });
+        }
+      }
+      Err(failure) if failure.code == 401 || failure.code == 404 => {
+        runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+          st.running = false;
+          st.connected = false;
+          st.state_label = "Token Telegram tidak valid".to_string();
+          st.last_error = Some(format!(
+            "Token bot Telegram ditolak Telegram ({}). Periksa token dari @BotFather lalu simpan lagi.",
+            failure.code
+          ));
+        });
+        return;
+      }
+      Err(failure) => {
+        let (label, message) = if failure.code == 409 {
+          // Mungkin webhook dipasang lagi sesudah worker jalan; coba hapus
+          // sekali lagi sebelum polling berikutnya.
+          let call = telegram_api_call(
+            &client,
+            &bot_token,
+            "deleteWebhook",
+            json!({ "drop_pending_updates": false }),
+          );
+          tokio::select! {
+            _ = stop_rx.changed() => break,
+            _ = call => {}
+          }
+          (
+            "Konflik polling Telegram".to_string(),
+            "Bot Telegram sedang di-polling proses lain atau webhook masih aktif (409). Tutup aplikasi/proses lain yang memakai bot yang sama.".to_string(),
+          )
+        } else {
+          (
+            "Menghubungkan ulang ke Telegram".to_string(),
+            clip_err_body(&failure.message),
+          )
+        };
+        runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+          st.running = true;
+          st.connected = false;
+          st.state_label = label;
+          st.last_error = Some(message);
+        });
+        let wait = backoff_secs;
+        backoff_secs = (backoff_secs * 2).min(30);
+        tokio::select! {
+          _ = stop_rx.changed() => break,
+          _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+        }
+      }
+    }
+  }
+
+  runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+    st.running = false;
+    st.connected = false;
+  });
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -2152,6 +2730,9 @@ mod tests {
       qq_app_id: "1001".to_string(),
       qq_client_secret: "sec".to_string(),
       qq_sandbox: false,
+      telegram_bot_token: "123456:token-rahasia".to_string(),
+      telegram_chat_id: String::new(),
+      telegram_last_update_id: 0,
     }
   }
 
@@ -2241,7 +2822,7 @@ mod tests {
     let long_txt: String = "段落\n".repeat(650);
     let chunks = split_text_chunks(&long_txt, 500, 3);
     assert_eq!(chunks.len(), 3);
-    assert!(chunks.last().unwrap().contains("已截断"));
+    assert!(chunks.last().unwrap().contains("dipotong"));
 
     assert!(matches!(parse_im_command("/help"), Some(ImCommand::Help)));
     assert!(matches!(parse_im_command("／help"), Some(ImCommand::Help)));
@@ -2298,5 +2879,111 @@ mod tests {
     assert_eq!(resolve_im_group_mentions("@muse @cue 对比", &members), (false, vec![k1, k3]));
     assert_eq!(resolve_im_group_mentions("@全体 讨论一下", &members), (true, vec![]));
     assert_eq!(resolve_im_group_mentions("联系 test@muse.com", &members), (false, vec![]));
+  }
+
+  #[test]
+  fn parse_telegram_updates_handles_dm_group_and_ignored_updates() {
+    let mut cfg = sample_cfg(ImChannelKind::Telegram);
+    cfg.telegram_chat_id = "12345".to_string();
+    let payload = json!({
+      "ok": true,
+      "result": [
+        {
+          "update_id": 101,
+          "message": {
+            "message_id": 1,
+            "from": { "id": 12345, "is_bot": false, "first_name": "Alam", "username": "alam" },
+            "chat": { "id": 12345, "type": "private" },
+            "text": "halo grup"
+          }
+        },
+        {
+          "update_id": 102,
+          "message": {
+            "message_id": 2,
+            "from": { "id": 777, "is_bot": false, "username": "teman" },
+            "chat": { "id": -1009876543210_i64, "type": "supergroup" },
+            "text": "/m@RemuseBot"
+          }
+        },
+        {
+          "update_id": 103,
+          "message": {
+            "message_id": 3,
+            "from": { "id": 999, "is_bot": true, "first_name": "BotLain" },
+            "chat": { "id": -1009876543210_i64, "type": "supergroup" },
+            "text": "pesan dari bot lain"
+          }
+        },
+        {
+          "update_id": 104,
+          "message": {
+            "message_id": 4,
+            "from": { "id": 777, "is_bot": false, "first_name": "Teman" },
+            "chat": { "id": -1009876543210_i64, "type": "supergroup" },
+            "text": "/m@BotLain"
+          }
+        },
+        {
+          "update_id": 105,
+          "message": {
+            "message_id": 5,
+            "from": { "id": 12345, "is_bot": false, "first_name": "Alam" },
+            "chat": { "id": 12345, "type": "private" },
+            "photo": [{ "file_id": "abc" }]
+          }
+        }
+      ]
+    });
+    let parsed = parse_telegram_updates(&payload, &cfg, "RemuseBot");
+    // Semua update dikembalikan agar offset bisa dimajukan, yang diabaikan
+    // message-nya None.
+    assert_eq!(parsed.len(), 5);
+    assert_eq!(parsed[0].update_id, 101);
+    let dm = parsed[0].message.as_ref().expect("DM harus terparse");
+    assert_eq!(dm.kind, ImChannelKind::Telegram);
+    assert_eq!(dm.sender_id, "12345");
+    assert_eq!(dm.sender_label, "Telegram · Alam");
+    assert_eq!(dm.peer_id, "12345");
+    assert!(!dm.is_group_peer);
+    assert_eq!(dm.reply_token, "");
+    assert_eq!(dm.text, "halo grup");
+    assert_eq!(parsed[0].chat_id, "12345");
+
+    let grp = parsed[1].message.as_ref().expect("perintah grup untuk bot kita harus terparse");
+    assert_eq!(grp.peer_id, "-1009876543210");
+    assert!(grp.is_group_peer);
+    assert_eq!(grp.sender_label, "Telegram · teman");
+    assert_eq!(parsed[1].chat_id, "-1009876543210");
+
+    assert!(parsed[2].message.is_none(), "pesan dari bot harus diabaikan");
+    assert_eq!(parsed[2].update_id, 103);
+    assert!(parsed[3].message.is_none(), "perintah untuk bot lain harus diabaikan");
+    assert_eq!(parsed[3].update_id, 104);
+    assert!(parsed[4].message.is_none(), "update tanpa teks harus diabaikan");
+    assert_eq!(parsed[4].update_id, 105);
+    assert_eq!(parsed[4].chat_id, "12345");
+  }
+
+  #[test]
+  fn telegram_command_suffix_and_dm_whitelist_work() {
+    assert!(matches!(parse_im_command("/m@RemuseBot"), Some(ImCommand::ListMembers)));
+    assert!(matches!(parse_im_command("/status@RemuseBot"), Some(ImCommand::Status)));
+    match parse_im_command("/group@RemuseBot Grup Saya") {
+      Some(ImCommand::UseGroup(k)) => assert_eq!(k, "Grup Saya"),
+      _ => panic!("expected /group@Bot use"),
+    }
+
+    let mut cfg = sample_cfg(ImChannelKind::Telegram);
+    cfg.allowed_senders = Vec::new();
+    cfg.telegram_chat_id = "12345".to_string();
+    // DM pemilik: chat_id sama dengan id pengirim -> diizinkan tanpa whitelist.
+    assert!(is_sender_allowed(&cfg, "12345"));
+    assert!(!is_sender_allowed(&cfg, "777"));
+    // Chat grup (id negatif) tidak mengizinkan anggotanya begitu saja.
+    cfg.telegram_chat_id = "-1009876543210".to_string();
+    assert!(!is_sender_allowed(&cfg, "12345"));
+    cfg.allowed_senders = vec!["12345".to_string()];
+    assert!(is_sender_allowed(&cfg, "12345"));
   }
 }

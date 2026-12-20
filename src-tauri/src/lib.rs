@@ -5,7 +5,6 @@ mod doc_extract;
 mod extensions;
 mod group_orchestrator;
 mod group_transport;
-#[cfg(desktop)]
 mod im_channel;
 #[cfg(desktop)]
 mod mcp_bridge;
@@ -2033,15 +2032,7 @@ async fn get_im_channel_statuses(
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  #[cfg(desktop)]
-  {
-    Ok(mgr.get_im_channel_statuses().await)
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = mgr;
-    Ok(Vec::new())
-  }
+  Ok(mgr.get_im_channel_statuses().await)
 }
 
 #[tauri::command]
@@ -2054,16 +2045,8 @@ async fn save_im_channel(
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  #[cfg(desktop)]
-  {
-    let (snapshot, statuses) = mgr.save_im_channel(&app, channel).await?;
-    Ok(ImChannelSaveResponse { snapshot, statuses })
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = (app, mgr, channel);
-    Err("外部消息通道仅支持桌面端".to_string())
-  }
+  let (snapshot, statuses) = mgr.save_im_channel(&app, channel).await?;
+  Ok(ImChannelSaveResponse { snapshot, statuses })
 }
 
 #[tauri::command]
@@ -2076,16 +2059,8 @@ async fn delete_im_channel(
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  #[cfg(desktop)]
-  {
-    let (snapshot, statuses) = mgr.delete_im_channel(&app, channel_id).await?;
-    Ok(ImChannelSaveResponse { snapshot, statuses })
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = (app, mgr, channel_id);
-    Err("外部消息通道仅支持桌面端".to_string())
-  }
+  let (snapshot, statuses) = mgr.delete_im_channel(&app, channel_id).await?;
+  Ok(ImChannelSaveResponse { snapshot, statuses })
 }
 
 #[tauri::command]
@@ -2108,7 +2083,7 @@ async fn start_wechat_ilink_qr_login(
   #[cfg(not(desktop))]
   {
     let _ = base_url;
-    Err("微信 iLink 通道仅支持桌面端".to_string())
+    Err("Login QR WeChat iLink hanya tersedia di desktop".to_string())
   }
 }
 
@@ -2134,7 +2109,7 @@ async fn poll_wechat_ilink_qr_login(
   #[cfg(not(desktop))]
   {
     let _ = (base_url, qrcode);
-    Err("微信 iLink 通道仅支持桌面端".to_string())
+    Err("Login QR WeChat iLink hanya tersedia di desktop".to_string())
   }
 }
 
