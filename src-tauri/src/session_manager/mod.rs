@@ -3671,14 +3671,7 @@ impl SessionManager {
   #[cfg(desktop)]
   fn set_right_webview_input_frozen(webview: &tauri::Webview, frozen: bool) {
     #[cfg(windows)]
-    {
-      let _ = webview.with_webview(move |pwv| unsafe {
-        let mut hwnd = windows::Win32::Foundation::HWND::default();
-        if pwv.controller().ParentWindow(&mut hwnd).is_ok() && !hwnd.0.is_null() {
-          let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd, !frozen);
-        }
-      });
-    }
+    platform::set_windows_webview_input_frozen(webview, frozen);
 
     if frozen {
       let _ = webview.eval(
