@@ -705,6 +705,14 @@ impl SessionManager {
           if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
             existing.avatar_url = incoming.avatar_url;
           }
+          // Preferensi per akun: hanya pilihan eksplisit dari bundle yang
+          // diterapkan; bundle lama tanpa field ini tidak menimpa lokal.
+          if incoming.notifications_enabled.is_some() {
+            existing.notifications_enabled = incoming.notifications_enabled;
+          }
+          if incoming.approval_mode != AccountApprovalMode::Inherit {
+            existing.approval_mode = incoming.approval_mode;
+          }
           if incoming.lightweight_chat
             && !existing.provider_id.is_dot()
             && !existing.provider_id.is_gemini()

@@ -296,7 +296,8 @@ impl SessionManager {
       proxy_url.as_ref(),
       &cookie_header,
       None,
-      &self.auto_approve,
+      self,
+      &target_key,
       true,
       initial_outcome,
       progress_tx,
@@ -1030,6 +1031,99 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// Simpan preferensi per akun dari dialog akun (satu pintu):
+  /// notifikasi (`None` = ikuti umum) dan metode persetujuan.
+  pub async fn set_account_preferences(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    notifications_enabled: Option<bool>,
+    approval_mode: AccountApprovalMode,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider)
+      .ok_or_else(|| "Penyedia akun tidak dikenal".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "UUID akun tidak valid".to_string())?;
+    let key = AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: uuid.clone(),
+    };
+    let (snap, label_modes) = {
+      let mut locked = self.inner.lock().await;
+      let idx = locked
+        .store
+        .accounts
+        .iter()
+        .position(|a| a.provider_id == provider_id && a.uuid == uuid)
+        .ok_or_else(|| "Akun tidak ditemukan".to_string())?;
+      let changed = locked.store.accounts[idx].notifications_enabled != notifications_enabled
+        || locked.store.accounts[idx].approval_mode != approval_mode;
+      if changed {
+        locked.store.accounts[idx].notifications_enabled = notifications_enabled;
+        locked.store.accounts[idx].approval_mode = approval_mode;
+        locked.persist_metadata()?;
+        self.mark_store_dirty();
+      }
+      #[cfg(desktop)]
+      let label_modes: Vec<(String, EffectiveApprovalMode)> = locked
+        .warm_pool
+        .get(&key)
+        .map(|entry| {
+          let mode = Self::effective_approval_mode_locked(&locked, &key);
+          let mut out = vec![(entry.webview_label.clone(), mode)];
+          if let Some(popup_label) = &entry.popup_label {
+            out.push((popup_label.clone(), mode));
+          }
+          out
+        })
+        .unwrap_or_default();
+      #[cfg(not(desktop))]
+      let label_modes: Vec<(String, EffectiveApprovalMode)> = Vec::new();
+      (Self::snapshot_from_locked(&locked), label_modes)
+    };
+    // emit_snapshot menyinkronkan cache mode per akun.
+    self.emit_snapshot(app, &snap);
+    #[cfg(desktop)]
+    for (label, mode) in &label_modes {
+      if let Some(wv) = app.get_webview(label) {
+        let _ = wv.eval(&auto_approve_sync_js(*mode));
+      }
+    }
+    #[cfg(not(desktop))]
+    let _ = &label_modes;
+    if notifications_enabled == Some(true) {
+      // Menyalakan notifikasi akun saat aplikasi di depan adalah momen
+      // yang sah untuk meminta izin notifikasi sistem.
+      let app_perm = app.clone();
+      let _ = tokio::task::spawn_blocking(move || {
+        use tauri_plugin_notification::{NotificationExt, PermissionState};
+        let notif = app_perm.notification();
+        let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
+        if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
+          perm = notif.request_permission().unwrap_or(PermissionState::Denied);
+        }
+        if perm != PermissionState::Granted {
+          Self::warn_notification_permission(
+            &app_perm,
+            &format!("izin setelah menyalakan notifikasi akun={perm:?}"),
+          );
+        }
+      });
+    }
+    crate::observability::log_event(
+      "INFO",
+      "account-preferences",
+      &format!(
+        "akun {}:{} notifikasi={:?} persetujuan={:?}",
+        provider_id.as_str(),
+        uuid.chars().take(8).collect::<String>(),
+        notifications_enabled,
+        approval_mode
+      ),
+    );
+    Ok(snap)
+  }
+
   pub async fn batch_set_lightweight_chat(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1246,7 +1340,12 @@ impl SessionManager {
       if let Some(err_opt) = error {
         msg.error = err_opt;
       }
-      if let Some(items) = media {
+      if let Some(mut items) = media {
+        // Snapshot/store tanpa data URL inline: bytes ada di berkas
+        // cache (local_path) atau tautan http(s) jarak jauh.
+        for item in &mut items {
+          Self::strip_inline_data_url(item);
+        }
         msg.media = items;
       }
       if let Some(ap_opt) = pending_approval {
@@ -2148,7 +2247,8 @@ impl SessionManager {
       proxy_url.as_ref(),
       &cookie_header,
       bound_thread_url,
-      &mgr.auto_approve,
+      &mgr,
+      &target_key,
       true,
       initial_outcome,
       Some(prog_tx),
@@ -2371,7 +2471,7 @@ impl SessionManager {
             match result {
               Ok(final_text) => {
                 let (clean_text, media) = mgr
-                  .process_reply_text_and_media(
+                  .prepare_reply_text_and_media(
                     final_text,
                     Vec::new(),
                     &key.provider_id,
@@ -2438,7 +2538,7 @@ impl SessionManager {
           } => match outcome {
             crate::protocol_client::ProtocolOutcome::Ok(mut reply) => {
               let (clean_text, cached_media) = mgr
-                .process_reply_text_and_media(
+                .prepare_reply_text_and_media(
                   std::mem::take(&mut reply.text),
                   reply.media,
                   &target_key.provider_id,
@@ -2623,7 +2723,7 @@ impl SessionManager {
         match ext_res.unwrap() {
           Ok(final_text) => {
             let (clean_text, media) = mgr
-              .process_reply_text_and_media(
+              .prepare_reply_text_and_media(
                 final_text,
                 Vec::new(),
                 &key.provider_id,
@@ -2927,7 +3027,8 @@ impl SessionManager {
             proxy_url.as_ref(),
             &cookie_header,
             bound_thread_url.as_deref(),
-            &mgr.auto_approve,
+            &mgr,
+            &key,
             true,
             initial_outcome,
             Some(prog_tx),
@@ -2949,7 +3050,7 @@ impl SessionManager {
       match outcome_opt.unwrap() {
         crate::protocol_client::ProtocolOutcome::Ok(mut reply) => {
           let (clean_text, cached_media) = mgr
-            .process_reply_text_and_media(
+            .prepare_reply_text_and_media(
               std::mem::take(&mut reply.text),
               reply.media,
               &key.provider_id,
@@ -3931,7 +4032,8 @@ impl SessionManager {
             proxy_url.as_ref(),
             &cookie_header,
             bound_thread_url.as_deref(),
-            &mgr.auto_approve,
+            &mgr,
+            &key,
             !is_negative_approval_decision(&clean_decision),
             initial_outcome,
             Some(prog_tx),
@@ -4093,7 +4195,7 @@ impl SessionManager {
       base_text,
       bound_thread_url,
       proxy_url,
-      app_data_dir,
+      _app_data_dir,
       msg_hop_depth,
       last_user_msg_id,
       last_user_content,
@@ -4376,7 +4478,8 @@ impl SessionManager {
         proxy_url.as_ref(),
         &cookie_header,
         bound_thread_url.as_deref(),
-        &mgr.auto_approve,
+        &mgr,
+        &member_key,
         !is_negative_approval_decision(&clean_decision),
         initial_outcome,
         Some(prog_tx),
@@ -4392,19 +4495,26 @@ impl SessionManager {
               .save_group_thread_url_binding(&app_handle, &gid, &member_key, new_thread)
               .await;
           }
-          if !reply.media.is_empty() {
-            let cached = Self::cache_group_media_attachments(
-              &app_data_dir,
-              &member_key.provider_id,
-              proxy_url.as_ref(),
-              &cookie_header,
-              reply.media,
-            )
-            .await;
-            mgr
-              .update_group_message_media(&app_handle, &gid, &mid, cached)
+          // Placeholder media dulu (tanpa unduh), Done dengan teks,
+          // unduh latar belakang untuk anggota sesudahnya.
+          let media_job = if reply.media.is_empty() {
+            Vec::new()
+          } else {
+            let (_, prepared) = mgr
+              .prepare_reply_text_and_media(
+                String::new(),
+                reply.media,
+                &member_key.provider_id,
+                proxy_url.as_ref(),
+                &cookie_header,
+              )
               .await;
-          }
+            let job = prepared.clone();
+            mgr
+              .update_group_message_media(&app_handle, &gid, &mid, prepared)
+              .await;
+            job
+          };
           let final_text = merge_protocol_reply_text(&base_text, &reply.text);
           let updated_done = mgr
             .update_group_message_state(
@@ -4420,6 +4530,15 @@ impl SessionManager {
           if !updated_done {
             return;
           }
+          mgr.spawn_group_media_background_cache(
+            &app_handle,
+            &gid,
+            &mid,
+            member_key.provider_id.clone(),
+            proxy_url.clone(),
+            cookie_header.clone(),
+            media_job,
+          );
           let mut workflow_resume_mid = mid.clone();
           if !member_key.provider_id.is_external() {
             if let Some((followup_prompt, followup_atts, aborted)) = mgr

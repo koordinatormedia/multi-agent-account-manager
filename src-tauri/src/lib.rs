@@ -59,25 +59,80 @@ struct TrayItems {
   quit: tauri::menu::MenuItem<tauri::Wry>,
 }
 
+// Ping Monitor: client dipakai ulang (pool koneksi/TLS tidak dibangun
+// ulang tiap klik), satu pengukuran pada satu waktu (semaphore 1), dan
+// jalurnya LANGSUNG dari perangkat ini: no_proxy() mematikan proxy
+// sistem, dan proxy per-akun memang tidak pernah dipakai di sini.
+// Label UI wajib menyebut jalur langsung itu apa adanya.
+fn muse_ping_client() -> Result<reqwest::Client, String> {
+  static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+  CLIENT
+    .get_or_init(|| {
+      platform::new_reqwest_client_builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_millis(2000))
+        .timeout(std::time::Duration::from_millis(2000))
+        .pool_max_idle_per_host(1)
+        .tcp_nodelay(true)
+        .build()
+        .map_err(|_| "monitor_ping_unreachable".to_string())
+    })
+    .clone()
+}
+
 #[tauri::command]
 async fn measure_muse_ping() -> Result<Vec<f64>, String> {
-  // Native request: fetch no-cors dari WebView Android gagal walau online
-  // (CSP/opaque), jadi ukur dari Rust. Status HTTP apa pun = terhubung.
-  let client = reqwest::Client::builder()
-    .timeout(std::time::Duration::from_secs(8))
-    .build()
-    .map_err(|e: reqwest::Error| e.to_string())?;
+  // Native HEAD ringan, maks 2 sampel, tenggat TOTAL 4 detik untuk
+  // keduanya (bukan per sampel). Status HTTP apa pun = terhubung;
+  // badan respons tidak diunduh. Tanpa fallback fetch WebView.
+  // Kode galat stabil diterjemahkan UI; detail mentah tidak ditampilkan.
+  static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+  let _permit = GATE
+    .try_acquire()
+    .map_err(|_| "monitor_ping_busy".to_string())?;
+  let client = muse_ping_client()?;
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(4000);
   let mut samples = Vec::new();
-  let mut last_error = String::new();
-  for _ in 0..3 {
+  let mut timed_out = false;
+  for _ in 0..2 {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+      timed_out = true;
+      break;
+    }
+    // Sampel pertama dibatasi separuh tenggat agar sampel kedua masih
+    // punya jatah; sampel kedua boleh memakai sisa tenggat penuh.
+    let budget = if samples.is_empty() {
+      remaining.min(std::time::Duration::from_millis(2000))
+    } else {
+      remaining
+    };
     let started = std::time::Instant::now();
-    match client.get("https://muse.ai/").send().await {
-      Ok(_resp) => samples.push(started.elapsed().as_secs_f64() * 1000.0),
-      Err(e) => last_error = e.to_string(),
+    match tokio::time::timeout(budget, client.head("https://muse.ai/").send()).await {
+      Ok(Ok(_resp)) => samples.push(started.elapsed().as_secs_f64() * 1000.0),
+      Ok(Err(e)) => {
+        if e.is_timeout() || e.is_connect() {
+          timed_out = e.is_timeout();
+        }
+        // Satu kegagalan cukup: jangan bakar tenggat untuk percobaan
+        // ulang yang kemungkinan besar gagal dengan cara yang sama.
+        break;
+      }
+      Err(_) => {
+        timed_out = true;
+        break;
+      }
     }
   }
   if samples.is_empty() {
-    Err(last_error)
+    Err(
+      if timed_out {
+        "monitor_ping_timeout"
+      } else {
+        "monitor_ping_unreachable"
+      }
+      .to_string(),
+    )
   } else {
     Ok(samples)
   }
@@ -648,6 +703,24 @@ async fn set_account_lightweight_chat(
   }
   mgr
     .set_account_lightweight_chat(&app, &provider_id, &uuid, enabled)
+    .await
+}
+
+#[tauri::command]
+async fn set_account_preferences(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  notifications_enabled: Option<bool>,
+  approval_mode: crate::storage::AccountApprovalMode,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa mengubah pengaturan akun".to_string());
+  }
+  mgr
+    .set_account_preferences(&app, &provider_id, &uuid, notifications_enabled, approval_mode)
     .await
 }
 
@@ -3685,6 +3758,7 @@ pub fn run() {
       send_cue_direct_message,
       clear_cue_direct_chat,
       set_account_lightweight_chat,
+      set_account_preferences,
       prewarm_account,
       batch_set_lightweight_chat,
       send_direct_message,

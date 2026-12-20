@@ -453,6 +453,41 @@ impl SessionManager {
   // hanya dibangunkan oleh kejadian yang relevan untuknya.
   pub(super) const GROUP_FREE_EVENT_INSTRUCTION: &'static str = "Obrolan grup bebas berbasis kejadian, bukan bergiliran. Jawab substantif hanya bila kamu memang punya tambahan, koreksi, atau sudut pandang baru; jangan mengulang jawaban anggota lain. Sebut @Nama anggota lain hanya bila kamu benar-benar butuh jawabannya, karena sebutan itu membangunkan dia untuk menjawab pesanmu; tanpa sebutan, pembahasan berhenti alami sesudah pesanmu. Kamu boleh mengirim dua pesan berurutan dengan menulis [[PESAN_BARU]] sebagai baris tersendiri di antara keduanya. Bila setuju tanpa tambahan, balas persis [[SETUJU]]; bila topik ini tidak relevan untukmu, balas persis [[LEWATI]]; untuk reaksi singkat saja, balas persis [[REAKSI:👍]] dengan emoji pilihanmu. Ketiganya menjadi reaksi pada pesan pemicu, bukan pesan baru.";
 
+
+  // Aturan gaya bersama semua mode grup (bebas/terarah, paralel,
+  // rapat bergiliran, tinjauan, komandan): disisipkan sekali saja di
+  // choke point build_turn_prompt_for_member lewat
+  // with_group_brevity_rule, bukan di tiap instruksi tahap.
+  pub(super) const GROUP_BREVITY_RULE: &'static str = "[Aturan grup] Jawab singkat, padat, dan jelas: langsung ke inti, tanpa pengantar, pengulangan, atau penutup basa-basi. Perluas hanya bila pengguna meminta penjelasan lebih/detail, atau bila hasilnya memang dokumen/kode/berkas yang harus utuh. Format wajib tahap (mis. baris dispatch @Nama: tugas dan penanda khusus) tetap diikuti persis; aturan singkat berlaku untuk isi di luar format itu.";
+
+  // Sisipkan GROUP_BREVITY_RULE tepat sekali: di awal system_section
+  // (jalur API eksternal) dan di awal full_prompt (jalur protokol/
+  // WebView/CLI). user_section tidak diubah agar pertanyaan dan
+  // format dispatch komandan tetap persis.
+  pub(super) fn with_group_brevity_rule(
+    system_section: String,
+    user_section: String,
+    full_prompt: String,
+    fingerprint: u64,
+    context_ids: Vec<String>,
+  ) -> (String, String, String, u64, Vec<String>) {
+    let system_section = if system_section.contains(Self::GROUP_BREVITY_RULE) {
+      system_section
+    } else if system_section.trim().is_empty() {
+      Self::GROUP_BREVITY_RULE.to_string()
+    } else {
+      format!("{}\n\n{system_section}", Self::GROUP_BREVITY_RULE)
+    };
+    let full_prompt = if full_prompt.contains(Self::GROUP_BREVITY_RULE) {
+      full_prompt
+    } else if full_prompt.trim().is_empty() {
+      Self::GROUP_BREVITY_RULE.to_string()
+    } else {
+      format!("{}\n\n{full_prompt}", Self::GROUP_BREVITY_RULE)
+    };
+    (system_section, user_section, full_prompt, fingerprint, context_ids)
+  }
+
   pub(super) fn group_message_in_thread(message: &GroupChatMessage, topic_id: Option<&str>) -> bool {
     match topic_id {
       // Pesan lama tanpa topic hanya milik utas umum, bukan semua utas.
@@ -2112,6 +2147,13 @@ impl SessionManager {
       }
       text
     };
+    // Berkas lampiran pengguna ikut dicerminkan sebagai media
+    // (dari local_path bila ada, selain itu data_base64), bukan
+    // hanya label [lampiran: nama] di teks.
+    let mirror_media = attachments
+      .as_deref()
+      .map(Self::mirror_media_from_uploads)
+      .unwrap_or_default();
     let mirror_group_id = group_id.clone();
     let result = self
       .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, template_id, None, message_kind, topic_id)
@@ -2121,7 +2163,7 @@ impl SessionManager {
       let mgr = Arc::clone(self);
       tauri::async_runtime::spawn(async move {
         mgr
-          .mirror_group_text_to_im(&mirror_group_id, &mirror_text)
+          .mirror_group_media_to_im(&mirror_group_id, &mirror_text, &mirror_media)
           .await;
       });
     }
@@ -2874,6 +2916,7 @@ impl SessionManager {
     receipt: Option<crate::protocol_dot::DotFollowupMeta>,
     unconfirmed: bool,
     submitted_prompt: Option<&str>,
+    muse_receipt: Option<crate::protocol_muse::MuseReceipt>,
   ) -> Result<(), String> {
     let mut locked = self.inner.lock().await;
     let group_index = locked.store.group_chats.iter().position(|group| group.id == group_id)
@@ -2885,6 +2928,7 @@ impl SessionManager {
       .ok_or_else(|| "Tugas asal tidak ditemukan".to_string())?;
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt == receipt
       && task.submitted_prompt.as_deref() == submitted_prompt
+      && task.muse_receipt == muse_receipt
     {
       return Ok(());
     }
@@ -2892,10 +2936,12 @@ impl SessionManager {
       std::mem::replace(&mut task.submission_unconfirmed, unconfirmed),
       std::mem::replace(&mut task.dot_receipt, receipt),
       std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
+      std::mem::replace(&mut task.muse_receipt, muse_receipt),
     );
     if let Err(error) = locked.persist_message(msg_id) {
       if let Some(task) = locked.store.group_chats[group_index].messages[message_index].task.as_mut() {
-        (task.submission_unconfirmed, task.dot_receipt, task.submitted_prompt) = previous;
+        (task.submission_unconfirmed, task.dot_receipt, task.submitted_prompt, task.muse_receipt) =
+          previous;
       }
       return Err(error);
     }
@@ -3158,12 +3204,290 @@ impl SessionManager {
     }
   }
 
+
+  /// Sinkron balasan Muse tidak terkonfirmasi (timeout di HP) dari
+  /// riwayat sesi asal, tanpa kirim ulang. Resolusi sesi: receipt >
+  /// binding thread > judul sesi grup (read-only, harus tunggal).
+  /// Cocok node_id receipt, fallback exact submitted_prompt tunggal.
+  /// Media hasil pulih teks saja.
+  async fn recover_unconfirmed_muse_group_reply(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+  ) -> Result<Option<ManagerSnapshot>, String> {
+    let recovery = {
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("Ada konflik UUID, selesaikan dulu sebelum sinkron".to_string());
+      }
+      let Some(group) = locked.store.group_chats.iter().find(|group| group.id == group_id)
+      else {
+        return Ok(None);
+      };
+      let Some(message) = group.messages.iter().find(|message| message.id == msg_id)
+      else {
+        return Ok(None);
+      };
+      if !matches!(
+        message.status,
+        GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+      ) {
+        return Ok(None);
+      }
+      let Some(task) = message
+        .task
+        .as_deref()
+        .filter(|task| task.submission_unconfirmed)
+      else {
+        return Ok(None);
+      };
+      let Some(member) = message.sender.clone() else {
+        return Ok(None);
+      };
+      if !member.provider_id.is_muse() {
+        return Ok(None);
+      }
+      let group_name = group.name.trim().to_string();
+      let binding_url = group
+        .thread_bindings
+        .iter()
+        .find(|tb| tb.member == member)
+        .map(|tb| tb.thread_url.clone());
+      let member_lock = Arc::clone(
+        locked
+          .group_member_locks
+          .entry(base_account_key(&member))
+          .or_default(),
+      );
+      Some((task.clone(), member, group_name, binding_url, member_lock))
+    };
+    let Some((task, member, group_name, binding_url, member_lock)) = recovery else {
+      return Ok(None);
+    };
+    // Satu pemulihan per anggota: bila anggota sedang memproses tugas
+    // lain/pemulihan lain, jangan berebut sesi yang sama.
+    let _member_guard = member_lock
+      .try_lock()
+      .map_err(|_| "Anggota sedang memproses tugas lain, sinkronkan lagi nanti".to_string())?;
+    let base_key = base_account_key(&member);
+    let proxy = {
+      let locked = self.inner.lock().await;
+      let account = Self::find_group_member_account_locked(&locked, &member)
+        .ok_or_else(|| "Akun tugas asal tidak ditemukan".to_string())?;
+      Self::resolve_account_effective_proxy(&locked.store, account)?
+    };
+    let cookie = self
+      .read_protocol_cookie_header_for_key(app, &base_key)
+      .await
+      .unwrap_or_default();
+    if cookie.trim().is_empty() {
+      return Err("Cookie login Muse tidak terbaca, login ulang/sinkronkan sesi".to_string());
+    }
+    let session_id = task
+      .muse_receipt
+      .as_ref()
+      .map(|receipt| receipt.session_id.trim().to_string())
+      .filter(|sid| !sid.is_empty())
+      .or_else(|| {
+        binding_url
+          .as_deref()
+          .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+      });
+    let group_title = format!("Remuse-pro Grup \u{b7} {group_name}");
+    let recovered = crate::protocol_muse::recover_muse_group_reply_from_history(
+      proxy.as_ref(),
+      &cookie,
+      session_id.as_deref(),
+      &group_title,
+      task
+        .muse_receipt
+        .as_ref()
+        .map(|receipt| receipt.node_id.as_str()),
+      task.submitted_prompt.as_deref(),
+    )
+    .await?;
+    let Some(raw_text) = recovered else {
+      return Err("Hasil permintaan asal belum lengkap, sinkronkan lagi nanti".to_string());
+    };
+    let text = Self::clean_extracted_reply_text(&raw_text);
+    if text.trim().is_empty() {
+      return Err("Hasil permintaan asal belum lengkap, sinkronkan lagi nanti".to_string());
+    }
+    {
+      let mut locked = self.inner.lock().await;
+      let message = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|group| group.id == group_id)
+        .and_then(|group| group.messages.iter_mut().find(|message| message.id == msg_id))
+        .ok_or_else(|| "Tugas asal tidak ditemukan".to_string())?;
+      if message.task.as_deref() != Some(&task)
+        || !matches!(
+          message.status,
+          GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+        )
+      {
+        return Ok(Some(Self::snapshot_from_locked(&locked)));
+      }
+      message.status = GroupReplyStatus::Streaming;
+    }
+    if let Some(session_id) = session_id.as_deref() {
+      self
+        .save_group_thread_url_binding(
+          app,
+          group_id,
+          &member,
+          crate::protocol_muse::format_muse_session_thread_url(session_id),
+        )
+        .await;
+    }
+    self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Done,
+        Some(text),
+        Some(None),
+        true,
+      )
+      .await;
+    drop(_member_guard);
+    self.resume_group_workflow_after_recovery(app, group_id, msg_id).await;
+    Ok(Some(self.get_snapshot().await))
+  }
+
+  /// Poller latar balasan Muse tidak terkonfirmasi: periksa riwayat
+  /// sesi asal tiap 45 detik, maks ~30 menit, berhenti saat Done/
+  /// tidak unconfirmed lagi atau Hentikan (stop version berubah).
+  /// Satu poller per pesan (registry muse_recovery_pollers).
+  pub(super) fn spawn_muse_unconfirmed_recovery_poller(
+    self: &Arc<Self>,
+    app: AppHandle,
+    group_id: String,
+    msg_id: String,
+  ) {
+    {
+      let mut pollers = self
+        .muse_recovery_pollers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      if !pollers.insert((group_id.clone(), msg_id.clone())) {
+        return;
+      }
+    }
+    let mgr = Arc::clone(self);
+    let stop_ver = self.group_stop_version(&group_id);
+    tauri::async_runtime::spawn(async move {
+      let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+      loop {
+        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        if mgr.group_stop_version(&group_id) != stop_ver
+          || tokio::time::Instant::now() >= deadline
+        {
+          break;
+        }
+        let still_unconfirmed = {
+          let locked = mgr.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|group| group.id == group_id)
+            .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+            .is_some_and(|message| {
+              matches!(
+                message.status,
+                GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+              ) && message
+                .task
+                .as_ref()
+                .is_some_and(|task| task.submission_unconfirmed)
+                && message
+                  .sender
+                  .as_ref()
+                  .is_some_and(|member| member.provider_id.is_muse())
+            })
+        };
+        if !still_unconfirmed {
+          break;
+        }
+        match mgr
+          .recover_unconfirmed_muse_group_reply(&app, &group_id, &msg_id)
+          .await
+        {
+          Ok(Some(_)) => break,
+          Ok(None) => break,
+          Err(_) => continue,
+        }
+      }
+      if let Ok(mut pollers) = mgr.muse_recovery_pollers.lock() {
+        pollers.remove(&(group_id, msg_id));
+      }
+    });
+  }
+
+  /// Saat aplikasi mulai: lanjutkan poller untuk balasan Muse yang
+  /// masih tidak terkonfirmasi dari sesi sebelumnya.
+  pub(super) async fn spawn_muse_recovery_pollers_for_unconfirmed(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) {
+    let targets: Vec<(String, String)> = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .flat_map(|group| {
+          group.messages.iter().filter_map(|message| {
+            (matches!(
+              message.status,
+              GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+            ) && message
+              .task
+              .as_ref()
+              .is_some_and(|task| task.submission_unconfirmed)
+              && message
+                .sender
+                .as_ref()
+                .is_some_and(|member| member.provider_id.is_muse()))
+            .then(|| (group.id.clone(), message.id.clone()))
+          })
+        })
+        .collect()
+    };
+    for (group_id, msg_id) in targets {
+      self.spawn_muse_unconfirmed_recovery_poller(app.clone(), group_id, msg_id);
+    }
+  }
+
   async fn recover_unconfirmed_group_reply(
     self: &Arc<Self>,
     app: &AppHandle,
     group_id: &str,
     msg_id: &str,
   ) -> Result<Option<ManagerSnapshot>, String> {
+    // Dispatcher: Muse sinkron dari riwayat sesi asal (receipt),
+    // Dot/ChatGPT dari ruang asalnya. Keduanya tanpa kirim ulang.
+    let is_muse_reply = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|group| group.id == group_id)
+        .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+        .and_then(|message| message.sender.as_ref())
+        .is_some_and(|member| member.provider_id.is_muse())
+    };
+    if is_muse_reply {
+      return self
+        .recover_unconfirmed_muse_group_reply(app, group_id, msg_id)
+        .await;
+    }
     let recovery = {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -3249,8 +3573,20 @@ impl SessionManager {
       if resume_commander {
         return self.continue_group_commander(app, &group_id, &msg_id).await;
       }
-      if let Some(snapshot) = self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await? {
-        return Ok(snapshot);
+      match self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await {
+        Ok(Some(snapshot)) => return Ok(snapshot),
+        Ok(None) => {}
+        Err(error) => {
+          // Belum bisa sinkron: poller latar melanjutkan pemeriksaan
+          // sesi asal; jangan kirim ulang permintaan yang mungkin
+          // sudah terkirim.
+          self.spawn_muse_unconfirmed_recovery_poller(
+            app.clone(),
+            group_id.clone(),
+            msg_id.clone(),
+          );
+          return Err(error);
+        }
       }
       let (snap, member_key, task, hop_depth, auto_ch, run_msg_id, finish_free_reply) = {
         let mut locked = self.inner.lock().await;
@@ -3506,6 +3842,49 @@ impl SessionManager {
       return self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await?
         .ok_or_else(|| "Pesan ini tidak punya permintaan Dot untuk disinkronkan".to_string());
     }
+    // Muse tidak terkonfirmasi: sinkron dari riwayat sesi asal di
+    // semua platform (termasuk HP), sebelum gerbang desktop. Balasan
+    // Muse yang sudah Done tetap lewat jalur desktop seperti semula.
+    let is_muse_unconfirmed = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|group| group.id == group_id)
+        .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+        .is_some_and(|message| {
+          message
+            .sender
+            .as_ref()
+            .is_some_and(|member| member.provider_id.is_muse())
+            && message
+              .task
+              .as_ref()
+              .is_some_and(|task| task.submission_unconfirmed)
+        })
+    };
+    if is_muse_unconfirmed {
+      match self
+        .recover_unconfirmed_muse_group_reply(app, &group_id, &msg_id)
+        .await
+      {
+        Ok(Some(snapshot)) => return Ok(snapshot),
+        Ok(None) => {
+          return Err(
+            "Pesan ini tidak punya permintaan Muse untuk disinkronkan".to_string(),
+          );
+        }
+        Err(error) => {
+          self.spawn_muse_unconfirmed_recovery_poller(
+            app.clone(),
+            group_id.clone(),
+            msg_id.clone(),
+          );
+          return Err(error);
+        }
+      }
+    }
     #[cfg(not(desktop))]
     {
       let _ = (app, group_id, msg_id);
@@ -3722,16 +4101,22 @@ impl SessionManager {
           } else {
             format!("[{}]\n{}", message.sender_name, final_content.trim())
           };
-          for media in &message.media {
-            let name = media
-              .name
-              .as_deref()
-              .map(str::trim)
-              .filter(|n| !n.is_empty())
-              .unwrap_or(&media.kind);
-            text.push_str(&format!("\n[lampiran: {name}]"));
+          // Media anggota ikut sebagai berkas (local_path cache atau
+          // URL jarak jauh); berkas berizin owner di shared_files
+          // tidak ke Telegram, label namanya pun tidak.
+          let mirror_media = Self::mirror_media_for_group_message(
+            &locked.app_data_dir,
+            group,
+            &message.media,
+          );
+          for media in &mirror_media {
+            text.push_str(&format!("\n[lampiran: {}]", media.name));
           }
-          Some((text, locked.store.settings.im_channels.clone()))
+          Some((
+            text,
+            locked.store.settings.im_channels.clone(),
+            mirror_media,
+          ))
         }
       } else {
         None
@@ -3778,6 +4163,7 @@ impl SessionManager {
         if let Some(task) = m.task.as_mut() {
           task.submission_unconfirmed = false;
           task.dot_receipt = None;
+          task.muse_receipt = None;
           task.submitted_prompt = None;
           task.has_dispatch = has_dispatch;
         }
@@ -3789,6 +4175,9 @@ impl SessionManager {
         return true;
       }
       let has_content = !m.content.trim().is_empty() || !m.media.is_empty();
+      // Identitas akun pengirim ikut agar notifikasi per akun berlaku
+      // juga untuk balasan grup dari akun itu.
+      let notify_sender = m.sender.clone();
       let notify_info = if prev_status != GroupReplyStatus::WaitingApproval
         && status == GroupReplyStatus::WaitingApproval
         && m.role == "assistant"
@@ -3853,31 +4242,40 @@ impl SessionManager {
           );
         }
       }
-      (Some(Self::snapshot_from_locked(&locked)), notify_info, mirror_opt)
+      (
+        Some(Self::snapshot_from_locked(&locked)),
+        notify_info.map(|(title, body)| (title, body, notify_sender)),
+        mirror_opt,
+      )
     };
 
     if let Some(snap) = snap_opt {
       // Cermin IM di-spawn di luar lock; receiver di sini &self (bukan Arc),
       // jadi yang di-clone runtime kanal + konfigurasi yang sudah ditangkap.
-      if let Some((mirror_text, mirror_configs)) = mirror_opt {
+      if let Some((mirror_text, mirror_configs, mirror_media)) = mirror_opt {
         let runtime = Arc::clone(&self.im_channels);
         let mirror_group_id = group_id.to_string();
         tauri::async_runtime::spawn(async move {
           runtime
-            .push_to_bound_group_channels(&mirror_configs, &mirror_group_id, &mirror_text)
+            .push_to_bound_group_channels(
+              &mirror_configs,
+              &mirror_group_id,
+              &mirror_text,
+              &mirror_media,
+            )
             .await;
         });
       }
       self.emit_snapshot(app, &snap);
-      if let Some((title, body)) = notify_info {
+      if let Some((title, body, sender)) = notify_info {
         self
           .notify_ai_reply(
             app,
             "group",
             title,
             body,
-            None,
-            None,
+            sender.as_ref().map(|k| k.provider_id.as_str().to_string()),
+            sender.as_ref().map(|k| k.uuid.clone()),
             Some(group_id.to_string()),
           )
           .await;
@@ -4869,7 +5267,7 @@ impl SessionManager {
       }
 
       if sys_sections.is_empty() && user_sections.is_empty() {
-        return Some((
+        return Some(Self::with_group_brevity_rule(
           String::new(),
           clean_question.clone(),
           clean_question,
@@ -4886,7 +5284,13 @@ impl SessionManager {
       } else {
         format!("{system_section}\n\n{user_section}")
       };
-      return Some((system_section, user_section, full_prompt, fingerprint, context_ids));
+      return Some(Self::with_group_brevity_rule(
+        system_section,
+        user_section,
+        full_prompt,
+        fingerprint,
+        context_ids,
+      ));
     }
 
     // Bebas/terarah: kutipan utuh plus riwayat utas yang sama maks 12,
@@ -4907,6 +5311,9 @@ impl SessionManager {
             && !(is_ai_event_trigger && trigger_id.as_deref() == Some(m.id.as_str()))
             && !mentioned_msg_ids.contains(&m.id)
             && (stage_clean.is_some() || is_free_event_task || !was_delivered(m))
+            // Catatan sistem (mis. peringatan batas lampiran) untuk
+            // pengguna, bukan konteks percakapan anggota.
+            && m.role != "system"
             && m.status == GroupReplyStatus::Done
             && !m.content.trim().is_empty()
         })
@@ -5127,7 +5534,7 @@ impl SessionManager {
       }
     } else {
       if sys_sections.is_empty() && user_sections.is_empty() {
-        return Some((
+        return Some(Self::with_group_brevity_rule(
           String::new(),
           clean_question.clone(),
           clean_question,
@@ -5173,7 +5580,13 @@ impl SessionManager {
     } else {
       format!("{system_section}\n\n{user_section}")
     };
-    Some((system_section, user_section, full_prompt, fingerprint, context_ids))
+    Some(Self::with_group_brevity_rule(
+      system_section,
+      user_section,
+      full_prompt,
+      fingerprint,
+      context_ids,
+    ))
   }
   pub(super) fn group_reply_similarity(a: &str, b: &str) -> f64 {
     let tokens = |t: &str| -> HashSet<String> {

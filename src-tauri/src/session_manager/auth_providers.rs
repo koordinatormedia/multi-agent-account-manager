@@ -2528,7 +2528,7 @@ impl SessionManager {
       };
       let timezone_init_script = Self::build_mobile_session_init_script(
         timezone.as_deref(),
-        self.auto_approve.load(Ordering::SeqCst),
+        self.effective_approval_mode_for_key(&key),
       );
       let payload = crate::platform::mobile::OpenMobileAccountPayload {
         provider_id: account.provider_id.as_str().to_string(),

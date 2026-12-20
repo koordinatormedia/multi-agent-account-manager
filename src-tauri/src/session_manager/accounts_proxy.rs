@@ -255,6 +255,8 @@ impl SessionManager {
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
+        notifications_enabled: None,
+        approval_mode: Default::default(),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
       };

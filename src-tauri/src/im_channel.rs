@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, Semaphore};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -241,6 +241,26 @@ pub struct InboundMessage {
   pub text: String,
 }
 
+/// Satu lampiran media grup yang dicerminkan ke kanal IM.
+///
+/// Kanal Telegram mengunggah berkas aslinya (byte dari `data`, atau dibaca
+/// dari `local_path`); bila hanya `remote_url` yang tersedia, Telegram
+/// menerima catatan terlihat berisi nama + tautannya, bukan diam-diam
+/// dilewati. Kanal non-Telegram menerima teks + nama lampiran seperti
+/// sebelumnya. `kind` memakai kosakata media grup yang sudah ada
+/// ("image", "video", "audio", "document", "file", dan sejenisnya);
+/// pemetaan ke metode Bot API juga mempertimbangkan `mime_type` dan
+/// ekstensi `name`.
+#[derive(Clone, Default)]
+pub struct MirrorMedia {
+  pub name: String,
+  pub mime_type: Option<String>,
+  pub kind: String,
+  pub local_path: Option<std::path::PathBuf>,
+  pub data: Option<Vec<u8>>,
+  pub remote_url: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct QqTokenState {
   access_token: String,
@@ -373,6 +393,706 @@ fn telegram_chat_id_value(chat_id: &str) -> Value {
   }
 }
 
+fn telegram_chat_type_label(chat_type: &str) -> String {
+  match chat_type.trim() {
+    "private" => "Chat pribadi".to_string(),
+    "group" => "Grup".to_string(),
+    "supergroup" => "Supergrup".to_string(),
+    "channel" => "Kanal".to_string(),
+    other if !other.is_empty() => format!("Chat {other}"),
+    _ => "Chat".to_string(),
+  }
+}
+
+/// Label tujuan Telegram dari respons `getChat`, misalnya
+/// `Supergrup “Grup Keluarga” (-100123)` atau `Chat pribadi “Alam” (12345)`.
+/// Mengembalikan None bila respons tidak memuat jenis chat atau id-nya tidak
+/// cocok dengan Chat ID numerik yang terkonfigurasi, agar status tidak
+/// menampilkan tujuan yang salah.
+fn telegram_destination_label(chat: &Value, configured_chat_id: &str) -> Option<String> {
+  let chat_type = chat.get("type").and_then(|v| v.as_str())?.trim();
+  if chat_type.is_empty() {
+    return None;
+  }
+  let returned_id = chat.get("id").and_then(|v| v.as_i64());
+  let configured = configured_chat_id.trim();
+  if let Ok(configured_id) = configured.parse::<i64>() {
+    if returned_id != Some(configured_id) {
+      return None;
+    }
+  }
+  let title = chat
+    .get("title")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  let person_name = {
+    let first = chat
+      .get("first_name")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .unwrap_or("");
+    let last = chat
+      .get("last_name")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .unwrap_or("");
+    let joined = format!("{first} {last}").trim().to_string();
+    if joined.is_empty() {
+      None
+    } else {
+      Some(joined)
+    }
+  };
+  let username = chat
+    .get("username")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(|s| format!("@{}", s.trim_start_matches('@')));
+  let name = title
+    .or(person_name)
+    .or_else(|| username.clone())
+    .or_else(|| returned_id.map(|id| id.to_string()))
+    .unwrap_or_else(|| configured.to_string());
+  let name: String = name.chars().take(80).collect();
+  let id_suffix = match (returned_id, username.as_deref()) {
+    (Some(id), Some(user)) if configured.starts_with('@') => format!(" ({user} / {id})"),
+    (Some(id), _) => format!(" ({id})"),
+    (None, Some(user)) => format!(" ({user})"),
+    (None, None) => String::new(),
+  };
+  Some(format!(
+    "{} “{}”{}",
+    telegram_chat_type_label(chat_type),
+    name,
+    id_suffix
+  ))
+}
+
+const TELEGRAM_CAPTION_LIMIT: usize = 1024;
+const TELEGRAM_PHOTO_LIMIT_BYTES: usize = 10 * 1024 * 1024;
+const TELEGRAM_UPLOAD_LIMIT_BYTES: usize = 50 * 1024 * 1024;
+
+/// Teks keluar yang sama untuk semua kanal: blok aksi catatan internal
+/// dibuang, dan pesan yang isinya hanya blok itu diganti kalimat selesai.
+fn clean_outbound_text(raw_text: &str) -> String {
+  let cleaned = strip_note_action_blocks(raw_text);
+  if cleaned.is_empty() {
+    let low = raw_text.to_ascii_lowercase();
+    if low.contains("```note_action")
+      || low.contains("```note-action")
+      || low.contains("```noteaction")
+    {
+      "Operasi catatan selesai.".to_string()
+    } else {
+      raw_text.trim().to_string()
+    }
+  } else {
+    cleaned
+  }
+}
+
+/// Bagi teks menjadi caption Telegram (maks 1024 karakter) + sisa teks yang
+/// dikirim menyusul lewat sendMessage. Teks yang muat seluruhnya menjadi
+/// caption tanpa sisa; teks kosong tidak menghasilkan caption.
+fn split_telegram_caption(text: &str) -> (Option<String>, String) {
+  let trimmed = text.trim();
+  if trimmed.is_empty() {
+    return (None, String::new());
+  }
+  let chars: Vec<char> = trimmed.chars().collect();
+  if chars.len() <= TELEGRAM_CAPTION_LIMIT {
+    return (Some(trimmed.to_string()), String::new());
+  }
+  // Potong di batas baris/kata terdekat bila ada di paruh kedua jendela
+  // caption, supaya caption tidak berhenti di tengah kata.
+  let floor = TELEGRAM_CAPTION_LIMIT / 2;
+  let split_at = (floor..TELEGRAM_CAPTION_LIMIT)
+    .rev()
+    .find(|&i| chars[i] == '\n')
+    .or_else(|| {
+      (floor..TELEGRAM_CAPTION_LIMIT)
+        .rev()
+        .find(|&i| chars[i].is_whitespace())
+    })
+    .unwrap_or(TELEGRAM_CAPTION_LIMIT);
+  let caption: String = chars[..split_at].iter().collect::<String>().trim_end().to_string();
+  let remainder: String = chars[split_at..]
+    .iter()
+    .collect::<String>()
+    .trim_start()
+    .to_string();
+  (Some(caption), remainder)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TelegramMediaMethod {
+  Photo,
+  Animation,
+  Video,
+  Audio,
+  Voice,
+  Document,
+}
+
+impl TelegramMediaMethod {
+  fn api_method(self) -> &'static str {
+    match self {
+      TelegramMediaMethod::Photo => "sendPhoto",
+      TelegramMediaMethod::Animation => "sendAnimation",
+      TelegramMediaMethod::Video => "sendVideo",
+      TelegramMediaMethod::Audio => "sendAudio",
+      TelegramMediaMethod::Voice => "sendVoice",
+      TelegramMediaMethod::Document => "sendDocument",
+    }
+  }
+
+  fn field_name(self) -> &'static str {
+    match self {
+      TelegramMediaMethod::Photo => "photo",
+      TelegramMediaMethod::Animation => "animation",
+      TelegramMediaMethod::Video => "video",
+      TelegramMediaMethod::Audio => "audio",
+      TelegramMediaMethod::Voice => "voice",
+      TelegramMediaMethod::Document => "document",
+    }
+  }
+}
+
+fn mirror_media_extension(name: &str) -> String {
+  let base = name.trim().split(['?', '#']).next().unwrap_or("");
+  let file = base.rsplit(['/', '\\']).next().unwrap_or(base);
+  match file.rsplit_once('.') {
+    Some((stem, ext)) if !stem.trim().is_empty() => ext
+      .trim()
+      .to_ascii_lowercase()
+      .chars()
+      .filter(|c| c.is_ascii_alphanumeric())
+      .collect(),
+    _ => String::new(),
+  }
+}
+
+/// Petakan kind/mime/ekstensi lampiran ke metode Bot API Telegram.
+/// GIF selalu animasi, opus selalu pesan suara, foto di atas 10 MB turun
+/// menjadi dokumen (batas sendPhoto), sisanya dokumen.
+fn telegram_media_method(
+  kind: &str,
+  mime_type: Option<&str>,
+  name: &str,
+  size_bytes: usize,
+) -> TelegramMediaMethod {
+  let kind_norm = kind
+    .trim()
+    .to_ascii_lowercase()
+    .replace(['-', ' '], "_");
+  let mime_full = mime_type
+    .map(|m| m.trim().to_ascii_lowercase())
+    .unwrap_or_default();
+  let mime = mime_full
+    .split(';')
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  let ext = mirror_media_extension(name);
+
+  if matches!(kind_norm.as_str(), "gif" | "animation" | "animated_image")
+    || mime == "image/gif"
+    || ext == "gif"
+  {
+    return TelegramMediaMethod::Animation;
+  }
+  if matches!(
+    kind_norm.as_str(),
+    "voice" | "voice_note" | "voicenote" | "audio_note"
+  ) || mime == "audio/opus"
+    || (mime == "audio/ogg" && mime_full.contains("opus"))
+    || ext == "opus"
+  {
+    return TelegramMediaMethod::Voice;
+  }
+
+  // sendPhoto hanya aman untuk JPEG/PNG/WebP; gambar lain (SVG, HEIC, BMP,
+  // TIFF, AVIF) dikirim sebagai dokumen agar berkas aslinya tetap sampai.
+  let photo_mime = matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp");
+  let non_photo_image = mime.starts_with("image/")
+    || matches!(
+      ext.as_str(),
+      "svg" | "heic" | "heif" | "bmp" | "tif" | "tiff" | "avif" | "ico"
+    );
+
+  let method = match kind_norm.as_str() {
+    "image" | "photo" | "picture" => {
+      if photo_mime || !non_photo_image {
+        TelegramMediaMethod::Photo
+      } else {
+        TelegramMediaMethod::Document
+      }
+    }
+    "video" | "movie" => TelegramMediaMethod::Video,
+    "audio" | "music" | "song" | "sound" => TelegramMediaMethod::Audio,
+    "document" | "doc" | "pdf" | "text" => TelegramMediaMethod::Document,
+    _ => {
+      if photo_mime {
+        TelegramMediaMethod::Photo
+      } else if mime.starts_with("video/") {
+        TelegramMediaMethod::Video
+      } else if mime.starts_with("audio/") {
+        TelegramMediaMethod::Audio
+      } else {
+        match ext.as_str() {
+          "jpg" | "jpeg" | "png" | "webp" => TelegramMediaMethod::Photo,
+          "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" => TelegramMediaMethod::Video,
+          "mp3" | "m4a" | "ogg" | "wav" | "flac" | "aac" => TelegramMediaMethod::Audio,
+          _ => TelegramMediaMethod::Document,
+        }
+      }
+    }
+  };
+
+  if method == TelegramMediaMethod::Photo && size_bytes > TELEGRAM_PHOTO_LIMIT_BYTES {
+    TelegramMediaMethod::Document
+  } else {
+    method
+  }
+}
+
+fn mirror_media_display_name(media: &MirrorMedia) -> String {
+  let raw = if !media.name.trim().is_empty() {
+    media.name.trim().to_string()
+  } else if let Some(file_name) = media
+    .local_path
+    .as_ref()
+    .and_then(|p| p.file_name())
+    .map(|n| n.to_string_lossy().to_string())
+  {
+    file_name
+  } else {
+    String::new()
+  };
+  let component = raw.rsplit(['/', '\\']).next().unwrap_or(&raw).trim();
+  let cleaned: String = component
+    .chars()
+    .map(|c| if c.is_control() { ' ' } else { c })
+    .collect();
+  let cleaned = cleaned.trim();
+  if cleaned.is_empty() {
+    "lampiran".to_string()
+  } else {
+    cleaned.chars().take(160).collect()
+  }
+}
+
+/// URL jarak jauh yang aman ditampilkan di catatan Telegram. Hanya
+/// http/https yang ditampilkan; `data:` atau jalur lokal tidak dibocorkan
+/// ke chat.
+fn mirror_media_remote_url(media: &MirrorMedia) -> Option<&str> {
+  media
+    .remote_url
+    .as_deref()
+    .map(str::trim)
+    .filter(|u| {
+      (u.starts_with("https://") || u.starts_with("http://"))
+        && u.len() <= 2048
+        && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+    })
+}
+
+fn mirror_media_remote_suffix(media: &MirrorMedia) -> String {
+  match mirror_media_remote_url(media) {
+    Some(url) => format!(" Tautan aslinya: {url}"),
+    None => String::new(),
+  }
+}
+
+fn mirror_media_too_big_note(media: &MirrorMedia, display_name: &str, size_bytes: u64) -> String {
+  format!(
+    "[lampiran: {display_name}] tidak diunggah ke Telegram karena ukurannya {:.1} MB, melebihi batas unggah bot Telegram 50 MB.{}",
+    size_bytes as f64 / (1024.0 * 1024.0),
+    mirror_media_remote_suffix(media)
+  )
+}
+
+/// Ambil byte lampiran untuk diunggah ke Telegram. Err berisi catatan
+/// terlihat yang siap dikirim ke chat Telegram (bukan untuk log saja),
+/// supaya berkas yang gagal tidak pernah hilang diam-diam.
+async fn load_mirror_media_bytes(
+  media: &MirrorMedia,
+  display_name: &str,
+  bot_token: &str,
+) -> Result<Vec<u8>, String> {
+  let remote_suffix = mirror_media_remote_suffix(media);
+  if let Some(data) = media.data.as_ref().filter(|d| !d.is_empty()) {
+    if data.len() > TELEGRAM_UPLOAD_LIMIT_BYTES {
+      return Err(mirror_media_too_big_note(
+        media,
+        display_name,
+        data.len() as u64,
+      ));
+    }
+    return Ok(data.clone());
+  }
+
+  if let Some(path) = media.local_path.as_ref() {
+    let metadata = tokio::fs::metadata(path).await.map_err(|e| {
+      format!(
+        "[lampiran: {display_name}] gagal dibaca dari penyimpanan lokal ({}), jadi tidak diunggah ke Telegram.{remote_suffix}",
+        redact_telegram_token(&clip_err_body(&e.to_string()), bot_token)
+      )
+    })?;
+    if !metadata.is_file() {
+      return Err(format!(
+        "[lampiran: {display_name}] tidak diunggah ke Telegram karena jalur lokalnya bukan berkas.{remote_suffix}"
+      ));
+    }
+    if metadata.len() > TELEGRAM_UPLOAD_LIMIT_BYTES as u64 {
+      return Err(mirror_media_too_big_note(
+        media,
+        display_name,
+        metadata.len(),
+      ));
+    }
+    if metadata.len() == 0 {
+      return Err(format!(
+        "[lampiran: {display_name}] tidak diunggah ke Telegram karena berkasnya kosong (0 byte).{remote_suffix}"
+      ));
+    }
+    let bytes = tokio::fs::read(path).await.map_err(|e| {
+      format!(
+        "[lampiran: {display_name}] gagal dibaca dari penyimpanan lokal ({}), jadi tidak diunggah ke Telegram.{remote_suffix}",
+        redact_telegram_token(&clip_err_body(&e.to_string()), bot_token)
+      )
+    })?;
+    if bytes.is_empty() {
+      return Err(format!(
+        "[lampiran: {display_name}] tidak diunggah ke Telegram karena berkasnya kosong (0 byte).{remote_suffix}"
+      ));
+    }
+    if bytes.len() > TELEGRAM_UPLOAD_LIMIT_BYTES {
+      return Err(mirror_media_too_big_note(
+        media,
+        display_name,
+        bytes.len() as u64,
+      ));
+    }
+    return Ok(bytes);
+  }
+
+  if media.data.as_ref().is_some_and(|d| d.is_empty()) {
+    return Err(format!(
+      "[lampiran: {display_name}] tidak diunggah ke Telegram karena berkasnya kosong (0 byte).{remote_suffix}"
+    ));
+  }
+  if let Some(url) = mirror_media_remote_url(media) {
+    return Err(format!(
+      "[lampiran: {display_name}] tidak diunggah ke Telegram karena hanya tersedia sebagai tautan jarak jauh: {url}"
+    ));
+  }
+  if media
+    .remote_url
+    .as_deref()
+    .is_some_and(|u| !u.trim().is_empty())
+  {
+    return Err(format!(
+      "[lampiran: {display_name}] tidak diunggah ke Telegram karena hanya tersedia sebagai tautan jarak jauh (tautannya tidak ditampilkan karena bukan URL http/https)."
+    ));
+  }
+  Err(format!(
+    "[lampiran: {display_name}] tidak diunggah ke Telegram karena byte berkasnya tidak tersedia."
+  ))
+}
+
+fn mirror_media_part_mime(media: &MirrorMedia) -> String {
+  if let Some(mime) = media
+    .mime_type
+    .as_deref()
+    .map(|m| m.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+    .filter(|m| {
+      m.matches('/').count() == 1
+        && !m.starts_with('/')
+        && !m.ends_with('/')
+        && m.chars()
+          .all(|c| c.is_ascii_alphanumeric() || matches!(c, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-' | '/'))
+    })
+  {
+    return mime;
+  }
+  match mirror_media_extension(&media.name).as_str() {
+    "png" => "image/png",
+    "jpg" | "jpeg" => "image/jpeg",
+    "webp" => "image/webp",
+    "gif" => "image/gif",
+    "svg" => "image/svg+xml",
+    "mp4" | "m4v" => "video/mp4",
+    "mov" => "video/quicktime",
+    "webm" => "video/webm",
+    "mkv" => "video/x-matroska",
+    "avi" => "video/x-msvideo",
+    "mp3" => "audio/mpeg",
+    "m4a" => "audio/mp4",
+    "ogg" | "opus" => "audio/ogg",
+    "wav" => "audio/wav",
+    "flac" => "audio/flac",
+    "aac" => "audio/aac",
+    "pdf" => "application/pdf",
+    "txt" | "md" | "log" => "text/plain",
+    "json" => "application/json",
+    "zip" => "application/zip",
+    _ => "application/octet-stream",
+  }
+  .to_string()
+}
+
+enum TelegramUploadError {
+  /// Telegram menjawab dan menolak unggahan; aman dicoba ulang sebagai
+  /// dokumen karena berkasnya pasti belum terkirim.
+  Rejected(String),
+  /// Kegagalan transport; status pengiriman tidak pasti, jangan diulang
+  /// agar berkas tidak dobel.
+  Transport(String),
+}
+
+impl TelegramUploadError {
+  fn message(&self) -> &str {
+    match self {
+      TelegramUploadError::Rejected(msg) | TelegramUploadError::Transport(msg) => msg,
+    }
+  }
+}
+
+async fn telegram_send_message(
+  client: &reqwest::Client,
+  bot_token: &str,
+  chat_id: &str,
+  text: &str,
+) -> Result<(), String> {
+  if text.trim().is_empty() {
+    return Ok(());
+  }
+  let url = telegram_api_url(bot_token, "sendMessage");
+  // Batas Telegram 4096 karakter per pesan; 3500 memberi ruang aman.
+  for chunk in split_text_chunks(text, 3500, 8) {
+    let resp = client
+      .post(&url)
+      .json(&json!({
+        "chat_id": telegram_chat_id_value(chat_id),
+        "text": chunk,
+      }))
+      .send()
+      .await
+      .map_err(|e| {
+        format!(
+          "Gagal mengirim pesan Telegram: {}",
+          telegram_request_error(e, bot_token)
+        )
+      })?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<Value>(&body).ok();
+    let ok = parsed
+      .as_ref()
+      .and_then(|v| v.get("ok"))
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    if !status.is_success() || !ok {
+      let description = parsed
+        .as_ref()
+        .and_then(|v| v.get("description"))
+        .and_then(|v| v.as_str())
+        .map(|d| clip_err_body(&redact_telegram_token(d, bot_token)))
+        .unwrap_or_else(|| format!("HTTP {status}"));
+      return Err(format!("Telegram menolak pesan: {description}"));
+    }
+  }
+  Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn telegram_upload_media_once(
+  client: &reqwest::Client,
+  bot_token: &str,
+  chat_id: &str,
+  method: TelegramMediaMethod,
+  display_name: &str,
+  mime_type: &str,
+  bytes: &[u8],
+  caption: Option<&str>,
+) -> Result<(), TelegramUploadError> {
+  let part =
+    reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(display_name.to_string());
+  let part = match part.mime_str(mime_type) {
+    Ok(part) => part,
+    Err(_) => {
+      reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(display_name.to_string())
+    }
+  };
+  let mut form = reqwest::multipart::Form::new()
+    .text("chat_id", chat_id.trim().to_string())
+    .part(method.field_name(), part);
+  if let Some(caption) = caption.filter(|c| !c.trim().is_empty()) {
+    form = form.text("caption", caption.to_string());
+  }
+  let resp = client
+    .post(telegram_api_url(bot_token, method.api_method()))
+    // Unggahan sampai 50 MB butuh waktu lebih lama dari timeout klien
+    // bawaan kanal (30-40 detik).
+    .timeout(Duration::from_secs(180))
+    .multipart(form)
+    .send()
+    .await
+    .map_err(|e| TelegramUploadError::Transport(telegram_request_error(e, bot_token)))?;
+  let status = resp.status();
+  let body = resp.text().await.unwrap_or_default();
+  let parsed = serde_json::from_str::<Value>(&body).ok();
+  let ok = parsed
+    .as_ref()
+    .and_then(|v| v.get("ok"))
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  if !status.is_success() || !ok {
+    let description = parsed
+      .as_ref()
+      .and_then(|v| v.get("description"))
+      .and_then(|v| v.as_str())
+      .map(|d| clip_err_body(&redact_telegram_token(d, bot_token)))
+      .unwrap_or_else(|| format!("HTTP {status}"));
+    return Err(TelegramUploadError::Rejected(description));
+  }
+  Ok(())
+}
+
+/// Cerminkan teks + media grup ke Telegram: berkas asli diunggah satu per
+/// satu, caption menempel di berkas pertama yang berhasil, sisa teks
+/// menyusul lewat sendMessage. Kegagalan per berkas menjadi catatan
+/// terlihat di chat dan tidak memblokir berkas/teks berikutnya; bila tidak
+/// ada berkas yang berhasil, teks utuh tetap dikirim sebagai pesan biasa.
+async fn send_telegram_mirror(
+  client: &reqwest::Client,
+  bot_token: &str,
+  chat_id: &str,
+  text: &str,
+  media: &[MirrorMedia],
+) -> Result<(), String> {
+  if chat_id.trim().is_empty() {
+    return Err(
+      "Chat ID Telegram belum diketahui, kirim pesan ke bot dulu agar terdeteksi".to_string(),
+    );
+  }
+  let cleaned = clean_outbound_text(text);
+  if media.is_empty() {
+    return telegram_send_message(client, bot_token, chat_id, &cleaned).await;
+  }
+
+  let (caption, remainder) = split_telegram_caption(&cleaned);
+  let mut caption_pending = caption;
+  let mut caption_delivered = false;
+  let mut first_note_error: Option<String> = None;
+
+  for item in media {
+    let display_name = mirror_media_display_name(item);
+    let bytes = match load_mirror_media_bytes(item, &display_name, bot_token).await {
+      Ok(bytes) => bytes,
+      Err(note) => {
+        if let Err(err) = telegram_send_message(client, bot_token, chat_id, &note).await {
+          if first_note_error.is_none() {
+            first_note_error = Some(err);
+          }
+        }
+        continue;
+      }
+    };
+    let method = telegram_media_method(
+      &item.kind,
+      item.mime_type.as_deref(),
+      &display_name,
+      bytes.len(),
+    );
+    let mime_type = mirror_media_part_mime(item);
+    let caption_for_file = caption_pending.as_deref();
+    let upload_result = telegram_upload_media_once(
+      client,
+      bot_token,
+      chat_id,
+      method,
+      &display_name,
+      &mime_type,
+      &bytes,
+      caption_for_file,
+    )
+    .await;
+    // Metode khusus yang ditolak Telegram (format/dimensi tidak diterima)
+    // dicoba sekali lagi sebagai dokumen supaya berkas aslinya tetap
+    // sampai; kegagalan transport tidak diulang.
+    let upload_result = match upload_result {
+      Err(TelegramUploadError::Rejected(_)) if method != TelegramMediaMethod::Document => {
+        telegram_upload_media_once(
+          client,
+          bot_token,
+          chat_id,
+          TelegramMediaMethod::Document,
+          &display_name,
+          &mime_type,
+          &bytes,
+          caption_for_file,
+        )
+        .await
+      }
+      other => other,
+    };
+    match upload_result {
+      Ok(()) => {
+        if caption_pending.take().is_some() {
+          caption_delivered = true;
+        }
+      }
+      Err(err) => {
+        let note = format!(
+          "[lampiran: {display_name}] gagal diunggah ke Telegram ({}).{}",
+          clip_err_body(&redact_telegram_token(err.message(), bot_token)),
+          mirror_media_remote_suffix(item)
+        );
+        if let Err(note_err) = telegram_send_message(client, bot_token, chat_id, &note).await {
+          if first_note_error.is_none() {
+            first_note_error = Some(note_err);
+          }
+        }
+      }
+    }
+  }
+
+  if caption_delivered {
+    if !remainder.trim().is_empty() {
+      telegram_send_message(client, bot_token, chat_id, &remainder).await?;
+    }
+  } else if !cleaned.trim().is_empty() {
+    telegram_send_message(client, bot_token, chat_id, &cleaned).await?;
+  }
+  if let Some(err) = first_note_error {
+    return Err(err);
+  }
+  Ok(())
+}
+
+/// Teks cermin untuk kanal non-Telegram: teks + nama lampiran, seperti
+/// format cermin yang sudah berjalan.
+fn non_telegram_mirror_text(text: &str, media: &[MirrorMedia]) -> String {
+  let mut out = text.trim_end().to_string();
+  for item in media {
+    let line = format!("[lampiran: {}]", mirror_media_display_name(item));
+    if out.lines().any(|l| l.trim() == line) {
+      continue;
+    }
+    if !out.is_empty() {
+      out.push('\n');
+    }
+    out.push_str(&line);
+  }
+  out
+}
+
 impl OutboundSink {
   pub async fn send_typing(&self) {
     match self {
@@ -417,17 +1137,7 @@ impl OutboundSink {
   }
 
   pub async fn send_text(&self, raw_text: &str) -> Result<(), String> {
-    let cleaned = strip_note_action_blocks(raw_text);
-    let final_text = if cleaned.is_empty() {
-      let low = raw_text.to_ascii_lowercase();
-      if low.contains("```note_action") || low.contains("```note-action") || low.contains("```noteaction") {
-        "Operasi catatan selesai.".to_string()
-      } else {
-        raw_text.trim().to_string()
-      }
-    } else {
-      cleaned
-    };
+    let final_text = clean_outbound_text(raw_text);
     if final_text.is_empty() {
       return Ok(());
     }
@@ -537,42 +1247,27 @@ impl OutboundSink {
               .to_string(),
           );
         }
-        let url = telegram_api_url(bot_token, "sendMessage");
-        // Batas Telegram 4096 karakter per pesan; 3500 memberi ruang aman.
-        for chunk in split_text_chunks(&final_text, 3500, 8) {
-          let resp = client
-            .post(&url)
-            .json(&json!({
-              "chat_id": telegram_chat_id_value(chat_id),
-              "text": chunk,
-            }))
-            .send()
-            .await
-            .map_err(|e| {
-              format!(
-                "Gagal mengirim pesan Telegram: {}",
-                telegram_request_error(e, bot_token)
-              )
-            })?;
-          let status = resp.status();
-          let body = resp.text().await.unwrap_or_default();
-          let parsed = serde_json::from_str::<Value>(&body).ok();
-          let ok = parsed
-            .as_ref()
-            .and_then(|v| v.get("ok"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-          if !status.is_success() || !ok {
-            let description = parsed
-              .as_ref()
-              .and_then(|v| v.get("description"))
-              .and_then(|v| v.as_str())
-              .map(|d| redact_telegram_token(d, bot_token))
-              .unwrap_or_else(|| format!("HTTP {status}"));
-            return Err(format!("Telegram menolak pesan: {description}"));
-          }
+        telegram_send_message(client, bot_token, chat_id, &final_text).await
+      }
+    }
+  }
+
+  /// Cerminkan satu pesan grup (teks + lampiran) ke kanal ini. Telegram
+  /// menerima berkas aslinya; kanal lain menerima teks + nama lampiran
+  /// seperti sebelumnya.
+  pub async fn send_mirror(&self, text: &str, media: &[MirrorMedia]) -> Result<(), String> {
+    match self {
+      OutboundSink::Telegram {
+        client,
+        bot_token,
+        chat_id,
+      } => send_telegram_mirror(client, bot_token, chat_id, text, media).await,
+      _ => {
+        if media.is_empty() {
+          self.send_text(text).await
+        } else {
+          self.send_text(&non_telegram_mirror_text(text, media)).await
         }
-        Ok(())
       }
     }
   }
@@ -1026,6 +1721,48 @@ pub fn parse_telegram_updates(
   out
 }
 
+/// Keputusan belajar Chat ID / klaim pemilik untuk satu pesan Telegram.
+///
+/// Mengembalikan `(learn_chat_id, claim_owner)`; `claim_owner` berisi
+/// `(chat_id, sender_id)` yang harus di-whitelist bersamaan dengan
+/// pembelajaran/pindah grup itu.
+///
+/// - Chat ID kosong (baru dibuat atau sengaja dikosongkan untuk pindah
+///   grup): pesan pertama mengajarkan Chat ID sekaligus pemiliknya, tetapi
+///   hanya bila whitelist masih kosong atau pengirim memang sudah
+///   diizinkan, agar orang asing tidak merebut tujuan cermin.
+/// - Chat ID sudah terisi (termasuk grup baru yang diisi manual) dan
+///   whitelist masih kosong: pengirim pertama di chat tujuan itu menjadi
+///   pemilik yang di-whitelist. Pesan dari chat lain tidak pernah mengklaim.
+fn telegram_learn_decision(
+  cfg: &ImChannelConfig,
+  known_chat_id: &str,
+  parsed: &TelegramParsedUpdate,
+) -> (Option<String>, Option<(String, String)>) {
+  let Some(inbound) = parsed.message.as_ref() else {
+    return (None, None);
+  };
+  let known = known_chat_id.trim();
+  if known.is_empty() {
+    if !parsed.chat_id.is_empty()
+      && (cfg.allowed_senders.is_empty() || is_sender_allowed(cfg, &inbound.sender_id))
+    {
+      return (
+        Some(parsed.chat_id.clone()),
+        Some((parsed.chat_id.clone(), inbound.sender_id.clone())),
+      );
+    }
+    return (None, None);
+  }
+  if parsed.chat_id == known && cfg.allowed_senders.is_empty() {
+    return (
+      None,
+      Some((parsed.chat_id.clone(), inbound.sender_id.clone())),
+    );
+  }
+  (None, None)
+}
+
 pub enum ImCommand {
   Help,
   ListGroups,
@@ -1207,8 +1944,101 @@ pub fn is_im_admin(cfg: &ImChannelConfig, sender_id: &str) -> bool {
     .any(|s| s.trim() == clean_sender)
 }
 
+/// Detail status khusus Telegram yang disimpan terpisah dari status worker
+/// biasa: hasil validasi tujuan `getChat` dan error cermin grup terakhir.
+/// Keduanya tidak boleh hilang hanya karena polling `getUpdates` berikutnya
+/// berhasil (worker mengosongkan `last_error` setiap polling sukses), jadi
+/// keduanya digabungkan ke status yang ditampilkan di `statuses()`.
+/// `chat_id`/`mirror_chat_id` mencatat tujuan saat detail itu dicatat agar
+/// detail tujuan lama tidak tampil sesudah pengguna pindah grup.
+#[derive(Debug, Clone, Default)]
+struct TelegramStatusDetails {
+  chat_id: String,
+  destination_label: Option<String>,
+  destination_error: Option<String>,
+  mirror_chat_id: String,
+  mirror_error: Option<String>,
+}
+
+/// Gabungkan detail Telegram ke status kanal yang ditampilkan frontend
+/// lewat field yang sudah ada (`state_label` + `last_error`).
+fn merge_telegram_status_details(
+  status: &mut ImChannelRuntimeStatus,
+  cfg: &ImChannelConfig,
+  details: Option<&TelegramStatusDetails>,
+) {
+  if cfg.kind != ImChannelKind::Telegram {
+    return;
+  }
+  let configured_chat_id = cfg.telegram_chat_id.trim();
+  if status.connected && configured_chat_id.is_empty() {
+    let waiting = "Chat ID belum terdeteksi — kirim pesan ke bot dari grup/chat tujuan";
+    if !status.state_label.contains(waiting) {
+      status.state_label = format!("{} · {waiting}", status.state_label);
+    }
+  }
+  let Some(details) = details else {
+    if status.connected && !configured_chat_id.is_empty() {
+      status.state_label = format!(
+        "{} · Tujuan: {configured_chat_id} (memvalidasi…)",
+        status.state_label
+      );
+    }
+    return;
+  };
+  if status.running && !configured_chat_id.is_empty() {
+    if details.chat_id == configured_chat_id {
+      if let Some(label) = details.destination_label.as_deref() {
+        if !status.state_label.contains(label) {
+          status.state_label = format!("{} · Tujuan: {label}", status.state_label);
+        }
+      } else if status.connected {
+        let suffix = if details.destination_error.is_some() {
+          format!("Tujuan: {configured_chat_id} (belum terverifikasi)")
+        } else {
+          format!("Tujuan: {configured_chat_id} (memvalidasi…)")
+        };
+        if !status.state_label.contains(&suffix) {
+          status.state_label = format!("{} · {suffix}", status.state_label);
+        }
+      }
+    } else if status.connected {
+      // Detail masih milik tujuan lama sesudah pindah grup; tujuan baru
+      // sedang divalidasi worker.
+      let suffix = format!("Tujuan: {configured_chat_id} (memvalidasi…)");
+      if !status.state_label.contains(&suffix) {
+        status.state_label = format!("{} · {suffix}", status.state_label);
+      }
+    }
+  }
+  let mut errors: Vec<String> = Vec::new();
+  if let Some(err) = status.last_error.take().filter(|e| !e.trim().is_empty()) {
+    errors.push(err);
+  }
+  if details.chat_id == configured_chat_id {
+    if let Some(err) = details.destination_error.as_deref() {
+      if !errors.iter().any(|e| e == err) {
+        errors.push(err.to_string());
+      }
+    }
+  }
+  if details.mirror_chat_id == configured_chat_id {
+    if let Some(err) = details.mirror_error.as_deref() {
+      if !errors.iter().any(|e| e == err) {
+        errors.push(err.to_string());
+      }
+    }
+  }
+  status.last_error = if errors.is_empty() {
+    None
+  } else {
+    Some(errors.join(" | "))
+  };
+}
+
 pub struct ImChannelRuntime {
   statuses: StdMutex<HashMap<String, ImChannelRuntimeStatus>>,
+  telegram_details: StdMutex<HashMap<String, TelegramStatusDetails>>,
   workers: StdMutex<HashMap<String, watch::Sender<bool>>>,
   last_sinks: StdMutex<HashMap<String, OutboundSink>>,
   generation: AtomicU64,
@@ -1219,11 +2049,73 @@ impl ImChannelRuntime {
   pub fn new() -> Arc<Self> {
     Arc::new(Self {
       statuses: StdMutex::new(HashMap::new()),
+      telegram_details: StdMutex::new(HashMap::new()),
       workers: StdMutex::new(HashMap::new()),
       last_sinks: StdMutex::new(HashMap::new()),
       generation: AtomicU64::new(0),
       inbound_sem: Arc::new(Semaphore::new(8)),
     })
+  }
+
+  fn record_telegram_destination(
+    &self,
+    channel_id: &str,
+    chat_id: &str,
+    destination_label: Option<String>,
+    destination_error: Option<String>,
+  ) {
+    if let Ok(mut map) = self.telegram_details.lock() {
+      let details = map.entry(channel_id.to_string()).or_default();
+      details.chat_id = chat_id.trim().to_string();
+      details.destination_label = destination_label;
+      details.destination_error = destination_error;
+    }
+  }
+
+  fn telegram_destination_needs_validation(&self, channel_id: &str, chat_id: &str) -> bool {
+    let chat_id = chat_id.trim();
+    if chat_id.is_empty() {
+      return false;
+    }
+    match self.telegram_details.lock() {
+      Ok(map) => match map.get(channel_id) {
+        Some(details) => {
+          details.chat_id != chat_id || details.destination_label.is_none()
+        }
+        None => true,
+      },
+      Err(_) => false,
+    }
+  }
+
+  /// Catat hasil cermin grup terakhir ke Telegram. Kegagalan tampil di
+  /// status saluran sampai cermin berikutnya ke tujuan yang sama berhasil;
+  /// keberhasilan juga membersihkan error validasi tujuan karena tujuan itu
+  /// terbukti bisa dikirimi.
+  fn record_telegram_mirror_result(
+    &self,
+    channel_id: &str,
+    chat_id: &str,
+    result: Result<(), String>,
+  ) {
+    if let Ok(mut map) = self.telegram_details.lock() {
+      let details = map.entry(channel_id.to_string()).or_default();
+      details.mirror_chat_id = chat_id.trim().to_string();
+      match result {
+        Ok(()) => {
+          details.mirror_error = None;
+          if details.chat_id == details.mirror_chat_id {
+            details.destination_error = None;
+          }
+        }
+        Err(err) => {
+          details.mirror_error = Some(format!(
+            "Cermin grup terakhir ke Telegram gagal: {}",
+            clip_err_body(&err)
+          ));
+        }
+      }
+    }
   }
 
   fn update_status_for_gen<F>(&self, gen_id: u64, id: &str, f: F)
@@ -1242,10 +2134,11 @@ impl ImChannelRuntime {
 
   pub fn statuses(&self, configs: &[ImChannelConfig]) -> Vec<ImChannelRuntimeStatus> {
     let map = self.statuses.lock().ok();
+    let details_map = self.telegram_details.lock().ok();
     configs
       .iter()
       .map(|cfg| {
-        if let Some(st) = map.as_ref().and_then(|m| m.get(&cfg.id)) {
+        let mut status = if let Some(st) = map.as_ref().and_then(|m| m.get(&cfg.id)) {
           st.clone()
         } else {
           ImChannelRuntimeStatus {
@@ -1262,7 +2155,13 @@ impl ImChannelRuntime {
             last_sender_id: None,
             handled_count: 0,
           }
-        }
+        };
+        merge_telegram_status_details(
+          &mut status,
+          cfg,
+          details_map.as_ref().and_then(|m| m.get(&cfg.id)),
+        );
+        status
       })
       .collect()
   }
@@ -1291,8 +2190,19 @@ impl ImChannelRuntime {
     configs: &[ImChannelConfig],
     group_id: &str,
     text: &str,
+    media: &[MirrorMedia],
   ) {
-    let sinks: Vec<OutboundSink> = {
+    // Setiap target membawa id kanal + Chat ID tujuannya agar hasil cermin
+    // Telegram (termasuk gagal persiapan) bisa dicatat ke status saluran
+    // itu, bukan hanya ke log.
+    struct MirrorTarget {
+      channel_id: String,
+      kind: ImChannelKind,
+      telegram_chat_id: String,
+      sink: Option<OutboundSink>,
+      setup_error: Option<String>,
+    }
+    let targets: Vec<MirrorTarget> = {
       let Ok(map) = self.last_sinks.lock() else {
         return;
       };
@@ -1303,37 +2213,84 @@ impl ImChannelRuntime {
             && cfg.target_kind == ImChannelTargetKind::Group
             && cfg.target_group_id.as_deref() == Some(group_id)
         })
-        .filter_map(|cfg| {
+        .map(|cfg| {
           // Telegram cukup token + chat_id dari konfigurasi, jadi cermin grup
           // jalan walau belum pernah ada pesan masuk. WeChat/QQ butuh sink
           // dari pesan masuk terakhir (context token / msg id).
-          if cfg.kind == ImChannelKind::Telegram
-            && !cfg.telegram_bot_token.trim().is_empty()
-            && !cfg.telegram_chat_id.trim().is_empty()
-          {
-            match crate::platform::new_reqwest_client_builder()
-              .timeout(Duration::from_secs(30))
-              .build()
-            {
-              Ok(client) => {
-                return Some(OutboundSink::Telegram {
-                  client,
-                  bot_token: cfg.telegram_bot_token.trim().to_string(),
-                  chat_id: cfg.telegram_chat_id.trim().to_string(),
-                });
+          if cfg.kind == ImChannelKind::Telegram {
+            let chat_id = cfg.telegram_chat_id.trim().to_string();
+            let bot_token = cfg.telegram_bot_token.trim().to_string();
+            // Chat ID yang sengaja dikosongkan tidak boleh jatuh ke sink
+            // pesan masuk terakhir: itu tujuan grup lama.
+            let (sink, setup_error) = if bot_token.is_empty() {
+              (
+                None,
+                Some(
+                  "Token bot Telegram belum diisi, cermin grup tidak terkirim".to_string(),
+                ),
+              )
+            } else if chat_id.is_empty() {
+              (
+                None,
+                Some(
+                  "Chat ID Telegram belum terdeteksi — kirim pesan ke bot dari grup tujuan agar belajar ulang, lalu cermin berikutnya terkirim ke sana"
+                    .to_string(),
+                ),
+              )
+            } else {
+              match crate::platform::new_reqwest_client_builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+              {
+                Ok(client) => (
+                  Some(OutboundSink::Telegram {
+                    client,
+                    bot_token,
+                    chat_id: chat_id.clone(),
+                  }),
+                  None,
+                ),
+                Err(err) => (
+                  None,
+                  Some(format!("Gagal membuat klien Telegram untuk cermin grup: {err}")),
+                ),
               }
-              Err(err) => {
-                eprintln!("[im_channel] Gagal membuat klien Telegram untuk cermin grup: {err}");
-              }
-            }
+            };
+            return MirrorTarget {
+              channel_id: cfg.id.clone(),
+              kind: cfg.kind,
+              telegram_chat_id: chat_id,
+              sink,
+              setup_error,
+            };
           }
-          map.get(&cfg.id).cloned()
+          MirrorTarget {
+            channel_id: cfg.id.clone(),
+            kind: cfg.kind,
+            telegram_chat_id: String::new(),
+            sink: map.get(&cfg.id).cloned(),
+            setup_error: None,
+          }
         })
         .collect()
     };
-    for sink in sinks {
-      if let Err(err) = sink.send_text(text).await {
+    for target in targets {
+      let result = match (target.sink, target.setup_error) {
+        (Some(sink), _) => sink.send_mirror(text, media).await,
+        (None, Some(err)) => Err(err),
+        // Kanal non-Telegram tanpa sink pesan masuk memang belum bisa
+        // dicerminkan; perilaku lama dipertahankan.
+        (None, None) => continue,
+      };
+      if let Err(err) = &result {
         eprintln!("[im_channel] Gagal mencerminkan pesan grup ke kanal IM ({group_id}): {err}");
+      }
+      if target.kind == ImChannelKind::Telegram {
+        self.record_telegram_mirror_result(
+          &target.channel_id,
+          &target.telegram_chat_id,
+          result,
+        );
       }
     }
   }
@@ -1346,6 +2303,12 @@ impl ImChannelRuntime {
   ) {
     self.stop_all();
     let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut details_map) = self.telegram_details.lock() {
+      // Detail tujuan/error cermin kanal yang masih ada dipertahankan
+      // (penjaga chat_id di merge menyembunyikan detail tujuan lama sesudah
+      // pindah grup); kanal yang dihapus dibersihkan.
+      details_map.retain(|id, _| channels.iter().any(|ch| &ch.id == id));
+    }
     if let Ok(mut st_map) = self.statuses.lock() {
       st_map.clear();
       for ch in &channels {
@@ -2433,11 +3396,116 @@ async fn telegram_api_call(
   })
 }
 
+/// Validasi tujuan Telegram lewat `getChat` di latar belakang dan catat
+/// nama/jenis tujuan (atau errornya) ke detail status saluran. Tidak
+/// memblokir polling/pesan masuk; kegagalan tidak menghentikan worker
+/// karena pesan masuk tetap bisa jalan dan validasi dicoba lagi berkala.
+fn spawn_telegram_destination_validation(
+  runtime: Arc<ImChannelRuntime>,
+  gen_id: u64,
+  channel_id: String,
+  client: reqwest::Client,
+  bot_token: String,
+  chat_id: String,
+  mut stop_rx: watch::Receiver<bool>,
+) {
+  if chat_id.trim().is_empty() {
+    return;
+  }
+  tauri::async_runtime::spawn(async move {
+    let call = telegram_api_call(
+      &client,
+      &bot_token,
+      "getChat",
+      json!({ "chat_id": telegram_chat_id_value(&chat_id) }),
+    );
+    let result = tokio::select! {
+      _ = stop_rx.changed() => return,
+      res = tokio::time::timeout(Duration::from_secs(10), call) => res,
+    };
+    if runtime.generation.load(Ordering::SeqCst) != gen_id {
+      return;
+    }
+    let (label, error) = match result {
+      Ok(Ok(chat)) => match telegram_destination_label(&chat, &chat_id) {
+        Some(label) => (Some(label), None),
+        None => (
+          None,
+          Some(format!(
+            "Validasi tujuan Telegram gagal (getChat): respons tujuan tidak cocok dengan Chat ID {chat_id}. Periksa Chat ID dan pastikan bot sudah ditambahkan ke grup/kanal tujuan."
+          )),
+        ),
+      },
+      Ok(Err(failure)) => (
+        None,
+        Some(format!(
+          "Validasi tujuan Telegram gagal (getChat {}): {}. Periksa Chat ID dan pastikan bot sudah ditambahkan ke grup/kanal tujuan.",
+          failure.code,
+          clip_err_body(&failure.message)
+        )),
+      ),
+      Err(_) => (
+        None,
+        Some(
+          "Validasi tujuan Telegram gagal (getChat): Telegram tidak menjawab dalam 10 detik."
+            .to_string(),
+        ),
+      ),
+    };
+    runtime.record_telegram_destination(&channel_id, &chat_id, label, error);
+  });
+}
+
+/// Minta validasi tujuan bila perlu: `force` untuk tujuan yang baru
+/// terkonfigurasi/dipelajari, selain itu hanya bila label tujuan belum ada
+/// dan percobaan terakhir untuk chat yang sama sudah lewat 60 detik.
+#[allow(clippy::too_many_arguments)]
+fn request_telegram_destination_validation(
+  runtime: &Arc<ImChannelRuntime>,
+  gen_id: u64,
+  channel_id: &str,
+  client: &reqwest::Client,
+  bot_token: &str,
+  chat_id: &str,
+  stop_rx: &watch::Receiver<bool>,
+  last_validation_chat: &mut String,
+  last_validation_at: &mut Option<Instant>,
+  force: bool,
+) {
+  let chat_id = chat_id.trim();
+  if chat_id.is_empty() {
+    return;
+  }
+  if !force {
+    if !runtime.telegram_destination_needs_validation(channel_id, chat_id) {
+      return;
+    }
+    if last_validation_chat == chat_id {
+      if let Some(at) = *last_validation_at {
+        if at.elapsed() < Duration::from_secs(60) {
+          return;
+        }
+      }
+    }
+  }
+  *last_validation_chat = chat_id.to_string();
+  *last_validation_at = Some(Instant::now());
+  spawn_telegram_destination_validation(
+    Arc::clone(runtime),
+    gen_id,
+    channel_id.to_string(),
+    client.clone(),
+    bot_token.to_string(),
+    chat_id.to_string(),
+    stop_rx.clone(),
+  );
+}
+
 async fn run_telegram_worker(
   runtime: Arc<ImChannelRuntime>,
   mgr: Arc<SessionManager>,
   app: AppHandle,
-  cfg: ImChannelConfig,
+  mut cfg: ImChannelConfig,
   gen_id: u64,
   mut stop_rx: watch::Receiver<bool>,
 ) {
@@ -2495,6 +3563,12 @@ async fn run_telegram_worker(
           .to_string();
       }
       Err(failure) if failure.code == 401 || failure.code == 404 => {
+        runtime.record_telegram_destination(
+          &channel_id,
+          cfg.telegram_chat_id.trim(),
+          None,
+          None,
+        );
         runtime.update_status_for_gen(gen_id, &channel_id, |st| {
           st.running = false;
           st.connected = false;
@@ -2552,6 +3626,22 @@ async fn run_telegram_worker(
 
   let mut last_update_id = cfg.telegram_last_update_id;
   let mut known_chat_id = cfg.telegram_chat_id.trim().to_string();
+  let mut destination_validation_chat = String::new();
+  let mut destination_validation_at: Option<Instant> = None;
+  // Tujuan yang sudah terkonfigurasi langsung divalidasi agar status
+  // menampilkan nama/jenis grup/chat tujuan, bukan hanya Chat ID.
+  request_telegram_destination_validation(
+    &runtime,
+    gen_id,
+    &channel_id,
+    &client,
+    &bot_token,
+    &known_chat_id,
+    &stop_rx,
+    &mut destination_validation_chat,
+    &mut destination_validation_at,
+    true,
+  );
 
   loop {
     if *stop_rx.borrow() || runtime.generation.load(Ordering::SeqCst) != gen_id {
@@ -2582,36 +3672,89 @@ async fn run_telegram_worker(
           st.state_label = connected_label.clone();
           st.last_error = None;
         });
+        // Validasi tujuan yang sebelumnya gagal (mis. jaringan) dicoba lagi
+        // berkala; label/error tujuan dan error cermin terakhir tetap
+        // tampil lewat detail status walau polling ini sukses.
+        request_telegram_destination_validation(
+          &runtime,
+          gen_id,
+          &channel_id,
+          &client,
+          &bot_token,
+          &known_chat_id,
+          &stop_rx,
+          &mut destination_validation_chat,
+          &mut destination_validation_at,
+          false,
+        );
 
         // telegram_api_call mengembalikan field "result"; bungkus lagi agar
         // parse_telegram_updates menerima bentuk respons Bot API utuh.
         let wrapped = json!({ "result": updates_val });
         for parsed in parse_telegram_updates(&wrapped, &cfg, &bot_username) {
+          if *stop_rx.borrow() || runtime.generation.load(Ordering::SeqCst) != gen_id {
+            break;
+          }
           if parsed.update_id > last_update_id {
             last_update_id = parsed.update_id;
           }
-          // Chat ID belum terkonfigurasi: pelajari dari pesan masuk pertama
-          // supaya cermin grup tahu tujuannya. Bila daftar putih terisi,
-          // hanya pengirim yang diizinkan yang boleh mengajarkan chat ID,
-          // agar orang asing tidak merebut tujuan cermin.
-          let mut learn_chat_id: Option<String> = None;
-          if known_chat_id.is_empty() && !parsed.chat_id.is_empty() {
-            if let Some(ref inbound) = parsed.message {
-              if cfg.allowed_senders.is_empty()
-                || is_sender_allowed(&cfg, &inbound.sender_id)
-              {
-                known_chat_id = parsed.chat_id.clone();
-                learn_chat_id = Some(parsed.chat_id.clone());
-              }
-            }
-          }
-          mgr
+          // Chat ID kosong dipelajari dari pesan pertama di grup/chat tujuan
+          // baru sekaligus me-whitelist pemiliknya; grup tujuan yang baru
+          // dipindah dengan whitelist kosong juga mengklaim pemilik dari
+          // pengirim pertamanya. Lihat telegram_learn_decision.
+          let (learn_chat_id, claim_owner) =
+            telegram_learn_decision(&cfg, &known_chat_id, &parsed);
+          let claim_owner_ref = claim_owner
+            .as_ref()
+            .map(|(chat_id, sender_id)| (chat_id.as_str(), sender_id.as_str()));
+          let (learned_chat_id, owner_whitelisted) = mgr
             .update_im_telegram_cursor(
               &channel_id,
               parsed.update_id,
               learn_chat_id.as_deref(),
+              claim_owner_ref,
             )
             .await;
+          if learned_chat_id {
+            known_chat_id = parsed.chat_id.clone();
+            cfg.telegram_chat_id = known_chat_id.clone();
+            request_telegram_destination_validation(
+              &runtime,
+              gen_id,
+              &channel_id,
+              &client,
+              &bot_token,
+              &known_chat_id,
+              &stop_rx,
+              &mut destination_validation_chat,
+              &mut destination_validation_at,
+              true,
+            );
+          }
+          let mut owner_newly_whitelisted = false;
+          if owner_whitelisted {
+            if let Some((_, sender_id)) = claim_owner.as_ref() {
+              if !cfg
+                .allowed_senders
+                .iter()
+                .any(|allowed| allowed.trim() == sender_id)
+              {
+                cfg.allowed_senders.push(sender_id.clone());
+                owner_newly_whitelisted = true;
+              }
+            }
+          }
+          if learned_chat_id || owner_newly_whitelisted {
+            // Chat ID hasil belajar + whitelist pemilik langsung terlihat
+            // di pengaturan, bukan hanya sesudah aplikasi dimuat ulang.
+            mgr.emit_current_snapshot(&app).await;
+          }
+          // Pembelajaran ditolak penjaga penyimpanan berarti konfigurasi
+          // tujuan berubah di tengah jalan; pesan ini jangan diproses
+          // sebagai pesan dari tujuan baru.
+          if learn_chat_id.is_some() && !learned_chat_id {
+            continue;
+          }
 
           let Some(inbound) = parsed.message else {
             continue;
@@ -2648,6 +3791,7 @@ async fn run_telegram_worker(
         }
       }
       Err(failure) if failure.code == 401 || failure.code == 404 => {
+        runtime.record_telegram_destination(&channel_id, &known_chat_id, None, None);
         runtime.update_status_for_gen(gen_id, &channel_id, |st| {
           st.running = false;
           st.connected = false;
@@ -2985,5 +4129,280 @@ mod tests {
     assert!(!is_sender_allowed(&cfg, "12345"));
     cfg.allowed_senders = vec!["12345".to_string()];
     assert!(is_sender_allowed(&cfg, "12345"));
+  }
+
+  #[test]
+  fn telegram_destination_label_shows_name_and_type() {
+    let supergroup = json!({
+      "id": -1009876543210_i64,
+      "type": "supergroup",
+      "title": "Grup Keluarga"
+    });
+    assert_eq!(
+      telegram_destination_label(&supergroup, "-1009876543210").as_deref(),
+      Some("Supergrup “Grup Keluarga” (-1009876543210)")
+    );
+    let private = json!({
+      "id": 12345,
+      "type": "private",
+      "first_name": "Alam",
+      "last_name": "Contoh",
+      "username": "alam"
+    });
+    assert_eq!(
+      telegram_destination_label(&private, "12345").as_deref(),
+      Some("Chat pribadi “Alam Contoh” (12345)")
+    );
+    let channel = json!({
+      "id": -100555,
+      "type": "channel",
+      "title": "Pengumuman",
+      "username": "pengumuman"
+    });
+    assert_eq!(
+      telegram_destination_label(&channel, "@pengumuman").as_deref(),
+      Some("Kanal “Pengumuman” (@pengumuman / -100555)")
+    );
+    // Id respons yang tidak cocok dengan konfigurasi tidak ditampilkan.
+    assert_eq!(telegram_destination_label(&supergroup, "-100111"), None);
+    assert_eq!(telegram_destination_label(&json!({ "id": 1 }), "1"), None);
+  }
+
+  #[test]
+  fn telegram_learn_decision_claims_owner_on_learn_and_group_move() {
+    fn parsed(chat_id: &str, sender_id: &str) -> TelegramParsedUpdate {
+      TelegramParsedUpdate {
+        update_id: 1,
+        chat_id: chat_id.to_string(),
+        message: Some(InboundMessage {
+          channel_id: "ch1".to_string(),
+          channel_name: "Telegram".to_string(),
+          kind: ImChannelKind::Telegram,
+          sender_id: sender_id.to_string(),
+          sender_label: "Telegram · Alam".to_string(),
+          peer_id: chat_id.to_string(),
+          is_group_peer: chat_id.starts_with('-'),
+          reply_token: String::new(),
+          text: "halo".to_string(),
+        }),
+      }
+    }
+
+    // Chat ID dikosongkan untuk pindah grup + whitelist kosong: pesan
+    // pertama di grup baru mengajarkan Chat ID dan pemiliknya.
+    let mut cfg = sample_cfg(ImChannelKind::Telegram);
+    cfg.allowed_senders = Vec::new();
+    let (learn, claim) = telegram_learn_decision(&cfg, "", &parsed("-100222", "12345"));
+    assert_eq!(learn.as_deref(), Some("-100222"));
+    assert_eq!(
+      claim,
+      Some(("-100222".to_string(), "12345".to_string()))
+    );
+
+    // Whitelist terisi: orang asing tidak boleh mengajarkan tujuan baru,
+    // pengirim yang sudah diizinkan boleh.
+    cfg.allowed_senders = vec!["777".to_string()];
+    assert_eq!(
+      telegram_learn_decision(&cfg, "", &parsed("-100222", "99999")),
+      (None, None)
+    );
+    let (learn, claim) = telegram_learn_decision(&cfg, "", &parsed("-100222", "777"));
+    assert_eq!(learn.as_deref(), Some("-100222"));
+    assert_eq!(claim, Some(("-100222".to_string(), "777".to_string())));
+
+    // Grup tujuan baru diisi manual + whitelist kosong: pengirim pertama
+    // di grup itu menjadi pemilik; pesan dari chat lain tidak mengklaim.
+    cfg.allowed_senders = Vec::new();
+    assert_eq!(
+      telegram_learn_decision(&cfg, "-100222", &parsed("-100222", "12345")),
+      (None, Some(("-100222".to_string(), "12345".to_string())))
+    );
+    assert_eq!(
+      telegram_learn_decision(&cfg, "-100222", &parsed("-100999", "12345")),
+      (None, None)
+    );
+  }
+
+  #[test]
+  fn telegram_status_details_keep_destination_and_last_mirror_error() {
+    let runtime = ImChannelRuntime::new();
+    let mut cfg = sample_cfg(ImChannelKind::Telegram);
+    cfg.telegram_chat_id = "-100222".to_string();
+    runtime.statuses.lock().unwrap().insert(
+      cfg.id.clone(),
+      ImChannelRuntimeStatus {
+        id: cfg.id.clone(),
+        running: true,
+        connected: true,
+        state_label: "Telegram terhubung (@RemuseBot)".to_string(),
+        // Polling getUpdates sukses mengosongkan last_error worker; error
+        // cermin dan tujuan harus tetap tampil dari detail status.
+        last_error: None,
+        last_inbound_at_ms: None,
+        last_sender_id: None,
+        handled_count: 0,
+      },
+    );
+    runtime.record_telegram_destination(
+      &cfg.id,
+      "-100222",
+      Some("Supergrup “Grup Baru” (-100222)".to_string()),
+      None,
+    );
+    runtime.record_telegram_mirror_result(
+      &cfg.id,
+      "-100222",
+      Err("chat not found".to_string()),
+    );
+    let statuses = runtime.statuses(std::slice::from_ref(&cfg));
+    assert!(
+      statuses[0]
+        .state_label
+        .contains("Tujuan: Supergrup “Grup Baru” (-100222)"),
+      "label status: {}",
+      statuses[0].state_label
+    );
+    assert_eq!(
+      statuses[0].last_error.as_deref(),
+      Some("Cermin grup terakhir ke Telegram gagal: chat not found")
+    );
+
+    // Chat ID sengaja dikosongkan: detail tujuan/error grup lama tidak
+    // tampil lagi, status menunjukkan menunggu deteksi ulang.
+    cfg.telegram_chat_id = String::new();
+    let statuses = runtime.statuses(std::slice::from_ref(&cfg));
+    assert!(statuses[0].state_label.contains("Chat ID belum terdeteksi"));
+    assert!(!statuses[0].state_label.contains("Grup Baru"));
+    assert_eq!(statuses[0].last_error, None);
+
+    // Cermin berikutnya ke tujuan yang sama berhasil: error cermin hilang,
+    // label tujuan tetap tampil.
+    cfg.telegram_chat_id = "-100222".to_string();
+    runtime.record_telegram_mirror_result(&cfg.id, "-100222", Ok(()));
+    let statuses = runtime.statuses(std::slice::from_ref(&cfg));
+    assert_eq!(statuses[0].last_error, None);
+    assert!(statuses[0].state_label.contains("Grup Baru"));
+  }
+
+  #[test]
+  fn telegram_media_method_maps_kind_mime_and_size() {
+    use TelegramMediaMethod::*;
+    let cases: [(&str, Option<&str>, &str, usize, TelegramMediaMethod); 18] = [
+      ("image", Some("image/png"), "foto.png", 1024, Photo),
+      ("image", Some("image/gif"), "animasi.gif", 1024, Animation),
+      ("file", Some("image/gif"), "animasi", 1024, Animation),
+      ("gif", None, "animasi", 1024, Animation),
+      ("image", Some("image/svg+xml"), "logo.svg", 1024, Document),
+      (
+        "image",
+        Some("image/jpeg"),
+        "besar.jpg",
+        TELEGRAM_PHOTO_LIMIT_BYTES + 1,
+        Document,
+      ),
+      (
+        "image",
+        Some("image/jpeg"),
+        "pas.jpg",
+        TELEGRAM_PHOTO_LIMIT_BYTES,
+        Photo,
+      ),
+      ("video", Some("video/mp4"), "klip.mp4", 1024, Video),
+      ("file", Some("video/quicktime"), "klip", 1024, Video),
+      ("audio", Some("audio/mpeg"), "lagu.mp3", 1024, Audio),
+      ("voice", Some("audio/ogg"), "suara.ogg", 1024, Voice),
+      ("audio", Some("audio/ogg; codecs=opus"), "suara.ogg", 1024, Voice),
+      ("file", Some("audio/opus"), "suara", 1024, Voice),
+      ("document", Some("application/pdf"), "laporan.pdf", 1024, Document),
+      ("file", None, "arsip.zip", 1024, Document),
+      ("", None, "foto.webp", 1024, Photo),
+      ("", None, "klip.webm", 1024, Video),
+      ("", None, "lagu.flac", 1024, Audio),
+    ];
+    for (kind, mime, name, size, expected) in cases {
+      assert_eq!(
+        telegram_media_method(kind, mime, name, size),
+        expected,
+        "kind={kind} mime={mime:?} name={name} size={size}"
+      );
+    }
+    assert_eq!(Photo.api_method(), "sendPhoto");
+    assert_eq!(Animation.api_method(), "sendAnimation");
+    assert_eq!(Video.api_method(), "sendVideo");
+    assert_eq!(Audio.api_method(), "sendAudio");
+    assert_eq!(Voice.api_method(), "sendVoice");
+    assert_eq!(Document.api_method(), "sendDocument");
+    assert_eq!(Photo.field_name(), "photo");
+    assert_eq!(Animation.field_name(), "animation");
+    assert_eq!(Video.field_name(), "video");
+    assert_eq!(Audio.field_name(), "audio");
+    assert_eq!(Voice.field_name(), "voice");
+    assert_eq!(Document.field_name(), "document");
+  }
+
+  #[test]
+  fn telegram_caption_split_fits_limit_and_keeps_remainder() {
+    assert_eq!(split_telegram_caption(""), (None, String::new()));
+    assert_eq!(split_telegram_caption("  \n "), (None, String::new()));
+    assert_eq!(
+      split_telegram_caption("  halo grup  "),
+      (Some("halo grup".to_string()), String::new())
+    );
+
+    // Tepat 1024 karakter (unicode) muat seluruhnya sebagai caption.
+    let exact = "é".repeat(TELEGRAM_CAPTION_LIMIT);
+    let (caption, remainder) = split_telegram_caption(&exact);
+    assert_eq!(caption.as_deref(), Some(exact.as_str()));
+    assert!(remainder.is_empty());
+
+    // Teks panjang dipotong di batas baris; sisanya untuk sendMessage.
+    let long = format!("{}\n{}", "a".repeat(900), "b".repeat(300));
+    let (caption, remainder) = split_telegram_caption(&long);
+    assert_eq!(caption.as_deref(), Some("a".repeat(900).as_str()));
+    assert_eq!(remainder, "b".repeat(300));
+
+    // Tanpa baris baru, potong di batas kata dan tidak ada kata yang hilang.
+    let words = "kata ".repeat(300);
+    let trimmed = words.trim();
+    let (caption, remainder) = split_telegram_caption(&words);
+    let caption = caption.expect("caption harus ada");
+    assert!(caption.chars().count() <= TELEGRAM_CAPTION_LIMIT);
+    assert!(!remainder.is_empty());
+    assert_eq!(format!("{caption} {remainder}"), trimmed);
+
+    // Tanpa spasi sama sekali, potong tepat di batas caption.
+    let solid = "a".repeat(1500);
+    let (caption, remainder) = split_telegram_caption(&solid);
+    assert_eq!(caption.expect("caption harus ada").chars().count(), TELEGRAM_CAPTION_LIMIT);
+    assert_eq!(remainder.chars().count(), 1500 - TELEGRAM_CAPTION_LIMIT);
+  }
+
+  #[test]
+  fn non_telegram_mirror_text_appends_attachment_names() {
+    let media = vec![
+      MirrorMedia {
+        name: "foto.png".to_string(),
+        kind: "image".to_string(),
+        ..Default::default()
+      },
+      MirrorMedia {
+        name: "laporan.pdf".to_string(),
+        kind: "document".to_string(),
+        ..Default::default()
+      },
+    ];
+    assert_eq!(
+      non_telegram_mirror_text("[Saya]\nhalo", &media),
+      "[Saya]\nhalo\n[lampiran: foto.png]\n[lampiran: laporan.pdf]"
+    );
+    assert_eq!(
+      non_telegram_mirror_text("", &media),
+      "[lampiran: foto.png]\n[lampiran: laporan.pdf]"
+    );
+    // Nama yang sudah tertulis di teks tidak didobelkan.
+    assert_eq!(
+      non_telegram_mirror_text("[Saya]\nhalo\n[lampiran: foto.png]", &media),
+      "[Saya]\nhalo\n[lampiran: foto.png]\n[lampiran: laporan.pdf]"
+    );
   }
 }

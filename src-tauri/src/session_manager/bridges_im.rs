@@ -28,6 +28,95 @@ async fn execute_local_cli_bridge_turn(
   )
 }
 
+/// Gabungkan state internal kanal lama ke kanal yang sedang disimpan.
+///
+/// Chat ID Telegram yang dikosongkan pengguna sengaja TIDAK dipulihkan dari
+/// kanal lama: kosong berarti "belajar ulang dari pesan pertama di grup/chat
+/// tujuan baru". Cursor update tetap dipertahankan (kecuali token bot
+/// diganti) agar update lama dari grup sebelumnya tidak diputar ulang dan
+/// mengajarkan Chat ID lama lagi.
+fn merge_existing_im_channel_state(
+  channel: &mut crate::storage::ImChannelConfig,
+  existing: &crate::storage::ImChannelConfig,
+) {
+  if channel.wechat_updates_buf.is_empty() && !existing.wechat_updates_buf.is_empty() {
+    channel.wechat_updates_buf = existing.wechat_updates_buf.clone();
+  }
+  // Token diganti = bot lain; update_id bot lama tidak berlaku untuk bot
+  // baru, jadi cursor diulang dari awal agar pesan tidak terlewat.
+  let token_changed = !existing.telegram_bot_token.trim().is_empty()
+    && !channel.telegram_bot_token.is_empty()
+    && existing.telegram_bot_token.trim() != channel.telegram_bot_token;
+  if token_changed {
+    channel.telegram_last_update_id = 0;
+  } else if channel.telegram_last_update_id == 0 && existing.telegram_last_update_id != 0 {
+    channel.telegram_last_update_id = existing.telegram_last_update_id;
+  }
+}
+
+/// Terapkan cursor Telegram, pembelajaran Chat ID, dan whitelist pemilik
+/// dalam satu mutasi konfigurasi yang sama.
+///
+/// `claim_owner` berisi `(chat_id, sender_id)` pengirim yang mengajarkan
+/// Chat ID baru atau pengirim pertama di grup tujuan yang baru dipindah.
+/// Pemilik hanya di-whitelist bila chat yang tersimpan memang chat itu
+/// (sesudah pembelajaran) dan pengirim memang berhak mengajarkan/mengklaim:
+/// whitelist masih kosong (klaim pemilik pertama), pengirim sudah ada di
+/// whitelist, mode izinkan-semua aktif, atau ini DM pemilik. Penjaga ini
+/// membuat worker lama yang balapan dengan penyimpanan konfigurasi tidak
+/// bisa menimpa tujuan baru atau memasukkan orang asing ke whitelist.
+///
+/// Mengembalikan `(changed, learned_chat_id, owner_whitelisted)`.
+fn apply_telegram_cursor_update(
+  channel: &mut crate::storage::ImChannelConfig,
+  update_id: i64,
+  learn_chat_id: Option<&str>,
+  claim_owner: Option<(&str, &str)>,
+) -> (bool, bool, bool) {
+  let mut changed = false;
+  let mut learned_chat_id = false;
+  let mut owner_whitelisted = false;
+  if update_id > channel.telegram_last_update_id {
+    channel.telegram_last_update_id = update_id;
+    changed = true;
+  }
+  if channel.kind != crate::storage::ImChannelKind::Telegram {
+    return (changed, learned_chat_id, owner_whitelisted);
+  }
+  if let Some(chat_id) = learn_chat_id.map(str::trim).filter(|c| !c.is_empty()) {
+    if channel.telegram_chat_id.trim().is_empty() {
+      channel.telegram_chat_id = chat_id.to_string();
+      learned_chat_id = true;
+      changed = true;
+    }
+  }
+  if let Some((chat_id, sender_id)) = claim_owner {
+    let chat_id = chat_id.trim();
+    let sender_id = sender_id.trim();
+    if !chat_id.is_empty()
+      && !sender_id.is_empty()
+      && channel.telegram_chat_id.trim() == chat_id
+    {
+      let already_allowed = channel
+        .allowed_senders
+        .iter()
+        .any(|allowed| allowed.trim() == sender_id);
+      let eligible = already_allowed
+        || channel.allowed_senders.is_empty()
+        || channel.allow_all_senders
+        || channel.telegram_chat_id.trim() == sender_id;
+      if eligible {
+        owner_whitelisted = true;
+        if !already_allowed {
+          channel.allowed_senders.push(sender_id.to_string());
+          changed = true;
+        }
+      }
+    }
+  }
+  (changed, learned_chat_id, owner_whitelisted)
+}
+
 impl SessionManager {
   #[cfg(desktop)]
   pub(crate) async fn list_bridge_accounts(&self) -> Vec<crate::browser_bridge::BridgeAccountItem> {
@@ -316,7 +405,8 @@ impl SessionManager {
           proxy_url.as_ref(),
           &cookie_header,
           None,
-          &self.auto_approve,
+          self,
+          &key,
           true,
           initial,
           progress_tx,
@@ -479,47 +569,58 @@ impl SessionManager {
     }
   }
 
+  /// Majukan cursor Telegram dan, bila ada, pelajari Chat ID baru sekaligus
+  /// whitelist pemiliknya secara atomik. Mengembalikan
+  /// `(learned_chat_id, owner_whitelisted)` agar worker menyelaraskan
+  /// salinan konfigurasi lokalnya dengan yang benar-benar tersimpan.
   pub(crate) async fn update_im_telegram_cursor(
     &self,
     channel_id: &str,
     update_id: i64,
     learn_chat_id: Option<&str>,
-  ) {
+    claim_owner: Option<(&str, &str)>,
+  ) -> (bool, bool) {
     let mut locked = self.inner.lock().await;
-    if let Some(ch) = locked
+    let Some(ch) = locked
       .store
       .settings
       .im_channels
       .iter_mut()
       .find(|c| c.id == channel_id)
-    {
-      let mut changed = false;
-      if update_id > ch.telegram_last_update_id {
-        ch.telegram_last_update_id = update_id;
-        changed = true;
-      }
-      if let Some(chat_id) = learn_chat_id.map(str::trim).filter(|c| !c.is_empty()) {
-        if ch.telegram_chat_id.trim().is_empty() {
-          ch.telegram_chat_id = chat_id.to_string();
-          changed = true;
-        }
-      }
-      if changed {
-        locked.persist_or_notify(MessageWrites::Unchanged);
-      }
+    else {
+      return (false, false);
+    };
+    let (changed, learned_chat_id, owner_whitelisted) =
+      apply_telegram_cursor_update(ch, update_id, learn_chat_id, claim_owner);
+    if changed {
+      locked.persist_or_notify(MessageWrites::Unchanged);
     }
+    (learned_chat_id, owner_whitelisted)
   }
 
   /// Cerminkan satu teks grup ke kanal IM yang terikat ke grup itu.
   /// Kegagalan kanal tidak menggagalkan operasi grup pemanggilnya.
   pub(crate) async fn mirror_group_text_to_im(&self, group_id: &str, text: &str) {
+    self.mirror_group_media_to_im(group_id, text, &[]).await;
+  }
+
+  /// Cerminkan satu pesan grup beserta lampiran medianya ke kanal IM yang
+  /// terikat ke grup itu. Telegram menerima berkas aslinya, kanal lain
+  /// teks + nama lampiran. Kegagalan kanal tidak menggagalkan operasi
+  /// grup pemanggilnya.
+  pub(crate) async fn mirror_group_media_to_im(
+    &self,
+    group_id: &str,
+    text: &str,
+    media: &[crate::im_channel::MirrorMedia],
+  ) {
     let configs = {
       let locked = self.inner.lock().await;
       locked.store.settings.im_channels.clone()
     };
     self
       .im_channels
-      .push_to_bound_group_channels(&configs, group_id, text)
+      .push_to_bound_group_channels(&configs, group_id, text, media)
       .await;
   }
 
@@ -1006,24 +1107,9 @@ impl SessionManager {
         .find(|c| c.id == channel.id)
         .cloned();
       if let Some(existing) = existing {
-        if channel.wechat_updates_buf.is_empty() && !existing.wechat_updates_buf.is_empty() {
-          channel.wechat_updates_buf = existing.wechat_updates_buf.clone();
-        }
-        if channel.telegram_chat_id.is_empty() && !existing.telegram_chat_id.is_empty() {
-          channel.telegram_chat_id = existing.telegram_chat_id.clone();
-        }
-        // Token diganti = bot lain; update_id bot lama tidak berlaku untuk
-        // bot baru, jadi cursor diulang dari awal agar pesan tidak terlewat.
-        let token_changed = !existing.telegram_bot_token.trim().is_empty()
-          && !channel.telegram_bot_token.is_empty()
-          && existing.telegram_bot_token.trim() != channel.telegram_bot_token;
-        if token_changed {
-          channel.telegram_last_update_id = 0;
-        } else if channel.telegram_last_update_id == 0
-          && existing.telegram_last_update_id != 0
-        {
-          channel.telegram_last_update_id = existing.telegram_last_update_id;
-        }
+        // Chat ID Telegram kosong dihormati apa adanya (belajar ulang dari
+        // grup/chat tujuan baru); lihat merge_existing_im_channel_state.
+        merge_existing_im_channel_state(&mut channel, &existing);
       }
       if let Some(pos) = locked
         .store
@@ -1268,5 +1354,94 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod telegram_channel_state_tests {
+  use super::{apply_telegram_cursor_update, merge_existing_im_channel_state};
+  use crate::storage::ImChannelConfig;
+
+  fn telegram_cfg() -> ImChannelConfig {
+    serde_json::from_value(serde_json::json!({
+      "id": "ch1",
+      "name": "Telegram",
+      "kind": "telegram",
+      "enabled": true,
+      "telegramBotToken": "123456:token",
+      "telegramChatId": "-100111",
+      "telegramLastUpdateId": 500,
+      "allowedSenders": ["777"]
+    }))
+    .expect("konfigurasi Telegram contoh harus terparse")
+  }
+
+  #[test]
+  fn clearing_telegram_chat_id_is_respected_and_cursor_is_kept() {
+    let existing = telegram_cfg();
+    let mut channel = existing.clone();
+    // Pengguna mengosongkan Chat ID untuk pindah grup: jangan dipulihkan,
+    // tetapi cursor dipertahankan agar update grup lama tidak diputar ulang.
+    channel.telegram_chat_id = String::new();
+    channel.telegram_last_update_id = 0;
+    merge_existing_im_channel_state(&mut channel, &existing);
+    assert_eq!(channel.telegram_chat_id, "");
+    assert_eq!(channel.telegram_last_update_id, 500);
+
+    // Token diganti = bot lain: cursor diulang, Chat ID kosong tetap kosong.
+    channel.telegram_bot_token = "999999:token-baru".to_string();
+    merge_existing_im_channel_state(&mut channel, &existing);
+    assert_eq!(channel.telegram_chat_id, "");
+    assert_eq!(channel.telegram_last_update_id, 0);
+  }
+
+  #[test]
+  fn learning_chat_id_whitelists_owner_atomically() {
+    let mut channel = telegram_cfg();
+    channel.telegram_chat_id = String::new();
+    channel.allowed_senders = Vec::new();
+    let (changed, learned, whitelisted) = apply_telegram_cursor_update(
+      &mut channel,
+      501,
+      Some("-100222"),
+      Some(("-100222", "12345")),
+    );
+    assert!(changed && learned && whitelisted);
+    assert_eq!(channel.telegram_chat_id, "-100222");
+    assert_eq!(channel.allowed_senders, vec!["12345".to_string()]);
+    assert_eq!(channel.telegram_last_update_id, 501);
+
+    // Pesan berikutnya dari orang lain di grup yang sama tidak ikut masuk
+    // whitelist dan tidak menimpa Chat ID yang sudah dipelajari.
+    let (_, learned, whitelisted) = apply_telegram_cursor_update(
+      &mut channel,
+      502,
+      Some("-100333"),
+      Some(("-100222", "99999")),
+    );
+    assert!(!learned && !whitelisted);
+    assert_eq!(channel.telegram_chat_id, "-100222");
+    assert_eq!(channel.allowed_senders, vec!["12345".to_string()]);
+  }
+
+  #[test]
+  fn moved_group_first_sender_claims_only_for_the_stored_chat() {
+    // Chat ID grup baru diisi manual dan whitelist dikosongkan: pengirim
+    // pertama di grup itu menjadi pemilik yang di-whitelist.
+    let mut channel = telegram_cfg();
+    channel.telegram_chat_id = "-100222".to_string();
+    channel.allowed_senders = Vec::new();
+    let (_, learned, whitelisted) =
+      apply_telegram_cursor_update(&mut channel, 501, None, Some(("-100222", "12345")));
+    assert!(!learned && whitelisted);
+    assert_eq!(channel.allowed_senders, vec!["12345".to_string()]);
+
+    // Klaim dari chat lain tidak berlaku untuk tujuan yang tersimpan.
+    let mut channel = telegram_cfg();
+    channel.allowed_senders = Vec::new();
+    let (_, _, whitelisted) =
+      apply_telegram_cursor_update(&mut channel, 501, None, Some(("-100999", "12345")));
+    assert!(!whitelisted);
+    assert!(channel.allowed_senders.is_empty());
   }
 }

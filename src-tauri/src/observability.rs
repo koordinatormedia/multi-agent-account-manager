@@ -437,9 +437,36 @@ fn install_panic_hook_once() {
         .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
         .unwrap_or_else(|| "unknown".to_string());
       log_event("PANIC", "runtime", &format!("{loc} {msg}"));
+      // Backtrace penuh ditulis langsung ke berkas log + fsync agar
+      // tidak hilang saat proses mati; log_event ringkas di atas
+      // tetap untuk ring/diagnostik.
+      append_panic_backtrace_to_disk(&loc, &msg);
       prev(info);
     }));
   });
+}
+
+fn append_panic_backtrace_to_disk(loc: &str, msg: &str) {
+  let Some(st) = STATE.get() else {
+    return;
+  };
+  let backtrace = std::backtrace::Backtrace::force_capture();
+  let rendered = format!("{backtrace}");
+  let capped: String = rendered.chars().take(16_000).collect();
+  let log_path = st.app_data_dir.join(LOG_FILE_NAME);
+  if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+    let _ = writeln!(
+      file,
+      "[panic-backtrace] {} {}",
+      sanitize_diagnostic_text(loc).replace(['\r', '\n'], " "),
+      sanitize_diagnostic_text(msg).replace(['\r', '\n'], " ")
+    );
+    for line in capped.lines() {
+      let _ = writeln!(file, "{}", sanitize_diagnostic_text(line));
+    }
+    let _ = file.flush();
+    let _ = file.sync_all();
+  }
 }
 
 pub fn init(app_data_dir: PathBuf) {
