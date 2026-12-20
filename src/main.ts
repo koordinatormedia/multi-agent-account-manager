@@ -17,11 +17,13 @@ function localizeProviderShortName(prov: Pick<ProviderInfo, "shortName"> | null 
 // Mandarin: tampilkan sesuai bahasa antarmuka. Nama buatan pengguna diteruskan
 // apa adanya; alias kosong berarti akun belum login.
 function localizeAccountAlias(alias: string | null | undefined): string {
-  const clean = (alias ?? "").trim();
+  // Null-safe: alias bisa null/bukan string pada data lama/sinkronisasi.
+  const raw = typeof alias === "string" ? alias : "";
+  const clean = raw.trim();
   // Backend memberi nama "Akun N"; fallback generik saja di sini.
   if (!clean || clean === "待登录账号") return "Akun";
   if (clean === "已登录账号" || clean === "内置大脑") return t(clean);
-  return alias ?? "";
+  return raw;
 }
 
 // Remuse-pro: mode privasi samarkan nama & foto akun (tersimpan lokal).
@@ -59,7 +61,7 @@ function maskedAccountName(acc: { providerId: string; uuid: string }): string {
 
 function displayAccountName(acc: { providerId: string; uuid: string; alias: string }): string {
   if (privacyMaskEnabled) return maskedAccountName(acc);
-  const clean = (acc.alias ?? "").trim();
+  const clean = (typeof acc.alias === "string" ? acc.alias : "").trim();
   // Akun tanpa nama wajib tampil "Akun N" (urutan daftar, sama seperti
   // penamaan backend), bukan "Akun"/"Akun yang masuk" yang sama untuk
   // semua akun. Alias generik bisa muncul dari data lama/sinkronisasi
@@ -240,6 +242,7 @@ import {
 import type {
   AccountKey,
   AppPinStatus,
+  AccountApprovalMode,
   AccountRecord,
   AiReplyNotificationPayload,
   AccountLayout,
@@ -467,6 +470,8 @@ type AccountDraft = {
   proxyTestResult?: ProxyTestResult | null;
   confirmClear?: boolean;
   lightweightChat?: boolean;
+  notificationsDraft?: "inherit" | "on" | "off";
+  approvalModeDraft?: AccountApprovalMode;
 };
 
 const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
@@ -1240,6 +1245,21 @@ async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
   return blobUrl;
 }
 
+// Jalur tampilan grup yang ringan (keputusan Alam: tanpa unduh media grup).
+// Media grup ditampilkan dari URL remote http(s) langsung; berkas lokal
+// (localPath) hanya fallback bila tidak ada URL remote, dan fallback itu pun
+// hanya dimuat inline (base64 utuh lewat load_cached_media + atob per byte di
+// main thread) bila ukurannya diketahui dan di bawah batas ini. Di atas
+// batas / ukuran tak diketahui: kartu berkas, dimuat hanya atas klik pengguna.
+// Video di atas batas kartu (atau ukuran tak diketahui) juga tampil sebagai
+// kartu + tombol putar; baru dimuat saat diputar.
+const GROUP_MEDIA_INLINE_LOCAL_MAX_BYTES = 2 * 1024 * 1024;
+const GROUP_MEDIA_VIDEO_CARD_MIN_BYTES = 8 * 1024 * 1024;
+// Data URL gambar yang sudah ada di memori (mis. pratinjau lampiran optimistis)
+// boleh tampil inline sampai batas ini; di atasnya atribut data: raksasa di
+// HTML justru ikut membebani tiap patch grup.
+const GROUP_MEDIA_INLINE_DATA_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+
 function hydrateCachedMediaElements(): void {
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {
     const cacheFile = el.dataset.cacheFile;
@@ -1254,6 +1274,16 @@ function hydrateCachedMediaElements(): void {
       if (readyUrl) {
         el.src = readyUrl;
         return;
+      }
+      // Gerbang pengaman jalur grup: elemen grup tidak pernah memicu muat
+      // base64 utuh untuk fallback lokal besar / ukuran tak diketahui,
+      // sekalipun markup-nya berubah. Direct chat tidak ditandai, jadi
+      // perilakunya tidak berubah.
+      if (el.dataset.groupMediaLight === "1") {
+        const size = Number(el.dataset.mediaSize);
+        if (!Number.isFinite(size) || size <= 0 || size > GROUP_MEDIA_INLINE_LOCAL_MAX_BYTES) {
+          return;
+        }
       }
       if (el.dataset.cacheLoading === "1") return;
       el.dataset.cacheLoading = "1";
@@ -1272,6 +1302,61 @@ function hydrateCachedMediaElements(): void {
           }
         });
     }
+  });
+}
+
+// Tombol putar kartu video grup: video baru dimuat saat pengguna menekan
+// putar. URL remote langsung jadi src (streaming oleh WebView); fallback
+// lokal besar baru dimuat lewat load_cached_media pada klik eksplisit ini,
+// bukan saat daftar pesan dirender / di-patch.
+function bindGroupMediaPlayButtons(scopeRoot: ParentNode): void {
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-group-media-play]").forEach((btn) => {
+    if (btn.dataset.groupMediaPlayBound === "1") return;
+    btn.dataset.groupMediaPlayBound = "1";
+    btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
+      const remoteUrl = btn.dataset.mediaUrl || "";
+      const cacheFile = btn.dataset.mediaCache || "";
+      const card = btn.closest<HTMLElement>(".group-media-video-card");
+      if (!card || (!remoteUrl && !cacheFile)) return;
+      const mountVideo = (src: string) => {
+        const video = document.createElement("video");
+        video.className = "group-media-video";
+        video.controls = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.preload = "auto";
+        video.src = src;
+        // Ganti tombol putar saja agar tombol simpan/buka tautan di kartu
+        // tetap tersedia sesudah video dimuat.
+        btn.replaceWith(video);
+        void video.play().catch(() => {});
+        reconcileChatScrollAfterMediaLoad(video);
+      };
+      if (remoteUrl) {
+        mountVideo(remoteUrl);
+        return;
+      }
+      const readyUrl = mediaObjectUrlCache.get(cacheFile);
+      if (readyUrl) {
+        mountVideo(readyUrl);
+        return;
+      }
+      btn.disabled = true;
+      const label = btn.querySelector<HTMLElement>(".group-media-play-label");
+      const prevLabel = label?.textContent ?? "";
+      if (label) label.textContent = t("正在加载预览内容…");
+      try {
+        const blobUrl = await getOrCreateMediaBlobUrl(cacheFile);
+        if (card.isConnected) mountVideo(blobUrl);
+      } catch (err) {
+        if (card.isConnected) {
+          btn.disabled = false;
+          if (label) label.textContent = prevLabel;
+        }
+        showInlineNotice(String(err));
+      }
+    });
   });
 }
 
@@ -1487,17 +1572,242 @@ function renderComposerAttachTray(files: DirectDraftAttachment[], removeAttr: st
   return `<div class="composer-attach-tray">${cards}</div>`;
 }
 
+type MessageMediaItem = {
+  kind: string;
+  url: string;
+  mimeType?: string | null;
+  name?: string | null;
+  localPath?: string | null;
+  textPreview?: string | null;
+  sizeBytes?: number | null;
+};
+
+// Tampilan media grup yang ringan: URL remote http(s) langsung jadi src
+// (gambar loading=lazy decoding=async, video/audio preload="none"), tanpa
+// memuat berkas utuh base64 lewat load_cached_media. localPath hanya
+// fallback bila tidak ada URL remote, dan hanya inline bila ukurannya
+// diketahui <= GROUP_MEDIA_INLINE_LOCAL_MAX_BYTES; selebihnya kartu berkas
+// dengan tombol buka/pratinjau/putar + unduh yang bekerja atas klik saja.
+// Blob yang sudah terlanjur ada di cache dipakai apa adanya (tanpa muat baru).
+function renderGroupLightMessageMediaHtml(mediaItems: MessageMediaItem[]): string {
+  if (!mediaItems || mediaItems.length === 0) return "";
+  const cards = mediaItems
+    .map((m) => {
+      const displayName = m.name?.trim() || t("附件");
+      const safeName = escapeHtml(displayName);
+      const safeCache = m.localPath ? escapeHtml(m.localPath) : "";
+      const safeMime = m.mimeType ? escapeHtml(m.mimeType) : "";
+      const safePreview = m.textPreview ? escapeHtml(m.textPreview.slice(0, 1500)) : "";
+      const rawUrl = (m.url || "").trim();
+      const remoteUrl = isSafeExternalHttpUrl(rawUrl) ? rawUrl : "";
+      const blobUrl = rawUrl.startsWith("blob:") ? rawUrl : "";
+      const dataUrl = rawUrl.startsWith("data:") ? rawUrl : "";
+      const effectiveSize =
+        m.sizeBytes && m.sizeBytes > 0
+          ? m.sizeBytes
+          : dataUrl
+            ? Math.floor((dataUrl.length * 3) / 4)
+            : null;
+      const sizeStr = formatFileBytes(effectiveSize);
+      const readyBlob = m.localPath ? mediaObjectUrlCache.get(m.localPath) ?? "" : "";
+      const localInline = Boolean(
+        m.localPath &&
+          effectiveSize != null &&
+          effectiveSize <= GROUP_MEDIA_INLINE_LOCAL_MAX_BYTES
+      );
+      const saveBtn = (labelKey: string) =>
+        m.localPath
+          ? `<button class="mini-btn" type="button" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}">${tHtml(labelKey)}</button>`
+          : "";
+      const openLinkBtn = remoteUrl
+        ? `<a class="mini-btn" href="${escapeHtml(remoteUrl)}" target="_blank" rel="noopener noreferrer">${tHtml("打开链接")}</a>`
+        : "";
+      const fileCard = (opsHtml: string, hint = "") => `
+        <div class="group-media-doc-card group-media-light-card">
+          <div class="group-media-doc-head">
+            <span class="group-media-ext-badge">${escapeHtml(mediaFileExtBadge({ name: m.name, url: remoteUrl, mimeType: m.mimeType, kind: m.kind }))}</span>
+            <div class="group-media-doc-meta">
+              <span class="group-media-doc-name" title="${safeName}">${safeName}</span>
+              ${sizeStr ? `<span class="group-media-doc-size">${escapeHtml(sizeStr)}</span>` : ""}
+            </div>
+          </div>
+          ${hint ? `<div class="group-media-light-hint">${escapeHtml(hint)}</div>` : ""}
+          ${opsHtml ? `<div class="group-media-doc-ops">${opsHtml}</div>` : ""}
+        </div>
+      `;
+      // Pratinjau atas klik: utamakan URL remote (modal memakai URL itu
+      // langsung, tanpa load_cached_media); cache lokal hanya bila tidak
+      // ada URL remote yang bisa ditampilkan.
+      const previewBtn = (kind: string, labelKey = "预览") => {
+        const previewUrl =
+          remoteUrl ||
+          blobUrl ||
+          (dataUrl && effectiveSize != null && effectiveSize <= GROUP_MEDIA_INLINE_LOCAL_MAX_BYTES
+            ? dataUrl
+            : "");
+        const previewCache = previewUrl ? "" : safeCache;
+        if (!previewUrl && !previewCache) return "";
+        return `<button class="mini-btn primary-text" type="button" data-media-preview-btn="1" data-media-kind="${escapeHtml(kind)}" data-media-url="${escapeHtml(previewUrl)}" data-media-cache="${previewCache}" data-media-mime="${safeMime}" data-media-name="${safeName}" data-media-preview-text="${safePreview}" data-media-size="${effectiveSize ?? ""}">${tHtml(labelKey)}</button>`;
+      };
+
+      if (m.kind === "image") {
+        const inlineSrc =
+          remoteUrl ||
+          blobUrl ||
+          readyBlob ||
+          (dataUrl &&
+          effectiveSize != null &&
+          effectiveSize <= GROUP_MEDIA_INLINE_DATA_IMAGE_MAX_BYTES
+            ? dataUrl
+            : "");
+        const dimKey = m.localPath || remoteUrl || blobUrl;
+        const cachedDim = dimKey ? mediaImageDimensions.get(dimKey) : undefined;
+        const dimAttrs = cachedDim
+          ? ` width="${cachedDim.width}" height="${cachedDim.height}" style="width:${cachedDim.width}px;height:${cachedDim.height}px"`
+          : "";
+        const ops = `${saveBtn("保存")}${openLinkBtn}`;
+        if (inlineSrc) {
+          const imgTag = `<img class="group-media-img" src="${escapeHtml(inlineSrc)}" loading="lazy" decoding="async" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`;
+          const previewUrl =
+            remoteUrl ||
+            blobUrl ||
+            (dataUrl &&
+            effectiveSize != null &&
+            effectiveSize <= GROUP_MEDIA_INLINE_LOCAL_MAX_BYTES
+              ? dataUrl
+              : "");
+          const previewCache = previewUrl ? "" : safeCache;
+          const thumb =
+            previewUrl || previewCache
+              ? `<button class="group-media-img-btn" type="button" data-media-preview-btn="1" data-media-kind="image" data-media-url="${escapeHtml(previewUrl)}" data-media-cache="${previewCache}" data-media-mime="${safeMime}" data-media-name="${safeName}" title="${escapeHtml(m.name || t("点击查看大图"))}">${imgTag}</button>`
+              : imgTag;
+          return `
+            <div class="group-media-thumb-wrap">
+              ${thumb}
+              ${ops ? `<div class="group-media-doc-ops">${ops}</div>` : ""}
+            </div>
+          `;
+        }
+        if (localInline) {
+          return `
+            <div class="group-media-thumb-wrap">
+              <button class="group-media-img-btn" type="button" data-media-preview-btn="1" data-media-kind="image" data-media-url="" data-media-cache="${safeCache}" data-media-mime="${safeMime}" data-media-name="${safeName}" title="${escapeHtml(m.name || t("点击查看大图"))}"><img class="group-media-img" loading="lazy" decoding="async" data-cache-file="${safeCache}" data-group-media-light="1" data-media-size="${effectiveSize ?? ""}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" /></button>
+              ${ops ? `<div class="group-media-doc-ops">${ops}</div>` : ""}
+            </div>
+          `;
+        }
+        return fileCard(`${previewBtn("image", "打开")}${saveBtn("保存到下载")}`);
+      }
+
+      if (m.kind === "video") {
+        const ops = `${saveBtn("保存到下载")}${openLinkBtn}`;
+        const inlineSrc =
+          (remoteUrl &&
+          effectiveSize != null &&
+          effectiveSize <= GROUP_MEDIA_VIDEO_CARD_MIN_BYTES
+            ? remoteUrl
+            : "") ||
+          blobUrl ||
+          readyBlob;
+        if (inlineSrc) {
+          return `
+            <div class="group-media-video-wrap">
+              <video class="group-media-video" src="${escapeHtml(inlineSrc)}" controls preload="none" playsinline></video>
+              ${ops ? `<div class="group-media-doc-ops">${ops}</div>` : ""}
+            </div>
+          `;
+        }
+        if (!remoteUrl && localInline) {
+          return `
+            <div class="group-media-video-wrap">
+              <video class="group-media-video" data-cache-file="${safeCache}" data-group-media-light="1" data-media-size="${effectiveSize ?? ""}" controls preload="none" playsinline></video>
+              ${ops ? `<div class="group-media-doc-ops">${ops}</div>` : ""}
+            </div>
+          `;
+        }
+        if (remoteUrl || m.localPath) {
+          return `
+            <div class="group-media-video-card">
+              <button class="group-media-play-btn" type="button" data-group-media-play="1" data-media-url="${escapeHtml(remoteUrl)}" data-media-cache="${remoteUrl ? "" : safeCache}" data-media-name="${safeName}" aria-label="Putar video ${safeName}">
+                <span class="group-media-play-icon" aria-hidden="true">▶</span>
+                <span class="group-media-play-label">Putar video</span>
+              </button>
+              <div class="group-media-doc-meta">
+                <span class="group-media-doc-name" title="${safeName}">${safeName}</span>
+                <span class="group-media-doc-size">${sizeStr ? `${escapeHtml(sizeStr)} · ` : ""}Dimuat saat diputar</span>
+              </div>
+              ${ops ? `<div class="group-media-doc-ops">${ops}</div>` : ""}
+            </div>
+          `;
+        }
+        return fileCard(ops);
+      }
+
+      if (m.kind === "audio") {
+        const ops = `${saveBtn("保存")}${openLinkBtn}`;
+        const inlineSrc =
+          remoteUrl ||
+          blobUrl ||
+          readyBlob ||
+          (dataUrl &&
+          effectiveSize != null &&
+          effectiveSize <= GROUP_MEDIA_INLINE_LOCAL_MAX_BYTES
+            ? dataUrl
+            : "");
+        if (inlineSrc) {
+          return `
+            <div class="group-media-audio-wrap">
+              <audio class="group-media-audio" src="${escapeHtml(inlineSrc)}" controls preload="none"></audio>
+              ${ops}
+            </div>
+          `;
+        }
+        if (localInline) {
+          return `
+            <div class="group-media-audio-wrap">
+              <audio class="group-media-audio" data-cache-file="${safeCache}" data-group-media-light="1" data-media-size="${effectiveSize ?? ""}" controls preload="none"></audio>
+              ${ops}
+            </div>
+          `;
+        }
+        return fileCard(saveBtn("保存到下载"));
+      }
+
+      const snippet = m.textPreview ? m.textPreview.trim().slice(0, 140) : "";
+      const canPreview =
+        isMediaPreviewableDoc({
+          textPreview: m.textPreview,
+          mimeType: m.mimeType,
+          name: m.name,
+          url: remoteUrl,
+        }) && Boolean(previewBtn(m.kind === "document" ? "document" : "file"));
+      return `
+        <div class="group-media-doc-card group-media-light-card">
+          <div class="group-media-doc-head">
+            <span class="group-media-ext-badge">${escapeHtml(mediaFileExtBadge({ name: m.name, url: remoteUrl, mimeType: m.mimeType, kind: m.kind }))}</span>
+            <div class="group-media-doc-meta">
+              <span class="group-media-doc-name" title="${safeName}">${safeName}</span>
+              ${sizeStr ? `<span class="group-media-doc-size">${escapeHtml(sizeStr)}</span>` : ""}
+            </div>
+          </div>
+          ${snippet ? `<div class="group-media-doc-snippet">${escapeHtml(snippet)}</div>` : ""}
+          <div class="group-media-doc-ops">
+            ${canPreview ? previewBtn(m.kind === "document" ? "document" : "file") : ""}
+            ${saveBtn("保存")}
+            ${remoteUrl ? `<a class="mini-btn" href="${escapeHtml(remoteUrl)}" target="_blank" rel="noopener noreferrer">${tHtml("打开")}</a>` : ""}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+  return `<div class="group-msg-media">${cards}</div>`;
+}
+
 function renderMessageMediaHtml(
-  mediaItems: Array<{
-    kind: string;
-    url: string;
-    mimeType?: string | null;
-    name?: string | null;
-    localPath?: string | null;
-    textPreview?: string | null;
-    sizeBytes?: number | null;
-  }>
+  mediaItems: MessageMediaItem[],
+  opts?: { groupLight?: boolean }
 ): string {
+  if (opts?.groupLight) return renderGroupLightMessageMediaHtml(mediaItems);
   if (!mediaItems || mediaItems.length === 0) return "";
   const cards = mediaItems
     .map((m) => {
@@ -4185,6 +4495,19 @@ const forceChatScrollBottomKeys = new Set<string>();
 // di modul agar bertahan melewati patch in-place maupun render penuh.
 const chatNewMessagePillKeys = new Set<string>();
 const CHAT_AT_BOTTOM_THRESHOLD_PX = 96;
+// Pin sticky ke bawah: ResizeObserver pada wadah + tiap pesan menjaga posisi
+// selama niat pengguna memang di bawah, tanpa batas jumlah frame. Estimasi
+// content-visibility (120px) yang berubah sesudah patch/media/keyboard
+// memicu resize, dan pin langsung mengoreksi lagi. MutationObserver
+// mendaftarkan ulang anak sesudah patch in-place mengganti isi wadah.
+type ChatPinObserverEntry = {
+  resize: ResizeObserver;
+  mutation: MutationObserver;
+  observed: Set<Element>;
+};
+const chatPinObservers = new WeakMap<HTMLElement, ChatPinObserverEntry>();
+const chatPinObservedContainers = new Set<HTMLElement>();
+const chatLastKnownScrollTop = new WeakMap<HTMLElement, number>();
 let imeComposing = false;
 let lastCompositionEndMs = 0;
 let pendingRenderAfterComposition = false;
@@ -4438,6 +4761,32 @@ function formatCompactSidebarReset(raw: string | null): string {
   return short.replace(/^约\s*/, "").trim();
 }
 
+// Bar kuota mengikuti persentase tercetak, yaitu persen TERPAKAI:
+// label "Digunakan x%" / "Paket gratis x%" berarti bar terisi x%,
+// 100% penuh, 0% kosong. quotaPercent dari backend adalah persen SISA,
+// planUsedPercent/extraUsedPercent adalah persen terpakai.
+function clampQuotaUsedPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function quotaBarStyle(usedPercent: number): string {
+  return `--quota-pct:${clampQuotaUsedPercent(usedPercent)}%`;
+}
+
+// Persen terpakai dari teks tercetak, untuk cabang tanpa angka terstruktur.
+// Teks "sisa/remaining x%" dibalik; selain itu angka tercetak apa adanya.
+function printedQuotaUsedPercent(text: string): number | null {
+  const m = text.match(/(\d+(?:\.\d+)?)\s*%/);
+  if (!m || m.index === undefined) return null;
+  const value = Number.parseFloat(m[1]);
+  if (!Number.isFinite(value)) return null;
+  const before = text.slice(0, m.index);
+  return /剩余|残り|sisa|remaining|remains/i.test(before)
+    ? clampQuotaUsedPercent(100 - value)
+    : clampQuotaUsedPercent(value);
+}
+
 function buildSidebarQuotaSummary(
   acc: AccountRecord,
   presence: { state: AccountPresenceState; label: string; resetText: string },
@@ -4466,7 +4815,7 @@ function buildSidebarQuotaSummary(
       quotaState.label && quotaState.label !== t("用尽") ? quotaState.label : t("已限额");
     return {
       tone: "limited",
-      barPct: 0,
+      barPct: 100,
       wideText: limitedLabel,
       narrowText: t("已限额"),
       resetText,
@@ -4479,11 +4828,11 @@ function buildSidebarQuotaSummary(
     if (extraIsCap) {
       const primaryPct =
         typeof d.planUsedPercent === "number"
-          ? Math.max(0, Math.min(100, d.planUsedPercent))
+          ? clampQuotaUsedPercent(d.planUsedPercent)
           : null;
       const secondaryPct =
         typeof d.extraUsedPercent === "number"
-          ? Math.max(0, Math.min(100, d.extraUsedPercent))
+          ? clampQuotaUsedPercent(d.extraUsedPercent)
           : null;
       const primaryKey = /5小时|5h/i.test(d.planLabel) ? "5h {0}%" : "日 {0}%";
       const secondaryKey = /周|weekly/i.test(d.extraLabel || "") ? "周 {0}%" : "月 {0}%";
@@ -4492,10 +4841,15 @@ function buildSidebarQuotaSummary(
       if (secondaryPct !== null) parts.push(t(secondaryKey, secondaryPct));
       const fallback = tBackend(splitQuotaValue(d.planValue).main || acc.quotaText || "");
       const wideText = parts.length > 0 ? parts.join(" · ") : fallback;
-      const narrowText = primaryPct !== null ? t(primaryKey, primaryPct) : fallback;
+      const narrowText =
+        primaryPct !== null
+          ? t(primaryKey, primaryPct)
+          : secondaryPct !== null
+            ? t(secondaryKey, secondaryPct)
+            : fallback;
       return {
         tone,
-        barPct: primaryPct !== null ? 100 - primaryPct : null,
+        barPct: primaryPct ?? secondaryPct,
         wideText,
         narrowText,
         resetText,
@@ -4507,11 +4861,11 @@ function buildSidebarQuotaSummary(
       const shortExtra = formatShortExtraText(d, quotaState.extraDepleted) || t("用额外");
       const extraPct =
         typeof d.extraUsedPercent === "number"
-          ? Math.max(0, Math.min(100, d.extraUsedPercent))
+          ? clampQuotaUsedPercent(d.extraUsedPercent)
           : null;
       return {
         tone: "extra",
-        barPct: extraPct !== null ? 100 - extraPct : null,
+        barPct: extraPct ?? (quotaState.extraDepleted ? 100 : null),
         wideText: shortExtra,
         narrowText: extraPct !== null ? t("额外 {0}%", extraPct) : t("用额外"),
         resetText: formatCompactSidebarReset(d.extraSubtext ?? d.planSubtext ?? null),
@@ -4525,7 +4879,7 @@ function buildSidebarQuotaSummary(
     }
 
     if (typeof d.planUsedPercent === "number") {
-      const usedPct = Math.max(0, Math.min(100, d.planUsedPercent));
+      const usedPct = clampQuotaUsedPercent(d.planUsedPercent);
       const hasUsableExtra =
         Boolean(d.extraLabel || d.extraValue || d.extraUsedPercent !== null) &&
         !quotaState.extraDepleted;
@@ -4536,7 +4890,7 @@ function buildSidebarQuotaSummary(
       const wideText = extraFull ? `${baseText} · ${extraFull}` : baseText;
       return {
         tone,
-        barPct: 100 - usedPct,
+        barPct: usedPct,
         wideText,
         narrowText: `${usedPct}%`,
         resetText,
@@ -4547,11 +4901,11 @@ function buildSidebarQuotaSummary(
     const parsedMain = tBackend(splitQuotaValue(d.planValue).main || acc.quotaText || "");
     const pct =
       typeof acc.quotaPercent === "number"
-        ? Math.max(0, Math.min(100, acc.quotaPercent))
+        ? clampQuotaUsedPercent(acc.quotaPercent)
         : null;
     return {
       tone,
-      barPct: pct,
+      barPct: printedQuotaUsedPercent(parsedMain) ?? (pct !== null ? 100 - pct : null),
       wideText: parsedMain,
       narrowText: parsedMain,
       resetText,
@@ -4561,17 +4915,18 @@ function buildSidebarQuotaSummary(
 
   const remPct =
     typeof acc.quotaPercent === "number"
-      ? Math.max(0, Math.min(100, acc.quotaPercent))
+      ? clampQuotaUsedPercent(acc.quotaPercent)
       : null;
-  const usedBar = remPct !== null ? Math.max(0, Math.min(100, 100 - remPct)) : null;
+  const usedBar = remPct !== null ? 100 - remPct : null;
   const text =
     (acc.quotaText ? tBackend(acc.quotaText.trim()) : "") || (usedBar !== null ? t("已用 {0}%", usedBar) : "");
   if (!text) return null;
+  const barPct = printedQuotaUsedPercent(text) ?? usedBar;
   return {
     tone,
-    barPct: remPct,
+    barPct,
     wideText: text,
-    narrowText: usedBar !== null ? `${usedBar}%` : text,
+    narrowText: barPct !== null ? `${barPct}%` : text,
     resetText: "",
     title: text,
   };
@@ -4581,7 +4936,7 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
   if (!summary) return "";
   const barHtml =
     summary.barPct !== null
-      ? `<span class="wx-quota-bar ${summary.tone}${summary.barPct >= 100 ? " full" : ""}"><i style="width:${summary.barPct}%"></i></span>`
+      ? `<span class="wx-quota-bar ${summary.tone}${summary.barPct >= 100 ? " full" : ""}"><i style="${quotaBarStyle(summary.barPct)}"></i></span>`
       : "";
   const resetHtml = summary.resetText
     ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
@@ -7354,17 +7709,21 @@ function computeAvatarText(acc: AccountRecord): string {
   if (acc.autoAlias) {
     return "@";
   }
-  const clean = acc.alias.trim();
+  const clean = (typeof acc.alias === "string" ? acc.alias : "").trim();
   const first = Array.from(clean)[0];
   return first ? first.toUpperCase() : "#";
 }
 
-function splitQuotaValue(raw: string): { main: string; note: string | null } {
-  const m = raw.trim().match(/^(.*?)\s*[（(]([^）)]+)[）)]\s*$/);
+function splitQuotaValue(
+  raw: string | null | undefined
+): { main: string; note: string | null } {
+  // Null-safe: planValue bisa null/bukan string pada snapshot lama.
+  const text = typeof raw === "string" ? raw : "";
+  const m = text.trim().match(/^(.*?)\s*[（(]([^）)]+)[）)]\s*$/);
   if (m && m[1].trim()) {
     return { main: m[1].trim(), note: m[2].trim() };
   }
-  return { main: raw.trim(), note: null };
+  return { main: text.trim(), note: null };
 }
 
 type QuotaStatus = "normal" | "extra" | "low" | "critical";
@@ -7377,7 +7736,7 @@ function resolveQuotaState(acc: AccountRecord): {
   if (acc.quotaDetail) {
     const d = acc.quotaDetail;
     const planUsed = d.planUsedPercent;
-    const planVal = d.planValue || "";
+    const planVal = typeof d.planValue === "string" ? d.planValue : "";
     const planDepleted =
       (planUsed !== null && planUsed >= 100) ||
       planVal.includes("用尽") ||
@@ -7391,7 +7750,7 @@ function resolveQuotaState(acc: AccountRecord): {
       d.extraLabel || d.extraValue || d.extraUsedPercent !== null
     );
     const extraUsed = d.extraUsedPercent;
-    const extraVal = d.extraValue || "";
+    const extraVal = typeof d.extraValue === "string" ? d.extraValue : "";
     const extraDepleted =
       hasExtra &&
       ((extraUsed !== null && extraUsed >= 100) ||
@@ -7405,20 +7764,28 @@ function resolveQuotaState(acc: AccountRecord): {
       ((extraUsed !== null && extraUsed >= 85) ||
         extraVal.includes("偏低") ||
         extraVal.includes("LOW"));
-    const extraIsCap = Boolean(d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel));
+    const extraIsCap = Boolean(
+      typeof d.extraLabel === "string" && /月|周|monthly|weekly/i.test(d.extraLabel)
+    );
 
     if (extraIsCap) {
       if (planDepleted) {
         return {
           status: "critical",
-          label: /5小时|5h/i.test(d.planLabel) ? t("已限额") : t("日满"),
+          label:
+            typeof d.planLabel === "string" && /5小时|5h/i.test(d.planLabel)
+              ? t("已限额")
+              : t("日满"),
           extraDepleted,
         };
       }
       if (extraDepleted) {
         return {
           status: "critical",
-          label: d.extraLabel && /周|weekly/i.test(d.extraLabel) ? t("周满") : t("月满"),
+          label:
+            typeof d.extraLabel === "string" && /周|weekly/i.test(d.extraLabel)
+              ? t("周满")
+              : t("月满"),
           extraDepleted,
         };
       }
@@ -7446,12 +7813,13 @@ function resolveQuotaState(acc: AccountRecord): {
     return { status: "normal", label: "", extraDepleted };
   }
 
-  if (acc.quotaPercent === 0 || Boolean(acc.quotaText?.includes("用尽"))) {
+  const quotaText = typeof acc.quotaText === "string" ? acc.quotaText : "";
+  if (acc.quotaPercent === 0 || quotaText.includes("用尽")) {
     return { status: "critical", label: t("用尽"), extraDepleted: false };
   }
   if (
     (typeof acc.quotaPercent === "number" && acc.quotaPercent <= 15) ||
-    Boolean(acc.quotaText?.includes("偏低"))
+    quotaText.includes("偏低")
   ) {
     return { status: "low", label: t("偏低"), extraDepleted: false };
   }
@@ -7670,17 +8038,18 @@ function renderQuotaDetailPanel(
   status: QuotaStatus,
   extraDepleted: boolean
 ): string {
-  const shortVal =
-    typeof detail.planUsedPercent === "number"
-      ? `${detail.planUsedPercent}%`
-      : tBackend(splitQuotaValue(detail.planValue).main);
+  const printedMain = tBackend(splitQuotaValue(detail.planValue).main);
   const clamped =
     typeof detail.planUsedPercent === "number"
-      ? Math.max(0, Math.min(100, 100 - detail.planUsedPercent))
-      : null;
+      ? clampQuotaUsedPercent(detail.planUsedPercent)
+      : printedQuotaUsedPercent(printedMain);
+  const shortVal =
+    typeof detail.planUsedPercent === "number" && clamped !== null
+      ? `${clamped}%`
+      : printedMain;
   const barHtml =
     clamped !== null
-      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}${clamped >= 100 ? " full" : ""}" style="width:${clamped}%"></div></div>`
+      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status}${clamped >= 100 ? " full" : ""}" style="${quotaBarStyle(clamped)}"></div></div>`
       : `<div class="quota-compact-spacer"></div>`;
 
   const rawReset = tBackend(detail.planSubtext ?? "");
@@ -7728,10 +8097,20 @@ function lastChatMessageId(msgEl: HTMLElement): string | null {
 // scroll manual, jadi sesudah render penuh ia bisa basi.
 function captureChatScrollState(msgEl: HTMLElement): ChatScrollState {
   const distanceFromBottom = chatDistanceFromBottom(msgEl);
+  const key = msgEl.dataset.chatScrollKey;
+  const prev = key ? chatScrollStates[key] : undefined;
   return {
     scrollTop: msgEl.scrollTop,
     distanceFromBottom,
-    atBottom: distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX,
+    // atBottom adalah NIAT pengguna: hanya berubah oleh scroll manual,
+    // membuka grup, atau mengirim pesan. Capture sebelum patch dan resize
+    // keyboard (wadah menyusut, jarak dari bawah membesar sesaat) tidak
+    // boleh menimpanya, kalau tidak pin lepas tepat saat keyboard terbuka.
+    atBottom: key && forceChatScrollBottomKeys.has(key)
+      ? true
+      : prev
+        ? prev.atBottom
+        : distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX,
     lastMessageId: lastChatMessageId(msgEl),
   };
 }
@@ -7755,6 +8134,7 @@ function setChatScrollTopProgrammatically(
   const key = msgEl.dataset.chatScrollKey;
   delete msgEl.dataset.userInteracted;
   msgEl.scrollTop = targetTop;
+  chatLastKnownScrollTop.set(msgEl, msgEl.scrollTop);
   msgEl.dataset.progScrollExpected = String(msgEl.scrollTop);
   if (key && msgEl.clientHeight > 0) {
     chatScrollStates[key] = {
@@ -7769,36 +8149,145 @@ function setChatScrollTopProgrammatically(
   }
 }
 
-// Scroll ke bawah lalu koreksi beberapa frame: sesudah patch, scrollHeight
-// awal sering lebih kecil dari sebenarnya (content-visibility:auto dengan
-// contain-intrinsic-size), jadi satu koreksi rAF tidak cukup. Berhenti bila
-// scrollHeight stabil dan sudah di bawah, maks ~12 frame, dan batal seketika
-// bila pengguna menginteraksi daftar pesan (wheel/sentuh/pointer).
+// Pin aktif bila niat pengguna di bawah: force buka/kirim, state atBottom,
+// atau belum ada state sama sekali (buka pertama). Sedang menyeret daftar
+// (delta nyata) atau baru saja scroll manual: pin berhenti sementara agar
+// tidak melawan tangan pengguna; sesudah lepas, niat terakhir yang berlaku.
+function isChatPinnedToBottom(msgEl: HTMLElement): boolean {
+  const key = msgEl.dataset.chatScrollKey;
+  if (!key || pendingScrollMessageId) return false;
+  if (msgEl.dataset.userScrolling === "1") return false;
+  if (Date.now() < Number(msgEl.dataset.userScrollingUntil ?? "0")) return false;
+  if (forceChatScrollBottomKeys.has(key)) return true;
+  const saved = chatScrollStates[key];
+  return saved ? saved.atBottom : true;
+}
+
+function pinChatToBottomNow(msgEl: HTMLElement): void {
+  if (!msgEl.isConnected || msgEl.clientHeight <= 0) return;
+  if (!isChatPinnedToBottom(msgEl)) return;
+  if (chatDistanceFromBottom(msgEl) > 1) {
+    setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
+  }
+}
+
+// Sesudah tangan lepas / momentum berhenti, pin yang sempat dijeda perlu
+// satu kesempatan lagi tanpa menunggu resize berikutnya.
+function scheduleChatPinRetry(msgEl: HTMLElement): void {
+  if (msgEl.dataset.chatPinRetry === "1") return;
+  msgEl.dataset.chatPinRetry = "1";
+  const until = Number(msgEl.dataset.userScrollingUntil ?? "0");
+  const wait = Math.max(30, until - Date.now() + 30);
+  window.setTimeout(() => {
+    delete msgEl.dataset.chatPinRetry;
+    if (!msgEl.isConnected) return;
+    // Momentum masih berjalan dan jendela manual diperpanjang: tunggu lagi.
+    if (Date.now() < Number(msgEl.dataset.userScrollingUntil ?? "0")) {
+      scheduleChatPinRetry(msgEl);
+      return;
+    }
+    pinChatToBottomNow(msgEl);
+  }, wait);
+}
+
+function markChatBottomIntent(msgEl: HTMLElement): void {
+  const key = msgEl.dataset.chatScrollKey;
+  if (!key) return;
+  const prev = chatScrollStates[key];
+  chatScrollStates[key] = {
+    scrollTop: prev?.scrollTop ?? msgEl.scrollTop,
+    distanceFromBottom: prev?.distanceFromBottom ?? chatDistanceFromBottom(msgEl),
+    atBottom: true,
+    lastMessageId: prev?.lastMessageId ?? lastChatMessageId(msgEl),
+  };
+}
+
+function refreshChatPinObservedChildren(
+  msgEl: HTMLElement,
+  entry: ChatPinObserverEntry
+): void {
+  const next = new Set<Element>([msgEl, ...Array.from(msgEl.children)]);
+  for (const el of Array.from(entry.observed)) {
+    if (!next.has(el)) {
+      entry.resize.unobserve(el);
+      entry.observed.delete(el);
+    }
+  }
+  for (const el of next) {
+    if (!entry.observed.has(el)) {
+      entry.resize.observe(el);
+      entry.observed.add(el);
+    }
+  }
+}
+
+function ensureChatBottomPinObserver(msgEl: HTMLElement): void {
+  // Wadah lama dari render penuh sebelumnya: putuskan observernya agar
+  // tidak menumpuk dan menahan DOM lama di memori.
+  for (const el of Array.from(chatPinObservedContainers)) {
+    if (!el.isConnected && el !== msgEl) {
+      const stale = chatPinObservers.get(el);
+      stale?.resize.disconnect();
+      stale?.mutation?.disconnect();
+      chatPinObservedContainers.delete(el);
+    }
+  }
+  if (typeof ResizeObserver === "undefined") return;
+  let entry = chatPinObservers.get(msgEl);
+  if (!entry) {
+    const resize = new ResizeObserver(() => {
+      pinChatToBottomNow(msgEl);
+    });
+    const mutation =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            const cur = chatPinObservers.get(msgEl);
+            if (cur) refreshChatPinObservedChildren(msgEl, cur);
+            pinChatToBottomNow(msgEl);
+          })
+        : null;
+    entry = {
+      resize,
+      mutation: mutation as MutationObserver,
+      observed: new Set<Element>(),
+    };
+    chatPinObservers.set(msgEl, entry);
+    mutation?.observe(msgEl, { childList: true });
+  }
+  chatPinObservedContainers.add(msgEl);
+  refreshChatPinObservedChildren(msgEl, entry);
+}
+
+// Scroll ke bawah sekarang, lalu beberapa frame awal untuk layout pertama.
+// Sesudah itu bukan batas frame yang menjaga posisi, melainkan pin sticky
+// ResizeObserver di atas: estimasi content-visibility yang baru ketahuan
+// tinggi aslinya belakangan tetap terkoreksi. Tap tanpa delta scroll tidak
+// membatalkan; scroll manual menjauh mengubah niat dan pin berhenti.
 function scrollChatToBottomWithCorrection(msgEl: HTMLElement): void {
+  ensureChatBottomPinObserver(msgEl);
+  const key = msgEl.dataset.chatScrollKey;
+  const forced = Boolean(key && forceChatScrollBottomKeys.has(key));
+  if (
+    msgEl.dataset.userScrolling === "1" ||
+    (!forced && Date.now() < Number(msgEl.dataset.userScrollingUntil ?? "0"))
+  ) {
+    // Jangan melawan seretan/momentum: catat niat ke bawah, pin menyusul
+    // begitu tangan lepas (kecuali niat berubah oleh scroll manual).
+    markChatBottomIntent(msgEl);
+    scheduleChatPinRetry(msgEl);
+    return;
+  }
   setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
   if (msgEl.clientHeight <= 0) return;
   const token = String(Number(msgEl.dataset.chatBottomCorrectionToken ?? "0") + 1);
   msgEl.dataset.chatBottomCorrectionToken = token;
   let frames = 0;
-  let lastScrollHeight = msgEl.scrollHeight;
-  let stableFrames = 0;
   const step = (): void => {
     if (!msgEl.isConnected || msgEl.dataset.chatBottomCorrectionToken !== token) return;
-    if (msgEl.dataset.userInteracted === "1" || pendingScrollMessageId) return;
+    if (pendingScrollMessageId) return;
+    pinChatToBottomNow(msgEl);
     frames += 1;
-    const heightChanged = msgEl.scrollHeight !== lastScrollHeight;
-    lastScrollHeight = msgEl.scrollHeight;
-    if (chatDistanceFromBottom(msgEl) > 2) {
-      setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
-      stableFrames = 0;
-    } else if (!heightChanged) {
-      stableFrames += 1;
-    } else {
-      stableFrames = 0;
-    }
-    if (frames < 12 && stableFrames < 2) {
-      requestAnimationFrame(step);
-    }
+    if (frames < 20) requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
 }
@@ -7808,20 +8297,13 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
   if (!msgEl || msgEl.clientHeight <= 0) return;
   const key = msgEl.dataset.chatScrollKey;
   if (!key) return;
-  const saved = chatScrollStates[key];
-  const forceBottom = forceChatScrollBottomKeys.has(key);
-  const userReadingUp =
-    msgEl.dataset.userInteracted === "1" &&
-    chatDistanceFromBottom(msgEl) > CHAT_AT_BOTTOM_THRESHOLD_PX;
-  if (
-    !userReadingUp &&
-    (forceBottom ||
-      !saved ||
-      saved.atBottom ||
-      saved.distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX)
-  ) {
+  ensureChatBottomPinObserver(msgEl);
+  if (isChatPinnedToBottom(msgEl)) {
     scrollChatToBottomWithCorrection(msgEl);
-  } else if (!userReadingUp && saved && msgEl.dataset.userScrolled !== "1") {
+    return;
+  }
+  const saved = chatScrollStates[key];
+  if (saved && !saved.atBottom && msgEl.dataset.userScrolled !== "1") {
     setChatScrollTopProgrammatically(msgEl, saved.scrollTop, false);
   }
 }
@@ -7829,35 +8311,108 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
 function bindChatMessageScrollTracking(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
-    if (!key || msgEl.dataset.scrollTrackingBound === "1") return;
+    if (!key) return;
+    // Observer pin harus mengikuti anak terbaru walau listener sudah terpasang
+    // (patch in-place memakai wadah yang sama, anaknya berganti).
+    ensureChatBottomPinObserver(msgEl);
+    if (msgEl.dataset.scrollTrackingBound === "1") return;
     msgEl.dataset.scrollTrackingBound = "1";
-    const markUserIntent = () => {
+    chatLastKnownScrollTop.set(msgEl, msgEl.scrollTop);
+    // userInteracted hanya untuk delta nyata: wheel, geser sentuh/pointer
+    // melewati ambang, atau tombol scroll. Tap/klik biasa tidak membatalkan
+    // koreksi ke bawah.
+    const markRealScrollIntent = () => {
       msgEl.dataset.userInteracted = "1";
+      msgEl.dataset.userScrollingUntil = String(Date.now() + 700);
     };
-    msgEl.addEventListener("wheel", markUserIntent, { passive: true });
-    msgEl.addEventListener("touchstart", markUserIntent, { passive: true });
-    msgEl.addEventListener("pointerdown", markUserIntent, { passive: true });
-    msgEl.addEventListener("scroll", () => {
-      const expectedRaw = msgEl.dataset.progScrollExpected;
+    const endDragIntent = () => {
+      delete msgEl.dataset.userScrolling;
+      if (msgEl.dataset.userInteracted === "1") {
+        msgEl.dataset.userScrollingUntil = String(Date.now() + 700);
+        scheduleChatPinRetry(msgEl);
+      }
+    };
+    msgEl.addEventListener("wheel", (ev) => {
+      if (Math.abs(ev.deltaY) > 0 || Math.abs(ev.deltaX) > 0) {
+        markRealScrollIntent();
+        scheduleChatPinRetry(msgEl);
+      }
+    }, { passive: true });
+    let touchStartY: number | null = null;
+    let touchStartScrollTop = 0;
+    msgEl.addEventListener("touchstart", (ev) => {
+      touchStartY = ev.touches[0]?.clientY ?? null;
+      touchStartScrollTop = msgEl.scrollTop;
+    }, { passive: true });
+    msgEl.addEventListener("touchmove", (ev) => {
+      const y = ev.touches[0]?.clientY;
       if (
-        msgEl.dataset.userInteracted !== "1" &&
-        expectedRaw !== undefined &&
-        Math.abs(msgEl.scrollTop - Number(expectedRaw)) <= 2
+        (touchStartY !== null && typeof y === "number" && Math.abs(y - touchStartY) > 6) ||
+        Math.abs(msgEl.scrollTop - touchStartScrollTop) > 2
       ) {
-        delete msgEl.dataset.progScrollExpected;
+        markRealScrollIntent();
+        msgEl.dataset.userScrolling = "1";
+      }
+    }, { passive: true });
+    msgEl.addEventListener("touchend", endDragIntent, { passive: true });
+    msgEl.addEventListener("touchcancel", endDragIntent, { passive: true });
+    let pointerStartY: number | null = null;
+    let pointerStartScrollTop = 0;
+    msgEl.addEventListener("pointerdown", (ev) => {
+      pointerStartY = ev.clientY;
+      pointerStartScrollTop = msgEl.scrollTop;
+    }, { passive: true });
+    msgEl.addEventListener("pointermove", (ev) => {
+      if (
+        ev.buttons !== 0 &&
+        ((pointerStartY !== null && Math.abs(ev.clientY - pointerStartY) > 6) ||
+          Math.abs(msgEl.scrollTop - pointerStartScrollTop) > 2)
+      ) {
+        markRealScrollIntent();
+        msgEl.dataset.userScrolling = "1";
+      }
+    }, { passive: true });
+    msgEl.addEventListener("pointerup", endDragIntent, { passive: true });
+    msgEl.addEventListener("pointercancel", endDragIntent, { passive: true });
+    msgEl.addEventListener("keydown", (ev) => {
+      if (["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "].includes(ev.key)) {
+        markRealScrollIntent();
+        scheduleChatPinRetry(msgEl);
+      }
+    });
+    msgEl.addEventListener("scroll", () => {
+      const top = msgEl.scrollTop;
+      const lastKnown = chatLastKnownScrollTop.get(msgEl);
+      chatLastKnownScrollTop.set(msgEl, top);
+      const expectedRaw = msgEl.dataset.progScrollExpected;
+      const matchesProgrammatic =
+        expectedRaw !== undefined && Math.abs(top - Number(expectedRaw)) <= 2;
+      if (matchesProgrammatic) delete msgEl.dataset.progScrollExpected;
+      const manualWindowOpen =
+        msgEl.dataset.userScrolling === "1" ||
+        Date.now() <= Number(msgEl.dataset.userScrollingUntil ?? "0");
+      if (msgEl.dataset.userInteracted !== "1" || !manualWindowOpen) {
+        // Geseran karena layout/resize/patch/keyboard bukan niat pengguna:
+        // atBottom tidak ditimpa di sini.
+        if (!manualWindowOpen) delete msgEl.dataset.userInteracted;
         return;
       }
-      delete msgEl.dataset.progScrollExpected;
-      if (msgEl.dataset.userInteracted !== "1") {
-        return;
-      }
+      if (lastKnown !== undefined && Math.abs(top - lastKnown) < 1) return;
+      // Momentum sesudah jari lepas: perpanjang jendela manual selama
+      // daftar masih bergerak oleh tangan pengguna.
+      msgEl.dataset.userScrollingUntil = String(Date.now() + 700);
       msgEl.dataset.userScrolled = "1";
-      const captured = captureChatScrollState(msgEl);
-      chatScrollStates[key] = captured;
-      if (!captured.atBottom) {
+      const distanceFromBottom = chatDistanceFromBottom(msgEl);
+      const atBottom = distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX;
+      chatScrollStates[key] = {
+        scrollTop: top,
+        distanceFromBottom,
+        atBottom,
+        lastMessageId: chatScrollStates[key]?.lastMessageId ?? lastChatMessageId(msgEl),
+      };
+      if (!atBottom) {
         forceChatScrollBottomKeys.delete(key);
       } else if (chatNewMessagePillKeys.delete(key)) {
-        // Pengguna scroll sendiri sampai bawah: penanda hilang.
         syncChatNewMessagePill(key);
       }
     });
@@ -7937,18 +8492,17 @@ function restoreChatMessageScrollPositions(): void {
       saved?.lastMessageId != null &&
       newLastMessageId !== null &&
       newLastMessageId !== saved.lastMessageId;
-    const wasAtBottom =
-      forceBottom ||
-      !saved ||
-      saved.atBottom ||
-      saved.distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX;
-    if (wasAtBottom) {
+    ensureChatBottomPinObserver(msgEl);
+    // Hanya niat: jarak dari bawah bisa membesar sesaat karena keyboard
+    // atau estimasi content-visibility, itu bukan alasan melepas pin.
+    const wasAtBottom = forceBottom || !saved || saved.atBottom;
+    if (wasAtBottom && !pendingScrollMessageId) {
       chatNewMessagePillKeys.delete(key);
       scrollChatToBottomWithCorrection(msgEl);
       if (forceBottom && msgEl.clientHeight > 0) {
         forceChatScrollBottomKeys.delete(key);
       }
-    } else {
+    } else if (!pendingScrollMessageId) {
       // Sedang membaca ke atas: pertahankan posisi persis, jangan digeser
       // pesan baru. Jarak dari bawah yang tercatat hanya menentukan
       // wasAtBottom di atas; memulihkan dari jarak itu di sini justru
@@ -7968,9 +8522,24 @@ function restoreChatMessageScrollPositions(): void {
     const hitEl = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(targetId)}"]`);
     if (hitEl) {
       pendingScrollMessageId = null;
-      // Batalkan koreksi ke bawah agar tidak melawan scroll ke hasil cari.
+      // Batalkan koreksi ke bawah agar tidak melawan scroll ke hasil cari,
+      // dan catat niat membaca di hasil cari agar patch berikutnya tidak
+      // menyeret kembali ke bawah.
       const container = hitEl.closest<HTMLElement>(".group-messages[data-chat-scroll-key]");
-      if (container) container.dataset.chatBottomCorrectionToken = "";
+      if (container) {
+        container.dataset.chatBottomCorrectionToken = "";
+        const cKey = container.dataset.chatScrollKey;
+        if (cKey) {
+          forceChatScrollBottomKeys.delete(cKey);
+          const prevState = chatScrollStates[cKey];
+          chatScrollStates[cKey] = {
+            scrollTop: container.scrollTop,
+            distanceFromBottom: chatDistanceFromBottom(container),
+            atBottom: false,
+            lastMessageId: prevState?.lastMessageId ?? lastChatMessageId(container),
+          };
+        }
+      }
       hitEl.scrollIntoView({ behavior: "smooth", block: "center" });
       hitEl.classList.add("is-search-hit");
       window.setTimeout(() => {
@@ -8102,12 +8671,76 @@ let pointerDownAt = 0;
 window.addEventListener("pointerdown", () => { pointerDownAt = Date.now(); }, true);
 window.addEventListener("pointerup", () => { pointerDownAt = 0; }, true);
 window.addEventListener("pointercancel", () => { pointerDownAt = 0; }, true);
+
+// Tab Monitor (mobile) / modal Monitor (desktop): render penuhnya
+// berat (semua akun + tBackend per baris), jadi snapshot besar yang
+// datang beruntun tidak boleh memicunya maks 3x/detik seperti tab
+// lain. Bila tanda tangan kuota Monitor tidak berubah sejak render
+// terakhir, render ditunda sampai jeda 3 detik; bila berubah (atau
+// ada notice yang harus tampil), jalur normal 300ms dipakai.
+const MONITOR_RENDER_MIN_INTERVAL_MS = 3000;
+let lastRenderedMonitorSignature = "";
+let snapshotRenderDueAt = 0;
+function monitorQuotaSignature(state: ManagerSnapshot | null): string {
+  if (!state || !Array.isArray(state.accounts)) return "";
+  const parts: string[] = [];
+  for (const a of state.accounts) {
+    if (!a || !["muse", "gemini", "dot"].includes(a.providerId)) continue;
+    const d = a.quotaDetail;
+    parts.push(
+      [
+        a.providerId,
+        a.uuid,
+        typeof a.alias === "string" ? a.alias : "",
+        a.authState,
+        a.quotaPercent ?? "",
+        typeof a.quotaText === "string" ? a.quotaText : "",
+        d?.planLabel ?? "",
+        d?.planValue ?? "",
+        d?.planSubtext ?? "",
+        d?.planUsedPercent ?? "",
+        d?.extraLabel ?? "",
+        d?.extraValue ?? "",
+        d?.extraSubtext ?? "",
+        d?.extraUsedPercent ?? "",
+      ].join(":")
+    );
+  }
+  // Aktivitas 7 hari ikut menentukan tampilan Monitor.
+  const lastActivity = openActivity[openActivity.length - 1];
+  parts.push(`act:${openActivity.length}:${lastActivity?.t ?? 0}`);
+  return parts.join("|");
+}
+function monitorIsVisible(): boolean {
+  if (!snapshot) return false;
+  if (modal.kind === "monitor") return true;
+  return (
+    modal.kind === "none" &&
+    isMobilePlatform(snapshot.platform) &&
+    mobileTab === "monitor"
+  );
+}
 function scheduleSnapshotRender(): void {
-  if (snapshotRenderRaf || snapshotRenderTimer) return;
-  const wait = Math.max(0, 300 - (Date.now() - lastSnapshotRenderAt));
+  const monitorUnchanged =
+    monitorIsVisible() &&
+    !snapshot?.notice &&
+    lastRenderedMonitorSignature !== "" &&
+    monitorQuotaSignature(snapshot) === lastRenderedMonitorSignature;
+  const minInterval = monitorUnchanged ? MONITOR_RENDER_MIN_INTERVAL_MS : 300;
+  const wait = Math.max(0, minInterval - (Date.now() - lastSnapshotRenderAt));
+  if (snapshotRenderRaf) return;
+  if (snapshotRenderTimer) {
+    // Timer panjang Monitor sedang menunggu tetapi data kini berubah:
+    // majukan render, jangan tahan perubahan kuota sampai 3 detik.
+    if (wait >= snapshotRenderDueAt - Date.now()) return;
+    window.clearTimeout(snapshotRenderTimer);
+    snapshotRenderTimer = 0;
+  }
   const run = (): void => {
     snapshotRenderTimer = 0;
+    snapshotRenderDueAt = 0;
     if (pointerDownAt && Date.now() - pointerDownAt < 2000) {
+      snapshotRenderDueAt = Date.now() + 120;
       snapshotRenderTimer = window.setTimeout(run, 120);
       return;
     }
@@ -8118,8 +8751,10 @@ function scheduleSnapshotRender(): void {
       restoreScrollPosition();
     });
   };
-  if (wait > 0) snapshotRenderTimer = window.setTimeout(run, wait);
-  else run();
+  if (wait > 0) {
+    snapshotRenderDueAt = Date.now() + wait;
+    snapshotRenderTimer = window.setTimeout(run, wait);
+  } else run();
 }
 
 // Streaming grup: potongan teks datang jauh lebih cepat daripada layar
@@ -8165,18 +8800,7 @@ function flushStreamText(): void {
     // Keputusan dari posisi nyata sebelum isi membesar (jarak dari bawah),
     // dengan state sebagai cadangan; di bawah -> tetap di bawah selama
     // streaming, membaca ke atas -> tidak digeser.
-    const savedScroll = chatScrollStates[key];
-    const atBottom =
-      !(
-        container.dataset.userInteracted === "1" &&
-        chatDistanceFromBottom(container) > CHAT_AT_BOTTOM_THRESHOLD_PX
-      ) &&
-      (forceChatScrollBottomKeys.has(key) ||
-      (savedScroll
-        ? savedScroll.atBottom ||
-          savedScroll.distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX ||
-          chatDistanceFromBottom(container) <= CHAT_AT_BOTTOM_THRESHOLD_PX
-        : true));
+    const atBottom = isChatPinnedToBottom(container);
     body.innerHTML = renderMessageTextWithMentions(
       content,
       group ? computeGroupMemberAliasesForRender(snapshot, group) : []
@@ -8227,6 +8851,7 @@ function scheduleGroupInPlacePatch(): void {
     const memberAliases = computeGroupMemberAliasesForRender(snapshot, group);
     msgContainer.innerHTML = renderGroupMessagesHtml(snapshot, group, memberAliases);
     bindGroupMessageRegionEvents(snapshot, msgContainer);
+    hydrateCachedMediaElements();
     const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
     if (liveSlot) liveSlot.innerHTML = renderGroupLiveStatusSlotHtml(snapshot, group);
     document.querySelectorAll<HTMLElement>(".wx-toolbar-stop-wrap").forEach((wrap, idx) => {
@@ -9823,7 +10448,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <span class="setting-label">${isMobile ? t("自动审批权限请求（协议模式）") : t("自动审批权限请求（前台与后台保活账号）")}</span>
         <input id="modal-auto-approve-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoApprove ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
-      <div class="modal-hint">${isMobile ? t("开启后，单聊/群聊协议模式的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。") : t("开启后，单聊/群聊协议模式与保活网页的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。")}</div>
+      <div class="modal-hint">${isMobile ? t("开启后，单聊/群聊协议模式的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。") : t("开启后，单聊/群聊协议模式与保活网页的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。")} Ini pengaturan umum (otomatis jenis aman). Tiap akun bisa diatur sendiri di dialog akun: manual, otomatis jenis aman, atau otomatis semua; pilihan akun mengalahkan pengaturan umum ini.</div>
     `;
     const automationProtocolHtml = `
       <label class="setting-row" for="modal-protocol-transport-checkbox">
@@ -9974,7 +10599,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("仅窗口后台或非当前会话时提醒")}</span>
           <input id="modal-notify-background-only-checkbox" class="setting-checkbox" type="checkbox" ${modal.notifyOnlyWhenBackground ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
-        <div class="modal-hint">${tHtml("覆盖协议直聊与群聊 AI 回复，可随时关闭通知或声音；网页模式不触发。")}</div>
+        <div class="modal-hint">${tHtml("覆盖协议直聊与群聊 AI 回复，可随时关闭通知或声音；网页模式不触发。")} Ini pengaturan umum. Tiap akun bisa dinyalakan/dimatikan sendiri di dialog akun, termasuk balasan grup dari akun itu.</div>
         <div class="setting-field-head" style="margin-top:14px">
           <span class="modal-desc">Ruang saling chat</span>
         </div>
@@ -10669,6 +11294,23 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="modal-lightweight-toggle" class="setting-checkbox" type="checkbox" ${modal.lightweightChat ? "checked" : ""} ${saving ? "disabled" : ""} />
               <span>${tHtml("原生轻量单聊模式（直接用协议卡片对话并释放右侧 WebView 内存；遇到授权确认或复杂网页操作时可随时切回网页端）")}</span>
             </label>
+          ` : ""}
+          ${!creating ? `
+            <label class="modal-desc" for="modal-account-notifications-select">Notifikasi akun ini</label>
+            <select id="modal-account-notifications-select" class="modal-input modal-select" ${saving ? "disabled" : ""}>
+              <option value="inherit" ${(modal.notificationsDraft ?? "inherit") === "inherit" ? "selected" : ""}>Ikuti pengaturan umum</option>
+              <option value="on" ${modal.notificationsDraft === "on" ? "selected" : ""}>Nyala untuk akun ini</option>
+              <option value="off" ${modal.notificationsDraft === "off" ? "selected" : ""}>Mati untuk akun ini</option>
+            </select>
+            <div class="modal-hint">Berlaku untuk balasan akun ini, termasuk di grup. Mati = tanpa popup dan suara dari akun ini. Nyala = popup tampil walau notifikasi umum mati; suara tetap mengikuti pengaturan umum.</div>
+            <label class="modal-desc" for="modal-account-approval-select">Persetujuan (approval) akun ini</label>
+            <select id="modal-account-approval-select" class="modal-input modal-select" ${saving ? "disabled" : ""}>
+              <option value="inherit" ${(modal.approvalModeDraft ?? "inherit") === "inherit" ? "selected" : ""}>Ikuti pengaturan umum${state.settings.autoApprove ? " (saat ini: otomatis jenis aman)" : " (saat ini: manual)"}</option>
+              <option value="manual" ${modal.approvalModeDraft === "manual" ? "selected" : ""}>Manual — saya setujui sendiri</option>
+              <option value="auto_safe" ${modal.approvalModeDraft === "auto_safe" ? "selected" : ""}>Otomatis jenis aman</option>
+              <option value="auto_all" ${modal.approvalModeDraft === "auto_all" ? "selected" : ""}>Otomatis semua</option>
+            </select>
+            <div class="modal-hint">Jenis aman menyetujui permintaan alat biasa dan tetap meminta persetujuan Anda untuk hapus, keluar akun, pembayaran, kata sandi, dan sejenisnya. Otomatis semua juga menyetujui jenis itu untuk akun ini saja — gunakan hanya untuk akun yang Anda percaya penuh. Permintaan berisi rahasia/kredensial tersimpan tetap manual. Persetujuan otomatis dicatat di log.</div>
           ` : ""}
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           ${isBatch ? `
@@ -13214,9 +13856,14 @@ function renderAccountRowHtml(
         : isLow
           ? "account-sub quota-low"
           : "account-sub";
-      const barHtml =
+      const miniUsedPct =
         typeof acc.quotaPercent === "number"
-          ? `<span class="mini-quota-track"><span class="mini-quota-fill ${isEmpty ? "empty" : isLow ? "low" : acc.quotaPercent >= 100 ? "full" : ""}" style="width:${Math.max(0, Math.min(100, acc.quotaPercent))}%"></span></span>`
+          ? (printedQuotaUsedPercent(quotaLabel) ??
+            100 - clampQuotaUsedPercent(acc.quotaPercent))
+          : null;
+      const barHtml =
+        miniUsedPct !== null
+          ? `<span class="mini-quota-track"><span class="mini-quota-fill ${miniUsedPct >= 100 ? "full" : isEmpty ? "empty" : isLow ? "low" : ""}" style="${quotaBarStyle(miniUsedPct)}"></span></span>`
           : "";
       compactSubHtml = `<div class="${subClass}">${barHtml}<span class="quota-label-text">${escapeHtml(quotaLabel)}</span></div>`;
     }
@@ -13728,21 +14375,21 @@ function renderMobileQuotaSummary(state: ManagerSnapshot): string {
 const MONITOR_PROVIDER_IDS = new Set(["muse", "gemini", "dot"]);
 
 function monitorRemainingPercent(acc: AccountRecord): number | null {
-  const d = acc.quotaDetail;
+  const d = acc?.quotaDetail;
   const clamp = (v: number) => Math.max(0, Math.min(100, v));
   const planRemaining =
-    d && typeof d.planUsedPercent === "number"
-      ? clamp(100 - d.planUsedPercent)
-      : typeof acc.quotaPercent === "number"
-        ? clamp(acc.quotaPercent)
+    d && Number.isFinite(d.planUsedPercent)
+      ? clamp(100 - (d.planUsedPercent as number))
+      : Number.isFinite(acc?.quotaPercent)
+        ? clamp(acc.quotaPercent as number)
         : null;
   const extraRemaining =
-    d && typeof d.extraUsedPercent === "number"
-      ? clamp(100 - d.extraUsedPercent)
+    d && Number.isFinite(d.extraUsedPercent)
+      ? clamp(100 - (d.extraUsedPercent as number))
       : null;
   if (d && extraRemaining !== null) {
     const extraIsCap = Boolean(
-      d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel)
+      typeof d.extraLabel === "string" && /月|周|monthly|weekly/i.test(d.extraLabel)
     );
     if (extraIsCap) {
       // Cap bulanan/mingguan membatasi plan: sisa efektif adalah yang
@@ -13761,21 +14408,54 @@ function monitorRemainingPercent(acc: AccountRecord): number | null {
 }
 
 // --- Performa & Koneksi: ping terukur ke muse.ai ---
-// Bukan ICMP: waktu respons fetch no-cors (opaque) dari WebView ini,
-// 3 sampel, yang ditampilkan mediannya. Sampel pertama bisa termasuk
-// jabat tangan TLS, jadi median lebih jujur daripada satu angka.
+// Bukan ICMP dan BUKAN jalur akun: HEAD native dari Rust lewat jalur
+// langsung perangkat ini (tanpa proxy akun, tanpa WebView), maks 2
+// sampel dengan tenggat total 4 detik. Label UI menyebut itu apa
+// adanya. Otomatis hanya saat halaman tenang (idle) dan percobaan
+// terakhir sudah >5 menit (cooldown gagal); tombol manual selalu bisa.
 type MonitorPingState = {
   status: "idle" | "measuring" | "ok" | "error";
   medianMs: number | null;
   samplesMs: number[];
   measuredAt: number | null;
+  // Dicatat di AWAL percobaan (bukan sesudah gagal) agar cooldown
+  // 5 menit berlaku walau pengukuran menggantung/terputus di tengah.
+  attemptAt: number | null;
   error: string;
 };
+const MONITOR_PING_COOLDOWN_MS = 5 * 60_000;
+let monitorWasVisible = false;
+let monitorPingIdleTimer = 0;
+function scheduleMonitorPingIdle(): void {
+  if (monitorPingIdleTimer) return;
+  const run = (): void => {
+    monitorPingIdleTimer = 0;
+    // Hanya bila Monitor masih terbuka saat giliran idle tiba.
+    if (!document.querySelector("#rp-ping-btn")) return;
+    void measureMonitorPing(false);
+  };
+  const ric = (
+    window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    }
+  ).requestIdleCallback;
+  // Tunda minimal ~1,2 detik sesudah buka agar render/klik selesai
+  // dulu; idle callback (bila ada) memilih momen tenang sesudahnya.
+  monitorPingIdleTimer = window.setTimeout(() => {
+    monitorPingIdleTimer = 0;
+    if (ric) {
+      monitorPingIdleTimer = ric(run, { timeout: 3000 });
+    } else {
+      run();
+    }
+  }, 1200);
+}
 const monitorPing: MonitorPingState = {
   status: "idle",
   medianMs: null,
   samplesMs: [],
   measuredAt: null,
+  attemptAt: null,
   error: "",
 };
 
@@ -13839,54 +14519,60 @@ function syncMonitorPingDom(): void {
   if (btn) btn.disabled = monitorPing.status === "measuring";
 }
 
-async function measureMonitorPing(): Promise<void> {
+async function measureMonitorPing(manual = false): Promise<void> {
   if (monitorPing.status === "measuring") return;
+  if (
+    !manual &&
+    monitorPing.attemptAt !== null &&
+    Date.now() - monitorPing.attemptAt < MONITOR_PING_COOLDOWN_MS
+  ) {
+    return;
+  }
+  monitorPing.attemptAt = Date.now();
   monitorPing.status = "measuring";
   monitorPing.error = "";
   syncMonitorPingDom();
+  const startedAt = performance.now();
   let samples: number[] = [];
-  let lastError = "";
+  let errorCode = "";
   try {
-    // Native dulu: fetch no-cors WebView Android gagal walau online.
-    samples = await invoke<number[]>("measure_muse_ping");
+    // Native saja, tanpa fallback fetch WebView: fallback lama bisa
+    // menambah 3x8 detik dan hasilnya pun bukan jalur akun berproxy.
+    const raw = await invoke<number[]>("measure_muse_ping");
+    samples = (Array.isArray(raw) ? raw : []).filter(
+      (v) => Number.isFinite(v) && v > 0
+    );
+    if (samples.length === 0) errorCode = "monitor_ping_unreachable";
   } catch (err) {
-    lastError = err instanceof Error ? err.message : String(err ?? "");
-  }
-  for (let i = 0; samples.length === 0 && i < 3; i += 1) {
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = controller
-      ? window.setTimeout(() => controller.abort(), 8000)
-      : null;
-    const started = performance.now();
-    try {
-      await fetch("https://muse.ai/", {
-        mode: "no-cors",
-        cache: "no-store",
-        credentials: "omit",
-        signal: controller?.signal,
-      });
-      samples.push(performance.now() - started);
-    } catch (err) {
-      lastError =
-        err instanceof Error && err.name === "AbortError"
-          ? t("连接 muse.ai 超时（8 秒）。")
-          : t("无法连接 muse.ai，请检查网络或代理。");
-    } finally {
-      if (timer !== null) window.clearTimeout(timer);
-    }
+    errorCode = typeof err === "string" ? err : "";
   }
   monitorPing.measuredAt = Date.now();
   if (samples.length > 0) {
     const sorted = [...samples].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
     monitorPing.samplesMs = samples;
-    monitorPing.medianMs = sorted[Math.floor(sorted.length / 2)];
+    monitorPing.medianMs =
+      sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
     monitorPing.status = "ok";
   } else {
     monitorPing.samplesMs = [];
     monitorPing.medianMs = null;
     monitorPing.status = "error";
-    monitorPing.error = lastError;
+    monitorPing.error =
+      errorCode === "monitor_ping_timeout"
+        ? t("连接 muse.ai 超时（8 秒）。")
+        : errorCode === "monitor_ping_busy"
+          ? t("测量正在进行")
+          : t("无法连接 muse.ai，请检查网络或代理。");
   }
+  // Log ringan tanpa isi sensitif: hanya hasil/jumlah/durasi.
+  logClientDiagnostic(
+    monitorPing.status === "ok" ? "INFO" : "WARN",
+    "monitor",
+    `monitor_ping status=${monitorPing.status} samples=${samples.length} ` +
+      `median_ms=${monitorPing.medianMs !== null ? Math.round(monitorPing.medianMs) : -1} ` +
+      `dur_ms=${Math.round(performance.now() - startedAt)} manual=${manual ? 1 : 0}`
+  );
   syncMonitorPingDom();
 }
 
@@ -13975,7 +14661,7 @@ function renderMonitorPerfSection(): string {
       </div>
       ${
         heapPercent !== null
-          ? `<div class="rp-monitor-bar rp-heap-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(heapPercent)}" aria-label="${tHtml("JS 堆内存占用")}"><i style="width:${Math.round(heapPercent)}%"></i></div>`
+          ? `<div class="rp-monitor-bar rp-heap-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(heapPercent)}" aria-label="${tHtml("JS 堆内存占用")}"><i style="${quotaBarStyle(heapPercent)}"></i></div>`
           : ""
       }
       <div class="rp-monitor-note">${tHtml("响应时间从此设备实测，包含网络与代理路径；内存与网络类型仅在 WebView 提供时显示，不做估算填充。")}</div>
@@ -13996,7 +14682,7 @@ function renderMonitorActivitySection(state: ManagerSnapshot): string {
     });
   }
   const windowStart = days[0].start;
-  const inWindow = openActivity.filter((e) => e.t >= windowStart);
+  const inWindow = openActivity.filter((e) => e && Number.isFinite(e.t) && e.t >= windowStart);
   for (const e of inWindow) {
     const idx = days.findIndex(
       (d, i) => e.t >= d.start && (i === days.length - 1 || e.t < days[i + 1].start)
@@ -14017,7 +14703,9 @@ function renderMonitorActivitySection(state: ManagerSnapshot): string {
     }
   }
   const topAcc = topKey
-    ? state.accounts.find((a) => accountFavKey(a.providerId, a.uuid) === topKey)
+    ? (state.accounts ?? []).find(
+        (a) => a && accountFavKey(a.providerId, a.uuid) === topKey
+      )
     : undefined;
   const topLabel = topKey
     ? `${topAcc ? displayAccountName(topAcc) : t("已删除的账号")} · ${t("{0} 次", topCount)}`
@@ -14060,19 +14748,57 @@ function formatMonitorLastOpened(ts: number | undefined): string {
   return t("打开于 {0}", new Date(ts).toLocaleDateString(getLanguage(), { day: "numeric", month: "short" }));
 }
 
-function renderMonitorContent(state: ManagerSnapshot): string {
-  const accounts = state.accounts
-    .filter((a) => MONITOR_PROVIDER_IDS.has(a.providerId))
+// Error boundary per seksi Monitor: satu seksi yang meledak (data
+// snapshot tak terduga) tidak boleh mengosongkan seluruh halaman
+// Monitor. Kegagalan dicatat seperlunya (nama galat saja, tanpa isi
+// akun) dan seksi lain tetap tampil.
+function renderMonitorSectionSafe(
+  section: string,
+  titleKey: string,
+  renderSection: () => string
+): string {
+  try {
+    return renderSection();
+  } catch (err) {
+    logClientDiagnostic(
+      "ERROR",
+      "monitor",
+      `monitor_section_error section=${section} error=${
+        err instanceof Error ? err.name : "unknown"
+      }`
+    );
+    return `
+      <section class="rp-monitor-section" aria-label="${tHtml(titleKey)}">
+        <div class="rp-monitor-section-head"><h3>${tHtml(titleKey)}</h3></div>
+        <div class="rp-monitor-empty">${tHtml("监控部分加载失败")}</div>
+      </section>`;
+  }
+}
+
+function renderMonitorAccountsSection(state: ManagerSnapshot): string {
+  // Memo sisa kuota per render: dihitung sekali per akun, dipakai
+  // ulang untuk urutan, rata-rata, hitungan rendah, dan baris —
+  // bukan dihitung ulang di setiap perbandingan sort.
+  const remainingByKey = new Map<string, number | null>();
+  const remainingOf = (acc: AccountRecord): number | null => {
+    const key = `${acc.providerId}:${acc.uuid}`;
+    if (!remainingByKey.has(key)) {
+      remainingByKey.set(key, monitorRemainingPercent(acc));
+    }
+    return remainingByKey.get(key) ?? null;
+  };
+  const accounts = (Array.isArray(state.accounts) ? state.accounts : [])
+    .filter((a) => a && MONITOR_PROVIDER_IDS.has(a.providerId))
     .sort((a, b) => {
-      const ra = monitorRemainingPercent(a);
-      const rb = monitorRemainingPercent(b);
+      const ra = remainingOf(a);
+      const rb = remainingOf(b);
       if (ra === null && rb === null) return displayAccountName(a).localeCompare(displayAccountName(b));
       if (ra === null) return 1;
       if (rb === null) return -1;
       return rb - ra;
     });
   const known = accounts
-    .map((a) => monitorRemainingPercent(a))
+    .map((a) => remainingOf(a))
     .filter((v): v is number => v !== null);
   const avgRemaining = known.length
     ? Math.round(known.reduce((sum, v) => sum + v, 0) / known.length)
@@ -14081,83 +14807,98 @@ function renderMonitorContent(state: ManagerSnapshot): string {
     (a) => a.authState === "authenticated" && resolveQuotaState(a).status !== "critical"
   ).length;
   const lowCount = accounts.filter((a) => {
-    const r = monitorRemainingPercent(a);
+    const r = remainingOf(a);
     return r !== null && r <= 15;
   }).length;
+  const providers = Array.isArray(state.providers) ? state.providers : [];
+
+  const renderRow = (acc: AccountRecord): string => {
+    const prov = providers.find((pr) => pr && pr.id === acc.providerId);
+    const remaining = remainingOf(acc);
+    const d = acc.quotaDetail;
+    const quotaState = resolveQuotaState(acc);
+    const tone =
+      acc.authState === "logged_out"
+        ? "offline"
+        : quotaState.status === "critical"
+          ? "critical"
+          : quotaState.status === "extra"
+            ? "extra"
+            : remaining !== null && remaining <= 5
+              ? "critical"
+              : remaining !== null && remaining <= 20
+                ? "low"
+                : "normal";
+    const resetText = formatShortResetText(d?.planSubtext ?? null);
+    const extraRemaining =
+      d && Number.isFinite(d.extraUsedPercent)
+        ? Math.max(0, Math.min(100, 100 - (d.extraUsedPercent as number)))
+        : null;
+    const extraText = d
+      ? [
+          d.extraLabel ? tBackend(d.extraLabel) : "",
+          d.extraValue ? tBackend(d.extraValue) : "",
+          extraRemaining !== null ? t("剩余 {0}%", Math.round(extraRemaining)) : "",
+          d.extraSubtext ? tBackend(d.extraSubtext) : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
+    const planText = d
+      ? [tBackend(d.planLabel), tBackend(splitQuotaValue(d.planValue).main)]
+          .filter(Boolean)
+          .join(" · ")
+      : acc.quotaText
+        ? tBackend(acc.quotaText)
+        : "";
+    const lastOpenedText = formatMonitorLastOpened(
+      lastOpenedAccounts[accountFavKey(acc.providerId, acc.uuid)]
+    );
+    return `
+      <div class="rp-monitor-row tone-${tone}">
+        <div class="rp-monitor-avatar">${escapeHtml(computeAvatarText(acc))}</div>
+        <div class="rp-monitor-main">
+          <div class="rp-monitor-top">
+            <span class="rp-monitor-name">${escapeHtml(displayAccountName(acc))}</span>
+            <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
+            <span class="rp-monitor-remain">${remaining !== null ? escapeHtml(t("已用 {0}%", 100 - clampQuotaUsedPercent(remaining))) : tHtml("剩余额度未读取")}</span>
+          </div>
+          <div class="rp-monitor-bar${remaining !== null && remaining <= 0 ? " full" : ""}" role="progressbar" aria-valuemin="0" aria-valuemax="100" ${remaining !== null ? `aria-valuenow="${100 - clampQuotaUsedPercent(remaining)}"` : ""}>
+            <i style="${quotaBarStyle(remaining !== null ? 100 - clampQuotaUsedPercent(remaining) : 0)}"></i>
+          </div>
+          <div class="rp-monitor-meta">
+            ${acc.authState === "logged_out" ? `<span class="rp-monitor-warn">${tHtml("尚未登录")}</span>` : ""}
+            ${planText ? `<span>${escapeHtml(planText)}</span>` : ""}
+            ${resetText ? `<span>${escapeHtml(/^reset\b/i.test(resetText) ? resetText : t("重置：{0}", resetText))}</span>` : ""}
+            ${extraText ? `<span class="rp-monitor-extra">${escapeHtml(t("额外令牌：{0}", extraText))}</span>` : ""}
+            ${lastOpenedText ? `<span>${escapeHtml(lastOpenedText)}</span>` : ""}
+          </div>
+        </div>
+        <button class="btn mini-test-btn rp-monitor-open" data-monitor-open-provider="${escapeHtml(acc.providerId)}" data-monitor-open-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("打开")}</button>
+      </div>`;
+  };
 
   const rowsHtml = accounts.length
     ? accounts
         .map((acc) => {
-          const prov = state.providers.find((pr) => pr.id === acc.providerId);
-          const remaining = monitorRemainingPercent(acc);
-          const d = acc.quotaDetail;
-          const quotaState = resolveQuotaState(acc);
-          const tone =
-            acc.authState === "logged_out"
-              ? "offline"
-              : quotaState.status === "critical"
-                ? "critical"
-                : quotaState.status === "extra"
-                  ? "extra"
-                  : remaining !== null && remaining <= 5
-                    ? "critical"
-                    : remaining !== null && remaining <= 20
-                      ? "low"
-                      : "normal";
-          const resetText = formatShortResetText(d?.planSubtext ?? null);
-          const extraRemaining =
-            d && typeof d.extraUsedPercent === "number"
-              ? Math.max(0, Math.min(100, 100 - d.extraUsedPercent))
-              : null;
-          const extraText = d
-            ? [
-                d.extraLabel ? tBackend(d.extraLabel) : "",
-                d.extraValue ? tBackend(d.extraValue) : "",
-                extraRemaining !== null ? t("剩余 {0}%", Math.round(extraRemaining)) : "",
-                d.extraSubtext ? tBackend(d.extraSubtext) : "",
-              ]
-                .filter(Boolean)
-                .join(" · ")
-            : "";
-          const planText = d
-            ? [tBackend(d.planLabel), tBackend(splitQuotaValue(d.planValue).main)]
-                .filter(Boolean)
-                .join(" · ")
-            : acc.quotaText
-              ? tBackend(acc.quotaText)
-              : "";
-          const lastOpenedText = formatMonitorLastOpened(
-            lastOpenedAccounts[accountFavKey(acc.providerId, acc.uuid)]
-          );
-          return `
-            <div class="rp-monitor-row tone-${tone}">
-              <div class="rp-monitor-avatar">${escapeHtml(computeAvatarText(acc))}</div>
-              <div class="rp-monitor-main">
-                <div class="rp-monitor-top">
-                  <span class="rp-monitor-name">${escapeHtml(displayAccountName(acc))}</span>
-                  <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
-                  <span class="rp-monitor-remain">${remaining !== null ? escapeHtml(t("剩余 {0}%", Math.round(remaining))) : tHtml("剩余额度未读取")}</span>
-                </div>
-                <div class="rp-monitor-bar${remaining !== null && remaining >= 100 ? " full" : ""}" role="progressbar" aria-valuemin="0" aria-valuemax="100" ${remaining !== null ? `aria-valuenow="${Math.round(remaining)}"` : ""}>
-                  <i style="width:${remaining !== null ? Math.round(remaining) : 0}%"></i>
-                </div>
-                <div class="rp-monitor-meta">
-                  ${acc.authState === "logged_out" ? `<span class="rp-monitor-warn">${tHtml("尚未登录")}</span>` : ""}
-                  ${planText ? `<span>${escapeHtml(planText)}</span>` : ""}
-                  ${resetText ? `<span>${escapeHtml(/^reset\b/i.test(resetText) ? resetText : t("重置：{0}", resetText))}</span>` : ""}
-                  ${extraText ? `<span class="rp-monitor-extra">${escapeHtml(t("额外令牌：{0}", extraText))}</span>` : ""}
-                  ${lastOpenedText ? `<span>${escapeHtml(lastOpenedText)}</span>` : ""}
-                </div>
-              </div>
-              <button class="btn mini-test-btn rp-monitor-open" data-monitor-open-provider="${escapeHtml(acc.providerId)}" data-monitor-open-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("打开")}</button>
-            </div>`;
+          // Boundary per baris: satu akun rusak tidak menjatuhkan daftar.
+          try {
+            return renderRow(acc);
+          } catch (err) {
+            logClientDiagnostic(
+              "ERROR",
+              "monitor",
+              `monitor_row_error provider=${acc?.providerId ?? "?"} error=${
+                err instanceof Error ? err.name : "unknown"
+              }`
+            );
+            return `<div class="rp-monitor-row"><div class="rp-monitor-main"><div class="rp-monitor-meta"><span>${tHtml("账号数据无法读取")}</span></div></div></div>`;
+          }
         })
         .join("")
     : `<div class="rp-monitor-empty">${tHtml("暂无 Muse、Gemini 或 ChatGPT 账号，请在联系人页添加。")}</div>`;
 
   return `
-    ${renderMonitorPerfSection()}
-    ${renderMonitorActivitySection(state)}
     <section class="rp-monitor-section" aria-label="${tHtml("账号状态与额度")}">
       <div class="rp-monitor-section-head"><h3>${tHtml("账号状态与额度")}</h3></div>
       <div class="rp-monitor-summary">
@@ -14170,6 +14911,33 @@ function renderMonitorContent(state: ManagerSnapshot): string {
       <div class="rp-monitor-list">${rowsHtml}</div>
     </section>
   `;
+}
+
+let lastMonitorRenderLogAt = 0;
+function renderMonitorContent(state: ManagerSnapshot): string {
+  const startedAt = performance.now();
+  const html = `
+    ${renderMonitorSectionSafe("perf", "性能与连接", renderMonitorPerfSection)}
+    ${renderMonitorSectionSafe("activity", "最近7天活动", () =>
+      renderMonitorActivitySection(state)
+    )}
+    ${renderMonitorSectionSafe("accounts", "账号状态与额度", () =>
+      renderMonitorAccountsSection(state)
+    )}
+  `;
+  // Log ringan durasi render + ukuran hasil, dibatasi 1x/10 detik dan
+  // hanya bila cukup lambat; tanpa nama/isi akun apa pun.
+  const durMs = performance.now() - startedAt;
+  if (durMs >= 30 && Date.now() - lastMonitorRenderLogAt > 10_000) {
+    lastMonitorRenderLogAt = Date.now();
+    logClientDiagnostic(
+      "INFO",
+      "monitor",
+      `monitor_render dur_ms=${Math.round(durMs)} html_chars=${html.length} ` +
+        `accounts=${Array.isArray(state.accounts) ? state.accounts.length : 0}`
+    );
+  }
+  return html;
 }
 
 function renderMobileMonitorTab(state: ManagerSnapshot): string {
@@ -14958,7 +15726,7 @@ function renderHistory(
         <div class="group-msg-head">${escapeHtml(name)} · ${escapeHtml(formatChatDividerTime(message.createdAtMs))}${group ? renderGroupThreadPillHtml(group, message.topicId ?? null) : ""}</div>
         <div class="group-bubble ${role}">
           <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content || message.error || "", [])}</div>
-          ${renderMessageMediaHtml(message.media ?? [])}
+          ${renderMessageMediaHtml(message.media ?? [], { groupLight: Boolean(group) })}
         </div>
       </div>
     </div>`;
@@ -16835,7 +17603,7 @@ function renderGroupRoomBoardHtml(state: ManagerSnapshot, group: GroupChatRecord
     ${topics.length ? `<div class="group-round-chips"><button class="group-target-chip ${!group.activeTopicId ? "active" : ""}" data-room-action="select_topic" data-room-id="" type="button">${escapeHtml(t("Semua utas"))}</button>${topics.map((t) => `<button class="group-target-chip ${group.activeTopicId === t.id ? "active" : ""}" data-room-action="select_topic" data-room-id="${escapeHtml(t.id)}" type="button">#${escapeHtml(t.title)}</button>`).join("")}</div>` : ""}
     ${decisions.map((d) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Keputusan [${escapeHtml(d.status)}]: ${escapeHtml(d.title)} ${escapeHtml(d.detail ?? "")}</span><button class="mini-btn" data-room-action="delete_decision" data-room-id="${escapeHtml(d.id)}" type="button">Hapus</button></div>`).join("")}
     ${pinnedTasks.map((c) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Tugas: ${escapeHtml(tBackend(c.title))} · ${escapeHtml(c.currentOwnerName || "-")} · peninjau ${escapeHtml(c.reviewerName || "-")}${c.deadlineMs ? ` · tenggat ${new Date(c.deadlineMs).toLocaleDateString("id-ID")}` : ""}${c.definitionOfDone ? ` · selesai bila ${escapeHtml(c.definitionOfDone)}` : ""}</span></div>`).join("")}
-    ${files.slice(-6).map((f) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Berkas bersama: ${escapeHtml(f.name)} v${f.version}${f.sizeBytes ? ` · ${Math.round(f.sizeBytes / 1024)} KB` : ""} · izin ${escapeHtml(f.permission)} · dibuka ${f.openedBy?.length ?? 0}</span>${renderMessageMediaHtml([{ kind: f.kind, url: f.url, mimeType: f.mimeType, name: f.name, localPath: f.localPath, sizeBytes: f.sizeBytes }])}<button class="mini-btn" data-room-action="mark_file_opened" data-room-id="${escapeHtml(f.id)}" type="button">Tandai dibuka</button><button class="mini-btn" data-room-action="set_file_permission" data-room-id="${escapeHtml(f.id)}" data-room-perm="${f.permission === "owner" ? "group" : "owner"}" type="button">${f.permission === "owner" ? "Izinkan grup" : "Khusus pemilik"}</button></div>`).join("")}
+    ${files.slice(-6).map((f) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Berkas bersama: ${escapeHtml(f.name)} v${f.version}${f.sizeBytes ? ` · ${Math.round(f.sizeBytes / 1024)} KB` : ""} · izin ${escapeHtml(f.permission)} · dibuka ${f.openedBy?.length ?? 0}</span>${renderMessageMediaHtml([{ kind: f.kind, url: f.url, mimeType: f.mimeType, name: f.name, localPath: f.localPath, sizeBytes: f.sizeBytes }], { groupLight: true })}<button class="mini-btn" data-room-action="mark_file_opened" data-room-id="${escapeHtml(f.id)}" type="button">Tandai dibuka</button><button class="mini-btn" data-room-action="set_file_permission" data-room-id="${escapeHtml(f.id)}" data-room-perm="${f.permission === "owner" ? "group" : "owner"}" type="button">${f.permission === "owner" ? "Izinkan grup" : "Khusus pemilik"}</button></div>`).join("")}
     ${skills.map((sk) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Skill: ${escapeHtml(tBackend(sk.name))} v${escapeHtml(sk.version || "1")} · sumber ${escapeHtml(sk.source || "-")} · lisensi ${escapeHtml(sk.license || "-")} · dependensi ${escapeHtml((sk.dependencies ?? []).join(", ") || "-")} · keamanan ${escapeHtml(sk.securityScan || "belum dipindai")} · ${sk.approvedByOwner || !sk.source ? "disetujui" : "menunggu persetujuan pemilik"}</span>${!sk.approvedByOwner && sk.source ? `<button class="mini-btn" data-room-action="approve_skill" data-room-id="${escapeHtml(sk.id)}" type="button">Setujui skill</button>` : ""}</div>`).join("")}
     ${memory.map((it) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Memori grup [${escapeHtml(it.permission)}]: ${escapeHtml(it.title)} — ${escapeHtml(it.content)}</span><button class="mini-btn" data-room-action="set_memory_permission" data-room-id="${escapeHtml(it.id)}" data-room-perm="${it.permission === "owner" ? "group" : "owner"}" type="button">${it.permission === "owner" ? "Izinkan grup" : "Khusus pemilik"}</button><button class="mini-btn" data-room-action="delete_memory" data-room-id="${escapeHtml(it.id)}" type="button">Hapus</button></div>`).join("")}
     ${m ? `<div class="group-task-summary-row"><span class="group-task-summary-meta">Pengukuran: ${m.messagesSent} pesan · ${m.repliesDone} jawaban · rata-rata tunggu ${avgWait} dtk · duplikat dicegah ${m.duplicatesBlocked} · lampiran dibuka ${m.attachmentsOpened}</span></div>` : ""}
@@ -17125,7 +17893,7 @@ function renderGroupMessagesHtml(
             <div class="group-bubble user">
               ${quotedHtml}
               ${opt.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(opt.content, memberAliases)}</div>` : ""}
-              ${renderMessageMediaHtml(opt.media ?? [])}
+              ${renderMessageMediaHtml(opt.media ?? [], { groupLight: true })}
               ${renderGroupThreadPillHtml(activeGroup, opt.topicId ?? null)}
               <span class="group-stage-pill">${escapeHtml(groupKindLabel(opt.kind))}</span>
               <span class="group-status-pill sending">${tHtml("发送中…")}</span>
@@ -17219,7 +17987,7 @@ function renderGroupMessagesHtml(
                     return `<details class="group-msg-quote-ref"><summary>${crossThread}<span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</summary><div>${escapeHtml(qBody)}</div></details>`;
                   })()
                 : "";
-              const userMediaHtml = renderMessageMediaHtml(msg.media ?? []);
+              const userMediaHtml = renderMessageMediaHtml(msg.media ?? [], { groupLight: true });
               const userTextHtml = msg.content.trim()
                 ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>`
                 : !userMediaHtml
@@ -17298,7 +18066,7 @@ function renderGroupMessagesHtml(
               : "";
 
             const mediaItems = msg.media ?? [];
-            const mediaHtml = renderMessageMediaHtml(mediaItems);
+            const mediaHtml = renderMessageMediaHtml(mediaItems, { groupLight: true });
 
             const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
             const displayGroupContent = hasNoteActions
@@ -17323,12 +18091,20 @@ function renderGroupMessagesHtml(
                         ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
                         : "";
 
+            // Di HP hanya Muse (non-Dot) yang boleh sinkron ulang, dan hanya
+            // bila pengiriman belum terkonfirmasi / error: Gemini, Hark, Cue
+            // dan provider lain tetap sembunyi di mobile. Desktop seperti
+            // sebelumnya (semua non-Cue), Dot tetap butuh receipt+unconfirmed.
             const canSyncReply = Boolean(
               senderKey &&
                 !meta?.isExternal &&
                 !isRunning(msg) && msg.status !== "waiting_approval" &&
-                (isDot ? msg.task?.dotReceipt && unconfirmed
-                  : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
+                (isDot
+                  ? msg.task?.dotReceipt && unconfirmed
+                  : isMobilePlatform(state.platform)
+                    ? senderKey.providerId === "muse" &&
+                      (unconfirmed || msg.status === "error")
+                    : senderKey.providerId !== "cue")
             );
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
@@ -18311,6 +19087,9 @@ function render(): void {
     }
   }
   restoreScrollPosition();
+  if (monitorIsVisible()) {
+    lastRenderedMonitorSignature = monitorQuotaSignature(snapshot);
+  }
   lastRenderedModalKind = modal.kind;
   shouldAnimateModal = false;
   if (
@@ -18513,6 +19292,8 @@ function bindGroupMessageRegionEvents(
       void submitGroupApproval(msgId, decision);
     });
   });
+
+  bindGroupMediaPlayButtons(scopeRoot);
 
   scopeRoot.querySelectorAll<HTMLElement>("[data-media-preview-btn]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -20383,7 +21164,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       mobileGroupListOpen = false;
       if (gid === state.activeGroupId) {
+        // Membuka grup yang sudah aktif pun harus ke pesan terakhir,
+        // bukan berhenti di posisi baca lama.
+        forceChatScrollBottomKeys.add(`group:${gid}`);
         render();
+        restoreScrollPosition();
+        const msgs = document.querySelector<HTMLElement>(
+          `.group-messages[data-chat-scroll-key="group:${CSS.escape(gid)}"]`
+        );
+        if (msgs) scrollChatToBottomWithCorrection(msgs);
         return;
       }
       forceChatScrollBottomKeys.add(`group:${gid}`);
@@ -20483,6 +21272,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       void submitGroupApproval(msgId, decision);
     });
   });
+
+  bindGroupMediaPlayButtons(document);
 
   document.querySelectorAll<HTMLElement>("[data-media-preview-btn]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -20999,11 +21790,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   ) => {
     if (!files || files.length === 0) return;
     const maxSize = 50 * 1024 * 1024;
+    const isMobile = isMobilePlatform(state.platform);
+    // Di HP semua lampiran dibaca jadi base64 di memori WebView: total
+    // dibatasi 30 MB agar aplikasi tidak berat/hang, bukan 6 x 50 MB.
+    const maxTotalMobileBytes = 30 * 1024 * 1024;
+    const maxPreviewBytes = isMobile ? 2 * 1024 * 1024 : 12 * 1024 * 1024;
     const current = [...(store[key] ?? [])];
+    let totalBytes = current.reduce((sum, f) => sum + (f.size || 0), 0);
+    const formatMb = (bytes: number) =>
+      `${(bytes / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
     for (const file of Array.from(files)) {
       if (current.length >= 6) {
         onError(t("单次最多附加 6 个文件"));
         break;
+      }
+      if (isMobile && totalBytes + file.size > maxTotalMobileBytes) {
+        onError(
+          `Lampiran melebihi batas total 30 MB di HP. Total sekarang ${formatMb(totalBytes)}, berkas "${file.name}" (${formatMb(file.size)}) tidak ditambahkan. Hapus lampiran lain dulu atau pilih berkas yang lebih kecil.`
+        );
+        continue;
       }
       if (file.size > maxSize) {
         onError(
@@ -21032,6 +21837,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               textContent: text,
               extractedText: text,
             });
+            totalBytes += file.size;
             continue;
           }
         }
@@ -21043,8 +21849,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           size: file.size,
           isBinary: true,
           dataBase64: base64,
-          previewDataUrl: isImg && file.size <= 12 * 1024 * 1024 ? dataUrl : undefined,
+          // Preview hanya untuk gambar kecil: data URL besar menduplikasi
+          // base64 di memori dan di HTML tray/optimistic.
+          previewDataUrl: isImg && file.size <= maxPreviewBytes ? dataUrl : undefined,
         });
+        totalBytes += file.size;
       } catch {
         onError(t("读取文件「{0}」失败", file.name));
       }
@@ -21092,7 +21901,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           isBinary: item.isBinary,
           textContent: item.textContent,
           dataBase64: item.dataBase64,
-          previewDataUrl: item.previewDataUrl,
+          previewDataUrl:
+            item.size <= 12 * 1024 * 1024 ? item.previewDataUrl : undefined,
           localPath: item.localPath,
         });
       }
@@ -21857,16 +22667,11 @@ ${curDraft}` : raw;
           }
         })
         .catch(() => {});
-      invoke<ImChannelRuntimeStatus[]>("get_im_channel_statuses")
-        .then((list) => {
-          if (modal === openingModal && modal.kind === "settings") {
-            modal.imStatuses = list;
-            render();
-          }
-        })
-        .catch(() => {});
-      startImStatusPolling(openingModal);
     }
+    // Status saluran IM disegarkan berkala di HP maupun desktop; kartu
+    // saluran IM tampil di Pengaturan → Lanjutan pada kedua platform.
+    void refreshImChannelStatuses(openingModal);
+    startImStatusPolling(openingModal);
   };
 
   document.querySelector("#settings-btn")?.addEventListener("click", () => {
@@ -25480,18 +26285,34 @@ ${curDraft}` : raw;
     void closeCurrentModal();
   });
 
-  // Monitor item 3: ukur ping saat halaman tampil (bila basi >60 dtk),
-  // tombol untuk ukur ulang manual. Hasil ditulis ke DOM tanpa render
-  // ulang agar posisi scroll Monitor tidak meloncat.
+  // Monitor item 3: ping TIDAK lagi ditembak seketika saat klik tab
+  // (dulu render penuh + ping bersamaan = terasa hang). Otomatis hanya
+  // saat halaman tenang (idle/setTimeout) dan cooldown 5 menit sejak
+  // percobaan terakhir lewat; tombol manual selalu bisa. Hasil ditulis
+  // ke DOM tanpa render ulang agar scroll Monitor tidak meloncat.
   if (document.querySelector("#rp-ping-btn")) {
     document.querySelector("#rp-ping-btn")?.addEventListener("click", () => {
-      void measureMonitorPing();
+      void measureMonitorPing(true);
     });
-    const pingStale =
-      monitorPing.measuredAt === null || Date.now() - monitorPing.measuredAt > 60_000;
-    if (pingStale && monitorPing.status !== "measuring") {
-      void measureMonitorPing();
+    if (!monitorWasVisible) {
+      monitorWasVisible = true;
+      // Log ringan pembukaan Monitor: hitungan saja, tanpa isi akun.
+      const groupCount = Array.isArray(state.groupChats) ? state.groupChats.length : 0;
+      const messageCount = (state.groupChats ?? []).reduce(
+        (sum, g) => sum + (Array.isArray(g?.messages) ? g.messages.length : 0),
+        0
+      );
+      logClientDiagnostic(
+        "INFO",
+        "monitor",
+        `monitor_open platform=${state.platform} accounts=${
+          Array.isArray(state.accounts) ? state.accounts.length : 0
+        } groups=${groupCount} messages=${messageCount}`
+      );
+      scheduleMonitorPingIdle();
     }
+  } else {
+    monitorWasVisible = false;
   }
 
   // Dock item 5: toggle manual (tersimpan) + auto-hide saat scroll.
@@ -25621,6 +26442,13 @@ ${curDraft}` : raw;
           timezoneDraft: acc.timezone ?? "",
           cookieDraft: "",
           lightweightChat: Boolean(acc.lightweightChat),
+          notificationsDraft:
+            acc.notificationsEnabled === true
+              ? "on"
+              : acc.notificationsEnabled === false
+                ? "off"
+                : "inherit",
+          approvalModeDraft: acc.approvalMode ?? "inherit",
         });
       }
     });
@@ -28403,6 +29231,25 @@ ${curDraft}` : raw;
     });
 
   document
+    .querySelector<HTMLSelectElement>("#modal-account-notifications-select")
+    ?.addEventListener("change", (ev) => {
+      if (modal.kind !== "rename") return;
+      const value = (ev.target as HTMLSelectElement).value;
+      modal.notificationsDraft = value === "on" || value === "off" ? value : "inherit";
+    });
+
+  document
+    .querySelector<HTMLSelectElement>("#modal-account-approval-select")
+    ?.addEventListener("change", (ev) => {
+      if (modal.kind !== "rename") return;
+      const value = (ev.target as HTMLSelectElement).value;
+      modal.approvalModeDraft =
+        value === "manual" || value === "auto_safe" || value === "auto_all"
+          ? value
+          : "inherit";
+    });
+
+  document
     .querySelectorAll<HTMLInputElement>(
       "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input"
     )
@@ -28642,6 +29489,26 @@ ${curDraft}` : raw;
             proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
             proxyViaRelay,
           });
+        if (saved && currentModal.kind === "rename") {
+          const notificationsEnabled =
+            currentModal.notificationsDraft === "on"
+              ? true
+              : currentModal.notificationsDraft === "off"
+                ? false
+                : null;
+          const approvalMode = currentModal.approvalModeDraft ?? "inherit";
+          if (
+            notificationsEnabled !== (currentModal.account.notificationsEnabled ?? null) ||
+            approvalMode !== (currentModal.account.approvalMode ?? "inherit")
+          ) {
+            saved = await callCommand("set_account_preferences", {
+              providerId: currentModal.account.providerId,
+              uuid: currentModal.account.uuid,
+              notificationsEnabled,
+              approvalMode,
+            });
+          }
+        }
         if (
           saved &&
           currentModal.kind === "rename" &&
@@ -30138,6 +31005,10 @@ async function bootstrap(): Promise<void> {
       }
       forceChatScrollBottomKeys.add(`group:${target.groupId}`);
       await callCommand("select_group_chat", { groupId: target.groupId });
+      const targetMsgs = document.querySelector<HTMLElement>(
+        `.group-messages[data-chat-scroll-key="group:${CSS.escape(target.groupId)}"]`
+      );
+      if (targetMsgs) scrollChatToBottomWithCorrection(targetMsgs);
       return;
     }
     if ((target.kind === "direct" || target.kind === "alert") && target.providerId && target.accountUuid) {
@@ -30600,14 +31471,19 @@ async function bootstrap(): Promise<void> {
         // Saat mengetik: panel papan/opsi disembunyikan (CSS .composer-typing)
         // agar area pesan tetap terlihat di atas keyboard.
         document.documentElement.classList.add("composer-typing");
-        const msgs = document.querySelector<HTMLElement>(".group-messages");
-        const nearBottom =
-          !msgs || msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 260;
-        if (msgs && nearBottom) {
-          window.setTimeout(() => {
-            msgs.scrollTop = msgs.scrollHeight;
-          }, 360);
-        }
+        // Keyboard mengubah tinggi wadah bertahap: koreksi pin (ditambah
+        // ResizeObserver wadah) mengikuti sampai animasi selesai, bukan
+        // satu scrollTop tertunda. Membaca ke atas tidak diseret.
+        const pinIfPinned = () => {
+          const msgs = document.querySelector<HTMLElement>(
+            ".group-messages[data-chat-scroll-key]"
+          );
+          if (msgs && isChatPinnedToBottom(msgs)) {
+            scrollChatToBottomWithCorrection(msgs);
+          }
+        };
+        pinIfPinned();
+        window.setTimeout(pinIfPinned, 360);
       }
     });
     document.addEventListener("focusout", (ev) => {
@@ -30617,8 +31493,16 @@ async function bootstrap(): Promise<void> {
         window.setTimeout(() => {
           if (document.activeElement?.id !== "group-chat-input") {
             document.documentElement.classList.remove("composer-typing");
+            // Keyboard turun, wadah membesar lagi: pin koreksi sekali lagi
+            // sesudah layout menetap agar pesan terakhir tetap terlihat.
+            const msgs = document.querySelector<HTMLElement>(
+              ".group-messages[data-chat-scroll-key]"
+            );
+            if (msgs && isChatPinnedToBottom(msgs)) {
+              scrollChatToBottomWithCorrection(msgs);
+            }
           }
-        }, 120);
+        }, 180);
       }
     });
   }
@@ -30805,23 +31689,69 @@ function stopImStatusPolling(): void {
   }
 }
 
+// Ambil status saluran IM terbaru (HP dan desktop sama). Bila status
+// berubah, konfigurasi saluran di snapshot ikut disegarkan secara sempit
+// (hanya settings.imChannels) agar hasil deteksi otomatis Chat ID dan
+// perubahan whitelist dari backend langsung terlihat tanpa membuka ulang
+// Pengaturan; field snapshot lain tidak disentuh agar draf formulir aman.
+async function refreshImChannelStatuses(
+  targetModal: Extract<ModalMode, { kind: "settings" }>
+): Promise<void> {
+  let list: ImChannelRuntimeStatus[];
+  try {
+    list = await invoke<ImChannelRuntimeStatus[]>("get_im_channel_statuses");
+  } catch {
+    return;
+  }
+  if (modal !== targetModal || modal.kind !== "settings") return;
+  const statusChanged =
+    JSON.stringify(list) !== JSON.stringify(targetModal.imStatuses ?? []);
+  if (statusChanged) {
+    targetModal.imStatuses = list;
+  }
+  let channelsChanged = false;
+  if (statusChanged && !targetModal.imSaving && snapshot) {
+    try {
+      const fresh = await invoke<ManagerSnapshot>("get_manager_state");
+      if (modal === targetModal && modal.kind === "settings" && !targetModal.imSaving && snapshot) {
+        const freshChannels = fresh.settings.imChannels ?? [];
+        if (
+          JSON.stringify(freshChannels) !==
+          JSON.stringify(snapshot.settings.imChannels ?? [])
+        ) {
+          snapshot.settings.imChannels = freshChannels;
+          channelsChanged = true;
+          // Editor saluran yang sama masih membuka kolom Chat ID kosong:
+          // isi dengan hasil deteksi otomatis agar tidak tertimpa kosong.
+          const ed = targetModal.imEditing;
+          if (ed?.kind === "telegram" && ed.id && !(ed.telegramChatId ?? "").trim()) {
+            const found = freshChannels.find((c) => c.id === ed.id);
+            if (found?.telegramChatId?.trim()) {
+              ed.telegramChatId = found.telegramChatId;
+            }
+          }
+        }
+      }
+    } catch {
+      // Status tetap ditampilkan; konfigurasi menyusul pada perubahan berikutnya.
+    }
+  }
+  if ((statusChanged || channelsChanged) && modal === targetModal && modal.kind === "settings") {
+    render();
+  }
+}
+
 function startImStatusPolling(targetModal: Extract<ModalMode, { kind: "settings" }>): void {
   stopImStatusPolling();
   imStatusPollTimer = window.setInterval(() => {
-    if (modal !== targetModal || modal.kind !== "settings" || isMobilePlatform(snapshot?.platform ?? "")) {
+    if (modal !== targetModal || modal.kind !== "settings") {
       stopImStatusPolling();
       return;
     }
-    if (modal.tab !== "integrations") return;
-    void invoke<ImChannelRuntimeStatus[]>("get_im_channel_statuses")
-      .then((list) => {
-        if (modal !== targetModal || modal.kind !== "settings" || modal.tab !== "integrations") return;
-        if (JSON.stringify(list) !== JSON.stringify(targetModal.imStatuses ?? [])) {
-          targetModal.imStatuses = list;
-          render();
-        }
-      })
-      .catch(() => {});
+    // Kartu saluran IM ada di Pengaturan → Lanjutan (HP & desktop);
+    // modal.tab hanya penanda kartu awal, jadi periksa kartu yang terbuka.
+    if (modal.tab !== "integrations" && !settingsOpenCards.has("lanjutan")) return;
+    void refreshImChannelStatuses(targetModal);
   }, 2000);
 }
 
@@ -30944,6 +31874,72 @@ function renderImChannelsSettingsCard(
               Boolean(lastSender) &&
               !ch.allowAllSenders &&
               !ch.allowedSenders.includes(lastSender);
+            // Validasi tujuan yang bisa dipastikan frontend dari konfigurasi
+            // saat ini; error tujuan/cermin dari backend (bila disediakan)
+            // ditampilkan terpisah di bawah, tanpa mengarang bila kosong.
+            const telegramChatId = (ch.telegramChatId ?? "").trim();
+            const targetIssues: string[] = [];
+            if (ch.enabled) {
+              if (
+                ch.targetKind === "group" &&
+                (!ch.targetGroupId ||
+                  !state.groupChats.some((g) => g.id === ch.targetGroupId))
+              ) {
+                targetIssues.push(
+                  "Tujuan grup belum dipilih atau grupnya sudah tidak ada — buka Edit lalu pilih grup tujuan agar pesan dan cermin grup tahu harus ke mana."
+                );
+              }
+              if (
+                ch.targetKind === "direct" &&
+                (!ch.targetAccount ||
+                  !directOptions.some(
+                    (d) =>
+                      d.val ===
+                      `${ch.targetAccount!.providerId}::${ch.targetAccount!.uuid}`
+                  ))
+              ) {
+                targetIssues.push(
+                  "Tujuan akun belum dipilih atau akunnya sudah tidak ada — buka Edit lalu pilih akun tujuan."
+                );
+              }
+              if (ch.kind === "telegram" && !telegramChatId) {
+                targetIssues.push(
+                  ch.targetKind === "group"
+                    ? "Chat ID Telegram belum terdeteksi, jadi cermin grup belum punya tujuan. Biarkan kolom Chat ID kosong, lalu kirim pesan pertama dari grup Telegram tujuan agar Chat ID grup terdeteksi dan tersimpan otomatis."
+                    : "Chat ID Telegram belum terdeteksi. Biarkan kolom Chat ID kosong, lalu kirim pesan pertama ke bot agar Chat ID terdeteksi dan tersimpan otomatis."
+                );
+              } else if (
+                ch.kind === "telegram" &&
+                !/^-?\d+$/.test(telegramChatId) &&
+                !telegramChatId.startsWith("@")
+              ) {
+                targetIssues.push(
+                  "Chat ID Telegram tidak valid — harus berupa angka (negatif untuk grup, biasanya diawali -100) atau @username kanal."
+                );
+              }
+            }
+            const backendTargetError = [
+              st?.targetError,
+              st?.targetValidationError,
+              st?.destinationError,
+            ].find((v) => v?.trim());
+            const backendMirrorError = [st?.mirrorError, st?.lastMirrorError].find(
+              (v) => v?.trim()
+            );
+            const shownErrors = new Set<string>();
+            const errorLines: string[] = [];
+            const pushErrorLine = (label: string, msg?: string | null) => {
+              const clean = (msg ?? "").trim();
+              if (!clean || shownErrors.has(clean)) return;
+              shownErrors.add(clean);
+              errorLines.push(
+                `<div class="modal-hint error-hint" role="alert">${escapeHtml(label ? `${label}: ${clean}` : clean)}</div>`
+              );
+            };
+            for (const issue of targetIssues) pushErrorLine("Tujuan", issue);
+            pushErrorLine("Tujuan", backendTargetError);
+            pushErrorLine("Cermin grup", backendMirrorError);
+            pushErrorLine("", st?.lastError);
             return `
               <div class="im-channel-item">
                 <div class="im-channel-item-head">
@@ -30972,8 +31968,13 @@ function renderImChannelsSettingsCard(
                       ? `<button class="btn mini-test-btn" data-im-allow-id="${escapeHtml(ch.id)}" data-im-allow-sender="${escapeHtml(lastSender)}" type="button" ${saving ? "disabled" : ""}>${tHtml("加入白名单")}</button>`
                       : ""
                   }
+                  ${
+                    ch.kind === "telegram" && telegramChatId
+                      ? `<span>·</span><span>Chat ID Telegram: ${escapeHtml(telegramChatId)}</span>`
+                      : ""
+                  }
                 </div>
-                ${st?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(st.lastError)}</div>` : ""}
+                ${errorLines.join("")}
               </div>
             `;
           })
@@ -31019,6 +32020,24 @@ function renderImChannelsSettingsCard(
                     : `<option value="">${tHtml("未发现可用账号")}</option>`
                 }
               </select>`;
+
+        const editorTargetIssue =
+          ed.targetKind === "group"
+            ? !state.groupChats.length
+              ? "Belum ada grup di aplikasi ini — buat grup dulu, lalu pilih grup itu sebagai tujuan saluran."
+              : !ed.targetGroupId ||
+                  !state.groupChats.some((g) => g.id === ed.targetGroupId)
+                ? "Grup tujuan belum dipilih atau sudah tidak ada — pilih grup tujuan di atas."
+                : ""
+            : !directOptions.length
+              ? "Belum ada akun yang bisa jadi tujuan — tambahkan akun dulu, lalu pilih akun tujuan saluran ini."
+              : !ed.targetAccount ||
+                  !directOptions.some(
+                    (d) =>
+                      d.val === `${ed.targetAccount!.providerId}::${ed.targetAccount!.uuid}`
+                  )
+                ? "Akun tujuan belum dipilih atau sudah tidak ada — pilih akun tujuan di atas."
+                : "";
 
         const wxHtml = `
           <div class="bridge-actions-row">
@@ -31076,14 +32095,15 @@ function renderImChannelsSettingsCard(
               <input id="modal-im-telegram-token-input" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Token dari @BotFather" value="${escapeHtml(ed.telegramBotToken ?? "")}" ${saving ? "disabled" : ""} />
             </div>
             <div>
-              <label class="bridge-sub-label" for="modal-im-telegram-chat-id-input">Chat ID (boleh kosong)</label>
-              <input id="modal-im-telegram-chat-id-input" class="modal-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Kosongkan untuk deteksi otomatis" value="${escapeHtml(ed.telegramChatId ?? "")}" ${saving ? "disabled" : ""} />
+              <label class="bridge-sub-label" for="modal-im-telegram-chat-id-input">Chat ID grup/chat (boleh kosong)</label>
+              <input id="modal-im-telegram-chat-id-input" class="modal-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Kosongkan untuk deteksi otomatis dari pesan pertama" value="${escapeHtml(ed.telegramChatId ?? "")}" ${saving ? "disabled" : ""} />
             </div>
           </div>
           <div class="modal-hint">Cara membuat bot: buka @BotFather di Telegram, kirim /newbot, ikuti langkahnya, lalu tempel token bot yang diberikan ke kolom Token bot di atas.</div>
-          <div class="modal-hint">Chat ID boleh dikosongkan: setelah saluran disimpan dan diaktifkan, kirim pesan apa pun ke bot dari Telegram agar Chat ID terdeteksi otomatis.</div>
-          <div class="modal-hint">Untuk grup Telegram: tambahkan bot ke grup, lalu matikan privacy mode di @BotFather (/setprivacy lalu pilih Disable) agar bot bisa membaca pesan grup. Tanpa itu bot hanya menerima pesan yang menyebut namanya.</div>
-          <div class="modal-hint">Whitelist di bawah diisi ID pengguna Telegram (angka). Bila pesan pertama dari pengguna yang belum diizinkan masuk, bot akan membalas berisi ID pengguna tersebut; salin ID itu ke whitelist lalu simpan.</div>
+          <div class="modal-hint">Deteksi otomatis Chat ID grup: kosongkan kolom Chat ID, simpan dan aktifkan saluran ini, tambahkan bot ke grup Telegram tujuan, lalu kirim pesan di grup itu (sebut @username bot bila privacy mode masih aktif). Chat ID grup — angka negatif, biasanya diawali -100 — terdeteksi dan tersimpan otomatis dari pesan pertama itu, dan sesudahnya cermin grup berjalan ke grup tersebut. Pesan dari grup/chat lain sesudah itu diabaikan.</div>
+          <div class="modal-hint">Syarat deteksi: bila whitelist di bawah sudah terisi, pesan pertama harus datang dari pengirim yang sudah diizinkan. Bila whitelist masih kosong, pengirim pertama yang mengajarkan Chat ID — jadi lakukan deteksi sendiri segera setelah mengaktifkan, jangan sampai didahului orang lain.</div>
+          <div class="modal-hint">Untuk grup Telegram: matikan privacy mode di @BotFather (/setprivacy lalu pilih Disable) agar bot bisa membaca semua pesan grup. Tanpa itu bot hanya menerima pesan yang menyebut namanya.</div>
+          <div class="modal-hint">Whitelist otomatis: ID pengguna tidak perlu diketik manual. Pengirim yang belum diizinkan akan dibalas bot berisi ID-nya dan muncul sebagai “Pengirim terakhir” pada daftar saluran di atas — ketuk tombol Izinkan di sampingnya untuk memasukkan ID itu ke whitelist dan menyimpannya otomatis. Khusus DM pemilik: bila Chat ID sama dengan ID pengguna Telegram kamu, kamu otomatis diizinkan tanpa whitelist.</div>
         `;
 
         return `
@@ -31118,6 +32138,7 @@ function renderImChannelsSettingsCard(
                 ${targetSelectHtml}
               </div>
             </div>
+            ${editorTargetIssue ? `<div class="modal-hint error-hint" role="alert">Tujuan: ${escapeHtml(editorTargetIssue)}</div>` : ""}
             <label class="setting-row" for="modal-im-enabled-checkbox">
               <span class="setting-label">${tHtml("启用该外部消息通道")}</span>
               <input id="modal-im-enabled-checkbox" class="setting-checkbox" type="checkbox" ${ed.enabled ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -31181,14 +32202,7 @@ async function saveImChannelFromSettings(
       }
       window.setTimeout(() => {
         if (modal !== cur || modal.kind !== "settings") return;
-        void invoke<ImChannelRuntimeStatus[]>("get_im_channel_statuses")
-          .then((list) => {
-            if (modal === cur && modal.kind === "settings" && JSON.stringify(list) !== JSON.stringify(cur.imStatuses ?? [])) {
-              cur.imStatuses = list;
-              render();
-            }
-          })
-          .catch(() => {});
+        void refreshImChannelStatuses(cur);
       }, 500);
     }
   } catch (err) {
@@ -31486,6 +32500,44 @@ function bindImChannelEvents(): void {
       modal.error = "Isi token bot Telegram dari @BotFather dulu sebelum mengaktifkan saluran ini.";
       render();
       return;
+    }
+    if (
+      ed.kind === "telegram" &&
+      ed.telegramChatId.trim() &&
+      !/^-?\d+$/.test(ed.telegramChatId.trim()) &&
+      !ed.telegramChatId.trim().startsWith("@")
+    ) {
+      modal.error =
+        "Chat ID Telegram tidak valid — harus berupa angka (negatif untuk grup, biasanya diawali -100), @username kanal, atau dikosongkan untuk deteksi otomatis dari pesan pertama.";
+      render();
+      return;
+    }
+    if (ed.enabled && snapshot) {
+      const targetMissing =
+        ed.targetKind === "group"
+          ? !ed.targetGroupId ||
+            !snapshot.groupChats.some((g) => g.id === ed.targetGroupId)
+          : !ed.targetAccount ||
+            !(
+              snapshot.accounts.some(
+                (a) =>
+                  a.providerId === ed.targetAccount!.providerId &&
+                  a.uuid === ed.targetAccount!.uuid
+              ) ||
+              snapshot.externalAgents.some(
+                (x) =>
+                  (x.kind === "openai_api" ? "api" : "cli") ===
+                    ed.targetAccount!.providerId && x.id === ed.targetAccount!.uuid
+              )
+            );
+      if (targetMissing) {
+        modal.error =
+          ed.targetKind === "group"
+            ? "Pilih grup tujuan dulu sebelum mengaktifkan saluran ini — grup yang dipilih belum ada atau sudah terhapus."
+            : "Pilih akun tujuan dulu sebelum mengaktifkan saluran ini — akun yang dipilih belum ada atau sudah terhapus.";
+        render();
+        return;
+      }
     }
     if (ed.enabled && ed.kind === "wechat_ilink" && !ed.wechatBotToken.trim()) {
       modal.error = t("请先扫描微信二维码完成绑定");

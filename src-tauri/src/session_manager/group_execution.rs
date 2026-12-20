@@ -158,7 +158,7 @@ impl SessionManager {
         .await;
       if should_attach_uploads {
         self
-          .load_user_turn_attachments(group_id, user_msg_id, member_key)
+          .load_user_turn_attachments(app, group_id, user_msg_id, msg_id, member_key)
           .await
       } else {
         TurnAttachments::default()
@@ -169,9 +169,10 @@ impl SessionManager {
       .iter()
       .map(|(att, _)| att.clone())
       .collect();
-    // Penanda jujur yang ditempel ke pesan hasil: kegagalan muat,
-    // berkas owner yang ditahan, dan penyedia yang tidak menerima
-    // berkas sebagai lampiran (Dot/Cue/Xiaodou hanya menerima teks).
+    // Penanda jujur sebagai catatan sistem terpisah, bukan ditempel
+    // ke balasan anggota (agar tidak ikut cermin Telegram):
+    // kegagalan muat/batas, berkas owner yang ditahan, dan penyedia
+    // yang tidak menerima berkas (Dot/Cue/Xiaodou hanya teks).
     let mut attachment_notices: Vec<String> = Vec::new();
     if let Some(notice) =
       Self::attachment_notice(&turn_atts.failures, &turn_atts.blocked_owner)
@@ -200,6 +201,9 @@ impl SessionManager {
           .join(", ")
       ));
     }
+    self
+      .append_group_attachment_system_note(app, group_id, user_msg_id, &attachment_notices)
+      .await;
     let doc_block_opt = if !user_uploads.is_empty() {
       crate::doc_extract::format_extracted_documents_block(&user_uploads)
     } else {
@@ -411,7 +415,15 @@ impl SessionManager {
     let mut dot_complete = true;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
       Box::pin(self.store_group_submission(
-        group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
+        group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()), None,
+      ))
+    };
+    // Checkpoint Muse membawa receipt {session_id, node_id} +
+    // submitted_prompt persisten sebelum kirim, untuk sinkron
+    // balasan timeout tanpa kirim ulang.
+    let muse_checkpoint = |receipt: Option<crate::protocol_muse::MuseReceipt>| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+      Box::pin(self.store_group_submission(
+        group_id, msg_id, None, true, Some(prompt.as_str()), receipt,
       ))
     };
     let initial_outcome = if member_key.provider_id.is_hark() {
@@ -492,7 +504,7 @@ impl SessionManager {
         prompt.clone()
       };
       let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
+        Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None, None))
       };
       let result = crate::protocol_dot::send_and_stream_reply_with_meta_attachments(
         &dot_profile_dir,
@@ -539,7 +551,7 @@ impl SessionManager {
           &prompt,
           &user_uploads,
           Some(prog_tx.clone()),
-          Some(&checkpoint),
+          Some(&muse_checkpoint),
         )
         .await
     };
@@ -548,7 +560,8 @@ impl SessionManager {
       proxy_url.as_ref(),
       &cookie_header,
       bound_thread_url.as_deref(),
-      &self.auto_approve,
+      self,
+      &member_key,
       true,
       initial_outcome,
       Some(prog_tx),
@@ -607,8 +620,10 @@ impl SessionManager {
             }
           }
         }
+        // Teks + placeholder media dulu (tanpa unduh), Done, baru unduh
+        // media di latar belakang untuk anggota lain.
         let (clean_text, cached_media) = self
-          .process_reply_text_and_media(
+          .prepare_reply_text_and_media(
             reply.text,
             reply.media,
             &member_key.provider_id,
@@ -616,6 +631,7 @@ impl SessionManager {
             &cookie_header,
           )
           .await;
+        let media_job = cached_media.clone();
         if !cached_media.is_empty() {
           self
             .update_group_message_media(app, group_id, msg_id, cached_media)
@@ -628,11 +644,8 @@ impl SessionManager {
             .mark_shared_files_opened(app, group_id, member_key, &turn_atts.shared_file_ids)
             .await;
         }
-        let clean_text = if attachment_notices.is_empty() {
-          clean_text
-        } else {
-          format!("{}\n\n{}", attachment_notices.join("\n"), clean_text)
-        };
+        // Peringatan lampiran sudah dicatat sebagai catatan sistem
+        // terpisah; teks balasan anggota tetap bersih.
         let updated_done = self
           .update_group_message_state(
             app,
@@ -647,6 +660,15 @@ impl SessionManager {
         if !updated_done {
           return Some(None);
         }
+        self.spawn_group_media_background_cache(
+          app,
+          group_id,
+          msg_id,
+          member_key.provider_id.clone(),
+          proxy_url.clone(),
+          cookie_header.clone(),
+          media_job,
+        );
         // Hentikan selama giliran berjalan: jangan spawn watcher
         // follow-up baru sesudahnya.
         let stopped_during_turn =
@@ -705,7 +727,7 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
         if member_key.provider_id.is_dot() {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, false, None, None).await;
         }
         self.invalidate_windows_protocol_cookie_cache(&base_key);
         eprintln!(
@@ -769,7 +791,7 @@ impl SessionManager {
           "group",
           &format!("member {} FallbackWebView: {reason}", member_key.provider_id.as_str()),
         );
-        let (mut submission_unconfirmed, dot_receipt_has_id) = {
+        let (mut submission_unconfirmed, dot_receipt_has_id, muse_receipt_session) = {
           let locked = self.inner.lock().await;
           locked.store.group_chats.iter().find(|group| group.id == group_id)
             .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
@@ -777,9 +799,27 @@ impl SessionManager {
             .map(|task| (
               task.submission_unconfirmed,
               task.dot_receipt.as_ref().is_some_and(|r| r.sent_msg_id.is_some()),
+              task.muse_receipt.as_ref().map(|r| r.session_id.clone()),
             ))
-            .unwrap_or((false, false))
+            .unwrap_or((false, false, None))
         };
+        // Binding thread Muse disimpan juga saat FallbackWebView
+        // (bukan hanya Ok/NeedsApproval) agar sesi asal tetap bisa
+        // ditemukan untuk sinkron balasan.
+        if member_key.provider_id.is_muse() {
+          if let Some(session_id) = muse_receipt_session.as_deref()
+            .map(str::trim).filter(|sid| !sid.is_empty())
+          {
+            self
+              .save_group_thread_url_binding(
+                app,
+                group_id,
+                member_key,
+                crate::protocol_muse::format_muse_session_thread_url(session_id),
+              )
+              .await;
+          }
+        }
         let definite_dot_unsubmitted = member_key.provider_id.is_dot()
           && !dot_receipt_has_id
           && (reason.contains("HTTP 4")
@@ -788,7 +828,7 @@ impl SessionManager {
             || reason.contains("未能定位")
             || reason.contains("流式订阅失败"));
         if definite_dot_unsubmitted {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, false, None, None).await;
           submission_unconfirmed = false;
         }
         if submission_unconfirmed
@@ -810,6 +850,15 @@ impl SessionManager {
               true,
             )
             .await;
+          // Timeout/tidak terkonfirmasi Muse: poller latar menyinkronkan
+          // dari sesi asal (tanpa kirim ulang) sampai Done/Hentikan.
+          if submission_unconfirmed && member_key.provider_id.is_muse() {
+            self.spawn_muse_unconfirmed_recovery_poller(
+              app.clone(),
+              group_id.to_string(),
+              msg_id.to_string(),
+            );
+          }
           return Some(None);
         }
         self
@@ -1414,12 +1463,21 @@ impl SessionManager {
       .await;
     let turn_atts = if should_attach_uploads {
       self
-        .load_user_turn_attachments(group_id, user_msg_id, member_key)
+        .load_user_turn_attachments(app, group_id, user_msg_id, msg_id, member_key)
         .await
     } else {
       TurnAttachments::default()
     };
     let user_uploads_with_paths = &turn_atts.uploads;
+    // Peringatan batas/kegagalan lampiran: catatan sistem terpisah,
+    // bukan balasan anggota dan tidak ikut cermin Telegram.
+    if let Some(notice) =
+      Self::attachment_notice(&turn_atts.failures, &turn_atts.blocked_owner)
+    {
+      self
+        .append_group_attachment_system_note(app, group_id, user_msg_id, &[notice])
+        .await;
+    }
 
     if !self
       .update_group_message_state(
@@ -1636,8 +1694,9 @@ impl SessionManager {
       Ok(final_text) => {
         let dummy_pid = ProviderId::parse("api").unwrap_or_else(ProviderId::muse);
         let (clean_text, ext_media) = self
-          .process_reply_text_and_media(final_text, Vec::new(), &dummy_pid, None, "")
+          .prepare_reply_text_and_media(final_text, Vec::new(), &dummy_pid, None, "")
           .await;
+        let media_job = ext_media.clone();
         if !ext_media.is_empty() {
           self
             .update_group_message_media(app, group_id, msg_id, ext_media)
@@ -1649,11 +1708,8 @@ impl SessionManager {
             .mark_shared_files_opened(app, group_id, member_key, &turn_atts.shared_file_ids)
             .await;
         }
-        let clean_text =
-          match Self::attachment_notice(&turn_atts.failures, &turn_atts.blocked_owner) {
-            Some(notice) => format!("{notice}\n\n{clean_text}"),
-            None => clean_text,
-          };
+        // Peringatan lampiran sudah dicatat sebagai catatan sistem
+        // terpisah; teks balasan anggota tetap bersih.
         let updated_done = self
           .update_group_message_state(
             app,
@@ -1666,6 +1722,15 @@ impl SessionManager {
           )
           .await;
         if updated_done {
+          self.spawn_group_media_background_cache(
+            app,
+            group_id,
+            msg_id,
+            dummy_pid.clone(),
+            None,
+            String::new(),
+            media_job,
+          );
           Some(clean_text)
         } else {
           None
@@ -2046,7 +2111,8 @@ impl SessionManager {
       };
 
       let mut effective_prompt_text = prompt_text;
-      // Penanda kegagalan lampiran WebView, ditempel ke pesan hasil.
+      // Penanda kegagalan lampiran WebView sebagai catatan sistem
+      // terpisah, bukan ditempel ke balasan anggota/cermin Telegram.
       let mut attachment_notices: Vec<String> = Vec::new();
       let mut webview_shared_ids: Vec<String> = Vec::new();
       if let Some(att) = attachment {
@@ -2086,7 +2152,7 @@ impl SessionManager {
         .await
       {
         let turn_atts = self
-          .load_user_turn_attachments(group_id, user_msg_id, member_key)
+          .load_user_turn_attachments(app, group_id, user_msg_id, msg_id, member_key)
           .await;
         if let Some(notice) =
           Self::attachment_notice(&turn_atts.failures, &turn_atts.blocked_owner)
@@ -2110,9 +2176,12 @@ impl SessionManager {
           }
         }
       }
+      self
+        .append_group_attachment_system_note(app, group_id, user_msg_id, &attachment_notices)
+        .await;
 
       if let Err(error) = self.store_group_submission(
-        group_id, msg_id, None, true, Some(&effective_prompt_text),
+        group_id, msg_id, None, true, Some(&effective_prompt_text), None,
       ).await {
         self.update_group_message_state(
           app, group_id, msg_id, GroupReplyStatus::Error, None, Some(Some(error)), true,
@@ -2147,7 +2216,7 @@ impl SessionManager {
       if let Some(send_res) = send_res_opt.filter(|result| result.get("ok").and_then(|v| v.as_bool()) != Some(true)) {
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
         if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, false, None, None).await;
         }
         let err_msg = send_res
           .get("error")
@@ -2340,7 +2409,7 @@ impl SessionManager {
               .await
               .unwrap_or_default();
             let (clean_text, cached_media) = self
-              .process_reply_text_and_media(
+              .prepare_reply_text_and_media(
                 final_text,
                 collected_media,
                 &base_key.provider_id,
@@ -2348,6 +2417,7 @@ impl SessionManager {
                 &cookie_header,
               )
               .await;
+            let media_job = cached_media.clone();
             if !cached_media.is_empty() {
               self
                 .update_group_message_media(app, group_id, msg_id, cached_media)
@@ -2358,11 +2428,8 @@ impl SessionManager {
                 .mark_shared_files_opened(app, group_id, member_key, &webview_shared_ids)
                 .await;
             }
-            let clean_text = if attachment_notices.is_empty() {
-              clean_text
-            } else {
-              format!("{}\n\n{}", attachment_notices.join("\n"), clean_text)
-            };
+            // Peringatan lampiran sudah dicatat sebagai catatan
+            // sistem terpisah; teks balasan anggota tetap bersih.
             let updated_done = self
               .update_group_message_state(
                 app,
@@ -2377,6 +2444,15 @@ impl SessionManager {
             if !updated_done {
               return None;
             }
+            self.spawn_group_media_background_cache(
+              app,
+              group_id,
+              msg_id,
+              base_key.provider_id.clone(),
+              proxy_url.clone(),
+              cookie_header.clone(),
+              media_job,
+            );
             let final_text = clean_text;
             self
               .persist_group_thread_binding(
@@ -3057,9 +3133,9 @@ impl SessionManager {
     let is_hark = member_key.provider_id.is_hark();
     if completed.is_empty() {
       let instruction = if is_hark {
-        "Beri solusi awal yang jelas dan lengkap untuk pertanyaan saat ini beserta dasar utamanya, tulis utuh tanpa dipotong."
+        "Beri solusi awal yang jelas untuk pertanyaan saat ini beserta dasar utamanya."
       } else {
-        "Beri solusi awal yang jelas dan lengkap untuk pertanyaan saat ini beserta dasar utamanya."
+        "Beri solusi awal yang jelas untuk pertanyaan saat ini beserta dasar utamanya."
       };
       return (instruction.to_string(), None, None);
     }
@@ -3081,8 +3157,8 @@ impl SessionManager {
       .join("\n\n");
     let is_final = stage_label == Some("综合定稿");
     let format_with_body = |body: &str| match (is_hark, is_final) {
-      (true, true) => format!("Gabungkan rencana dan saran perbaikan berikut menjadi kesimpulan akhir yang siap dijalankan, tulis utuh:\n{body}"),
-      (true, false) => format!("Berikut poin rencana yang perlu disempurnakan; tunjukkan celah, risiko batas, kekurangan, dan saran perbaikan konkret, tulis utuh:\n{body}"),
+      (true, true) => format!("Gabungkan rencana dan saran perbaikan berikut menjadi kesimpulan akhir yang siap dijalankan:\n{body}"),
+      (true, false) => format!("Berikut poin rencana yang perlu disempurnakan; tunjukkan celah, risiko batas, kekurangan, dan saran perbaikan konkret:\n{body}"),
       (false, true) => format!("Gabungkan draf dan masukan tinjauan berikut menjadi kesimpulan akhir yang siap dijalankan:\n{body}"),
       (false, false) => format!("Periksa celah, risiko batas, dan kekurangan draf berikut, beri saran perbaikan konkret:\n{body}"),
     };
@@ -3094,10 +3170,10 @@ impl SessionManager {
 
     let filename = format!("review-stage-{}.md", completed.len());
     let attachment_note = match (is_hark, is_final) {
-      (true, true) => format!("Baca utuh dokumen `{filename}` (rencana awal dan saran perbaikan), susun kesimpulan akhir siap jalan, tulis utuh."),
-      (true, false) => format!("Baca utuh dokumen `{filename}`, tunjukkan celah, risiko, kekurangan, dan saran perbaikan, tulis utuh."),
-      (false, true) => format!("Baca utuh lampiran `{filename}` (draf dan tinjauan), susun kesimpulan akhir siap jalan."),
-      (false, false) => format!("Baca utuh rencana awal di lampiran `{filename}`, periksa celah/risiko/kekurangan dan beri saran perbaikan."),
+      (true, true) => format!("Baca dokumen `{filename}` (rencana awal dan saran perbaikan), susun kesimpulan akhir siap jalan."),
+      (true, false) => format!("Baca dokumen `{filename}`, tunjukkan celah, risiko, kekurangan, dan saran perbaikan."),
+      (false, true) => format!("Baca lampiran `{filename}` (draf dan tinjauan), susun kesimpulan akhir siap jalan."),
+      (false, false) => format!("Baca rencana awal di lampiran `{filename}`, periksa celah/risiko/kekurangan dan beri saran perbaikan."),
     };
     let mut fallback_body: String = full_prev_summary.chars().take(REVIEW_FALLBACK_CHAR_LIMIT).collect();
     if char_count > REVIEW_FALLBACK_CHAR_LIMIT {

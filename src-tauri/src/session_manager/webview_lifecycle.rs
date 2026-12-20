@@ -110,9 +110,8 @@ impl SessionManager {
     let key = AccountKey { provider_id, uuid };
     let label_opt = {
       let locked = self.inner.lock().await;
-      let auto_approve = locked.store.settings.auto_approve;
       locked.warm_pool.get(&key).map(|e| {
-        Self::resume_warm_entry_if_needed(app, e, auto_approve);
+        Self::resume_warm_entry_if_needed(app, e, &locked);
         e.webview_label.clone()
       })
     };
@@ -564,7 +563,6 @@ impl SessionManager {
           locked.prewarm_failed.clear();
         }
         let active_key = locked.active_slot.as_ref().map(|s| s.account_key.clone());
-        let auto_approve = locked.store.settings.auto_approve;
         locked
           .warm_pool
           .iter()
@@ -574,7 +572,7 @@ impl SessionManager {
           })
           .map(|(k, v)| {
             if force {
-              Self::resume_warm_entry_if_needed(app, v, auto_approve);
+              Self::resume_warm_entry_if_needed(app, v, &locked);
             }
             (k.clone(), v.webview_label.clone(), v.view_instance_id)
           })
@@ -1641,17 +1639,11 @@ impl SessionManager {
     .focused(false)
     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
     .initialization_script(&format!(
-      "window.__maamAutoApprove = {}; window.__maamProtoCapture = {};",
-      if self.auto_approve.load(Ordering::SeqCst) {
-        "true"
-      } else {
-        "false"
-      },
-      if proto_capture_active {
-        "true"
-      } else {
-        "false"
-      }
+      "window.__maamAutoApprove = {}; window.__maamAutoApproveAll = {}; window.__maamProtoCapture = {};",
+      self.effective_approval_mode_for_key(&key_for_load).is_auto(),
+      self.effective_approval_mode_for_key(&key_for_load)
+        == EffectiveApprovalMode::AutoAll,
+      proto_capture_active
     ))
     .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
       "__MAAM_AUTO_APPROVE_WATCHER__",
@@ -1849,6 +1841,7 @@ impl SessionManager {
       let app_popup_load = app_for_popup.clone();
       let mgr_popup_nav = Arc::clone(&mgr_for_popup);
       let mgr_popup_load = Arc::clone(&mgr_for_popup);
+      let key_popup_load = key_for_popup.clone();
       let spec_popup_nav = spec_for_popup.clone();
       let key_popup_nav = key_for_popup.clone();
 
@@ -1859,13 +1852,11 @@ impl SessionManager {
       let popup_pending_dl = Arc::clone(&pending_for_popup_dl);
       let popup_tz_js = popup_timezone_js.clone();
 
+      let popup_mode = mgr_for_popup.effective_approval_mode_for_key(&key_for_popup);
       let popup_auto_approve_js = format!(
-        "window.__maamAutoApprove = {};",
-        if mgr_for_popup.auto_approve.load(Ordering::SeqCst) {
-          "true"
-        } else {
-          "false"
-        }
+        "window.__maamAutoApprove = {}; window.__maamAutoApproveAll = {};",
+        popup_mode.is_auto(),
+        popup_mode == EffectiveApprovalMode::AutoAll
       );
       let popup_builder = tauri::WebviewWindowBuilder::new(
         &app_for_popup,
@@ -1911,15 +1902,8 @@ impl SessionManager {
       .on_page_load(move |_pw, payload| {
         if let tauri::webview::PageLoadEvent::Finished = payload.event() {
           if let Some(win) = app_popup_load.get_webview_window(&popup_label_for_load) {
-            let sync_js = format!(
-              "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
-              if mgr_popup_load.auto_approve.load(Ordering::SeqCst) {
-                "true"
-              } else {
-                "false"
-              }
-            );
-            let _ = win.eval(&sync_js);
+            let mode = mgr_popup_load.effective_approval_mode_for_key(&key_popup_load);
+            let _ = win.eval(&auto_approve_sync_js(mode));
           }
         }
       })
@@ -2034,15 +2018,8 @@ impl SessionManager {
           load_gen_for_load.fetch_add(1, Ordering::SeqCst);
         }
         tauri::webview::PageLoadEvent::Finished => {
-          let sync_auto_js = format!(
-            "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
-            if mgr_for_load.auto_approve.load(Ordering::SeqCst) {
-              "true"
-            } else {
-              "false"
-            }
-          );
-          let _ = wv.eval(&sync_auto_js);
+          let mode = mgr_for_load.effective_approval_mode_for_key(&key_for_load);
+          let _ = wv.eval(&auto_approve_sync_js(mode));
           if !handle_page_load {
             return;
           }
@@ -3264,10 +3241,14 @@ impl SessionManager {
   }
 
   #[cfg(mobile)]
-  pub(super) fn build_mobile_session_init_script(timezone: Option<&str>, auto_approve: bool) -> Option<String> {
-    let flag = if auto_approve { "true" } else { "false" };
+  pub(super) fn build_mobile_session_init_script(
+    timezone: Option<&str>,
+    mode: EffectiveApprovalMode,
+  ) -> Option<String> {
+    let flag = mode.is_auto();
+    let flag_all = mode == EffectiveApprovalMode::AutoAll;
     let approve_js = format!(
-      "(() => {{\n  if (window !== window.top) return;\n  window.__maamAutoApprove = {flag};\n{WEBVIEW_AUTO_APPROVE_WATCHER_JS}\n  if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {{\n    window.__maamScanAutoApprove();\n  }}\n}})();"
+      "(() => {{\n  if (window !== window.top) return;\n  window.__maamAutoApprove = {flag}; window.__maamAutoApproveAll = {flag_all};\n{WEBVIEW_AUTO_APPROVE_WATCHER_JS}\n  if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {{\n    window.__maamScanAutoApprove();\n  }}\n}})();"
     );
     match timezone.map(platform::build_timezone_override_init_js) {
       Some(tz_js) if !tz_js.trim().is_empty() => Some(format!("{tz_js}\n{approve_js}")),
@@ -3390,7 +3371,7 @@ impl SessionManager {
 
     let timezone_init_script = Self::build_mobile_session_init_script(
       account.timezone.as_deref(),
-      self.auto_approve.load(Ordering::SeqCst),
+      self.effective_approval_mode_for_parts(&account.provider_id, &account.uuid),
     );
     let proxy_active = resolved_mobile_proxy.is_some();
     let payload = crate::platform::mobile::OpenMobileAccountPayload {

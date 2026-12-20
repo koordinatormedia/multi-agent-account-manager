@@ -23,9 +23,47 @@
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
+      notifications_enabled: None,
+      approval_mode: Default::default(),
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
     }
+  }
+
+  #[test]
+  fn group_brevity_rule_inserted_once_and_review_stage_softened() {
+    let (system, user, full, _, _) = SessionManager::with_group_brevity_rule(
+      String::new(),
+      "Pertanyaan".to_string(),
+      "Pertanyaan".to_string(),
+      7,
+      Vec::new(),
+    );
+    assert_eq!(system.matches(SessionManager::GROUP_BREVITY_RULE).count(), 1);
+    assert_eq!(full.matches(SessionManager::GROUP_BREVITY_RULE).count(), 1);
+    assert_eq!(user, "Pertanyaan");
+    assert!(SessionManager::GROUP_BREVITY_RULE.contains("singkat, padat, dan jelas"));
+    assert!(SessionManager::GROUP_BREVITY_RULE.contains("penjelasan lebih/detail"));
+    assert!(SessionManager::GROUP_BREVITY_RULE.contains("dokumen/kode/berkas"));
+    assert!(SessionManager::GROUP_BREVITY_RULE.contains("dispatch @Nama: tugas"));
+
+    // Sudah ada aturan: tidak diduplikasi.
+    let (_, _, full2, _, _) =
+      SessionManager::with_group_brevity_rule(system, user, full, 7, Vec::new());
+    assert_eq!(full2.matches(SessionManager::GROUP_BREVITY_RULE).count(), 1);
+
+    let muse_key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "muse-1".to_string(),
+    };
+    let (draft, _, _) =
+      SessionManager::build_group_review_stage(&muse_key, Some("方案初稿"), &[]);
+    assert!(!draft.contains("lengkap"));
+    assert!(!draft.contains("utuh"));
+    let completed = vec![("Muse1".to_string(), "Draf isi".to_string())];
+    let (review, _, _) =
+      SessionManager::build_group_review_stage(&muse_key, Some("交叉评审"), &completed);
+    assert!(!review.contains("tulis utuh"));
   }
 
   #[tokio::test]
@@ -546,7 +584,7 @@
       .await
       .unwrap();
     assert_eq!(fp1, fp2);
-    assert_eq!(p2, "继续确认");
+    assert_eq!(p2, format!("{}\n\n继续确认", SessionManager::GROUP_BREVITY_RULE));
 
     let (_, _, p3, _, _) = mgr
       .build_turn_prompt_for_member(&group_id, &k2, 22, "msg-a-2", "msg-u-1", "重连后继续", None, 0)
@@ -1894,7 +1932,7 @@
     ] {
       let req = make_req(summary, Some("tool_consent | upload_file"), false);
       assert_eq!(
-        pick_protocol_auto_approve_decision(&ProviderId::muse(), &req).as_deref(),
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &req, EffectiveApprovalMode::AutoSafe).as_deref(),
         Some("allow_once"),
         "expected safe multilingual approval to pass: {summary}"
       );
@@ -1909,7 +1947,7 @@
     ] {
       let req = make_req(summary, hint, sec);
       assert_eq!(
-        pick_protocol_auto_approve_decision(&ProviderId::muse(), &req),
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &req, EffectiveApprovalMode::AutoSafe),
         None,
         "expected dangerous approval to be blocked: {summary}"
       );
@@ -1929,7 +1967,7 @@
       },
     ];
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &ext_req).as_deref(),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &ext_req, EffectiveApprovalMode::AutoSafe).as_deref(),
       Some("approve_once")
     );
 
@@ -1952,8 +1990,89 @@
       },
     ];
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &perm_req).as_deref(),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &perm_req, EffectiveApprovalMode::AutoSafe).as_deref(),
       Some("allow_always")
+    );
+  }
+
+  #[test]
+  fn account_approval_modes_resolve_and_gate_danger() {
+    // Default data lama: ikuti umum; umum mati = manual.
+    assert_eq!(
+      AccountApprovalMode::Inherit.effective(false),
+      EffectiveApprovalMode::Manual
+    );
+    assert_eq!(
+      AccountApprovalMode::Inherit.effective(true),
+      EffectiveApprovalMode::AutoSafe
+    );
+    // Pilihan eksplisit mengalahkan umum dua arah.
+    assert_eq!(
+      AccountApprovalMode::Manual.effective(true),
+      EffectiveApprovalMode::Manual
+    );
+    assert_eq!(
+      AccountApprovalMode::AutoSafe.effective(false),
+      EffectiveApprovalMode::AutoSafe
+    );
+    assert_eq!(
+      AccountApprovalMode::AutoAll.effective(false),
+      EffectiveApprovalMode::AutoAll
+    );
+
+    let danger = DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: "ap-danger".to_string(),
+      conversation_id: None,
+      dispatch_id: None,
+      display_hint: None,
+      message_revision: None,
+      allow_always_scope: None,
+      input_mode: None,
+      input_placeholder: None,
+      summary: "Delete this file permanently".to_string(),
+      options: vec![
+        DirectApprovalOption {
+          label: "Allow".to_string(),
+          decision: "allow_once".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "Deny".to_string(),
+          decision: "deny".to_string(),
+          destructive: true,
+        },
+      ],
+    };
+    assert_eq!(
+      pick_protocol_auto_approve_decision(
+        &ProviderId::muse(),
+        &danger,
+        EffectiveApprovalMode::AutoSafe
+      ),
+      None
+    );
+    assert_eq!(
+      pick_protocol_auto_approve_decision(
+        &ProviderId::muse(),
+        &danger,
+        EffectiveApprovalMode::AutoAll
+      )
+      .as_deref(),
+      Some("allow_once")
+    );
+
+    // Keputusan berisi secret tetap manual walau otomatis semua.
+    let mut secret = danger.clone();
+    secret.summary = "Use saved credential".to_string();
+    secret.options[0].decision = r#"{"approved":true,"secretId":"sec_1"}"#.to_string();
+    assert_eq!(
+      pick_protocol_auto_approve_decision(
+        &ProviderId::muse(),
+        &secret,
+        EffectiveApprovalMode::AutoAll
+      ),
+      None
     );
   }
 
@@ -2291,7 +2410,7 @@
       .build_turn_prompt_for_member(&group_id, &k_hark, 1, "a2-hark", "u2-ask", "@Hark1 继续", None, 0)
       .await
       .unwrap();
-    assert_eq!(p_seen, "继续");
+    assert_eq!(p_seen, format!("{}\n\n继续", SessionManager::GROUP_BREVITY_RULE));
 
     mgr
       .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(false), None, None)
@@ -2305,7 +2424,7 @@
       .build_turn_prompt_for_member(&group_id, &k_hark, 1, "a2-hark", "u2-ask", "@Hark1 Muse1 说的合理吗", None, 0)
       .await
       .unwrap();
-    assert_eq!(p_closed, "Muse1 说的合理吗");
+    assert_eq!(p_closed, format!("{}\n\nMuse1 说的合理吗", SessionManager::GROUP_BREVITY_RULE));
 
     {
       let mut locked = mgr.inner.lock().await;
@@ -2654,7 +2773,7 @@
       ],
     };
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::hark(), &req_neg).as_deref(),
+      pick_protocol_auto_approve_decision(&ProviderId::hark(), &req_neg, EffectiveApprovalMode::AutoSafe).as_deref(),
       Some("允许")
     );
   }
@@ -2676,6 +2795,113 @@
     let preview = cached[0].text_preview.as_deref().unwrap_or("");
     assert_eq!(preview.chars().count(), 1500);
     let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  #[test]
+  fn shared_file_mentioned_in_requires_name_in_current_thread() {
+    // Nama penuh dan nama tanpa ekstensi disebut.
+    assert!(SessionManager::shared_file_mentioned_in(
+      "laporan-akhir.pdf",
+      &["tolong periksa laporan-akhir.pdf ini"]
+    ));
+    assert!(SessionManager::shared_file_mentioned_in(
+      "laporan_akhir.pdf",
+      &["tolong periksa laporan akhir yang kemarin"]
+    ));
+    assert!(SessionManager::shared_file_mentioned_in(
+      "Foto Produk.png",
+      &["bandingkan dengan foto produk"]
+    ));
+    // Tidak disebut: berkas lama tidak ikut lampiran otomatis.
+    assert!(!SessionManager::shared_file_mentioned_in(
+      "laporan-akhir.pdf",
+      &["tolong buatkan ringkasan rapat hari ini"]
+    ));
+    // Potongan kata lain bukan penyebutan.
+    assert!(!SessionManager::shared_file_mentioned_in(
+      "data.pdf",
+      &["cek database pelanggan"]
+    ));
+    // Nama tanpa ekstensi terlalu pendek/generik tidak cukup.
+    assert!(!SessionManager::shared_file_mentioned_in(
+      "a.pdf",
+      &["pilih a saja"]
+    ));
+  }
+
+  #[test]
+  fn mentioned_shared_files_only_latest_mentioned_version() {
+    let shared = vec![
+      GroupSharedFile {
+        id: "old-v1".to_string(),
+        name: "laporan.pdf".to_string(),
+        version: 1,
+        created_at_ms: 1,
+        ..Default::default()
+      },
+      GroupSharedFile {
+        id: "old-v2".to_string(),
+        name: "laporan.pdf".to_string(),
+        version: 2,
+        created_at_ms: 2,
+        ..Default::default()
+      },
+      GroupSharedFile {
+        id: "unmentioned".to_string(),
+        name: "arsip-lama.zip".to_string(),
+        version: 1,
+        created_at_ms: 3,
+        ..Default::default()
+      },
+      GroupSharedFile {
+        id: "owner-mentioned".to_string(),
+        name: "rahasia.pdf".to_string(),
+        version: 1,
+        permission: "owner".to_string(),
+        created_at_ms: 4,
+        ..Default::default()
+      },
+    ];
+    let picked =
+      SessionManager::mentioned_shared_files(&shared, &["pakai laporan.pdf dan rahasia.pdf"]);
+    let ids: Vec<&str> = picked.iter().map(|f| f.id.as_str()).collect();
+    // Versi terakhir saja; yang tidak disebut tersisih; owner tetap
+    // dikembalikan agar pemanggil melaporkan penahanannya.
+    assert_eq!(ids, vec!["old-v2", "owner-mentioned"]);
+    assert!(SessionManager::mentioned_shared_files(&shared, &["halo semua"]).is_empty());
+  }
+
+  #[test]
+  fn attachment_system_note_content_and_dedup_identity() {
+    let notices = vec![
+      "⚠️ Lampiran tidak terkirim sebagai berkas: a.pdf: melebihi batas 8 lampiran per giliran, tidak terkirim".to_string(),
+      "⚠️ Lampiran tidak terkirim sebagai berkas: a.pdf: melebihi batas 8 lampiran per giliran, tidak terkirim".to_string(),
+    ];
+    let content = SessionManager::attachment_system_note_content(&notices).expect("note");
+    assert!(content.starts_with("Catatan sistem lampiran:\n"));
+    assert_eq!(content.matches("melebihi batas 8").count(), 1);
+    assert!(SessionManager::attachment_system_note_content(&[]).is_none());
+
+    let note = GroupChatMessage {
+      id: "note-1".to_string(),
+      role: "system".to_string(),
+      sender_name: "Sistem".to_string(),
+      content: content.clone(),
+      reply_to_id: Some("user-1".to_string()),
+      ..Default::default()
+    };
+    assert!(SessionManager::is_attachment_system_note(&note, "user-1", &content));
+    // Putaran lain atau balasan anggota bukan catatan yang sama.
+    assert!(!SessionManager::is_attachment_system_note(&note, "user-2", &content));
+    let member_reply = GroupChatMessage {
+      role: "assistant".to_string(),
+      ..note.clone()
+    };
+    assert!(!SessionManager::is_attachment_system_note(
+      &member_reply,
+      "user-1",
+      &content
+    ));
   }
 
   use super::group_chat::GroupFreeReplyPart;

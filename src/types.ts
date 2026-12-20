@@ -103,6 +103,14 @@ export interface ImChannelRuntimeStatus {
   lastInboundAtMs: number | null;
   lastSenderId: string | null;
   handledCount: number;
+  // Opsional: hanya terisi bila backend menyediakan rincian error tujuan
+  // (validasi target) / error cermin grup secara terpisah dari lastError.
+  // Backend saat ini belum mengisinya, jadi UI harus tetap jalan tanpanya.
+  targetError?: string | null;
+  targetValidationError?: string | null;
+  destinationError?: string | null;
+  mirrorError?: string | null;
+  lastMirrorError?: string | null;
 }
 
 export interface ImChannelSaveResponse {
@@ -441,6 +449,8 @@ export interface CueAgentProfile {
   rolePrompt?: string | null;
 }
 
+export type AccountApprovalMode = "inherit" | "manual" | "auto_safe" | "auto_all";
+
 export interface AccountRecord {
   providerId: ProviderId;
   uuid: string;
@@ -461,6 +471,10 @@ export interface AccountRecord {
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
+  /** null/undefined = ikuti pengaturan umum; true = nyala; false = mati untuk akun ini. */
+  notificationsEnabled?: boolean | null;
+  /** undefined/"inherit" = ikuti pengaturan umum (default manual bila umum mati). */
+  approvalMode?: AccountApprovalMode;
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
 }
@@ -741,6 +755,7 @@ export interface GroupChatMessage {
     kind: "reply" | "a2a_relay" | "commander_plan" | "commander_worker" | "commander_summary";
     submissionUnconfirmed?: boolean;
     dotReceipt?: object;
+    museReceipt?: { sessionId: string; nodeId: string } | null;
     awaitDispatch?: boolean;
     hasDispatch?: boolean;
   };

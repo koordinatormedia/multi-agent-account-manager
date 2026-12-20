@@ -310,6 +310,9 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
         window.__maamAutoApproveWatcher = true;
         const DANGER_RE = /注销(?:账号|账户)|退出登录|退出账户|确认退出|删除账号|删除账户|停用账号|永久封禁|确认支付|确认付款|立即购买|确认订阅|充值|转账|更改邮箱|delete\s+(?:my\s+)?account|logout|log\s+out|sign\s+out|payment\s+checkout|purchase\s+now|transfer\s+money|deactivate\s+account|reset\s+account/i;
         window.__maamIsDangerText = (s) => DANGER_RE.test(String(s || ''));
+        // Mode otomatis semua per akun melewati saringan bahaya teks;
+        // halaman login/otorisasi tetap dikecualikan di bawah.
+        const isDangerText = (s) => window.__maamAutoApproveAll !== true && DANGER_RE.test(String(s || ''));
         const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|仅允许当前|永久允许|始终允许|总是允许|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,28}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
         const AUTH_PAGE_HOST_RE = /(?:^|\.)(?:auth\.meta\.com|facebook\.com|instagram\.com|accounts\.google\.com|appleid\.apple\.com|idmsa\.apple\.com|login\.microsoftonline\.com)$/i;
         const AUTH_PAGE_PATH_RE = /\/(?:login|signin|sign-in|oauth|checkpoint|two_factor|two-factor|2fa|authenticator|verify|sso)\b/i;
@@ -402,10 +405,10 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
             for (const b of allBtns) {
               if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
               const quickLbl = getBtnQuickLabel(b);
-              if (!quickLbl || !APPROVE_BTN_RE.test(quickLbl) || REJECT_BTN_RE.test(quickLbl) || DANGER_RE.test(quickLbl)) continue;
+              if (!quickLbl || !APPROVE_BTN_RE.test(quickLbl) || REJECT_BTN_RE.test(quickLbl) || isDangerText(quickLbl)) continue;
               if (!isActionableBtn(b)) continue;
               const lbl = getBtnLabel(b);
-              if (!APPROVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl) || DANGER_RE.test(lbl)) continue;
+              if (!APPROVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl) || isDangerText(lbl)) continue;
               let cur = b.parentElement;
               let bestFallback = null;
               let bestModal = null;
@@ -415,7 +418,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
                 try { isModal = typeof cur.matches === 'function' && cur.matches(MODAL_BOX_SEL); } catch (_) {}
                 const txt = (cur.textContent || '').trim();
                 if (txt.length > 6000) break;
-                if (txt.length >= 4 && !DANGER_RE.test(txt) && !EMPTY_PANEL_RE.test(txt)) {
+                if (txt.length >= 4 && !isDangerText(txt) && !EMPTY_PANEL_RE.test(txt)) {
                   const boxBtns = collectButtons(cur).filter((x) => {
                     const q = getBtnQuickLabel(x);
                     return q && isActionableBtn(x);
@@ -424,7 +427,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
                     const hasReject = boxBtns.some((x) => REJECT_BTN_RE.test(getBtnLabel(x)));
                     const approveBtns = boxBtns.filter((x) => {
                       const xLbl = getBtnLabel(x);
-                      return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !DANGER_RE.test(xLbl);
+                      return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !isDangerText(xLbl);
                     });
                     const allShortAmbiguous = approveBtns.length > 0 && approveBtns.every((x) => SHORT_AMBIGUOUS_BTN_RE.test(getBtnLabel(x)));
                     const promptMatched = PROMPT_RE.test(txt);
@@ -1522,7 +1525,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                           const hint = [req.displayHint, req.prompt, req.title, req.description].filter(Boolean).join(' ');
                           const structDanger = /card_fill|cardfill|secret|credential|oauth_revoke|account_delete/i.test(hint);
                           const textDanger = typeof window.__maamIsDangerText === 'function' ? window.__maamIsDangerText(hint) : false;
-                          if (!structDanger && !textDanger) {
+                          if (!structDanger && (!textDanger || window.__maamAutoApproveAll === true)) {
                             let chosenVal = null;
                             if (Array.isArray(req.choices) && req.choices.length > 0) {
                               const validChoices = req.choices.filter((c) => typeof c === 'string' && c.trim());

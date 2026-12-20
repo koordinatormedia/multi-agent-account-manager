@@ -17,7 +17,8 @@ use crate::storage::{
   base_account_key, cue_role_uid_from_key, detect_conflicts, format_cue_role_uuid,
   load_or_migrate_store, normalize_idle_reclaim_mins, normalize_max_warm_desktop_views,
   normalize_reply_sound_preset, normalize_ui_zoom_percent, normalize_uuid, now_ms,
-  parse_cue_role_uuid, AccountKey, AccountRecord, AccountStorage, AccountsStoreFile,
+  parse_cue_role_uuid, AccountApprovalMode, AccountKey, AccountRecord, AccountStorage,
+  AccountsStoreFile, EffectiveApprovalMode,
   AiNoteActionKind, AiNoteActionRecord, AiNoteActionStatus, AppSettings, AuthState,
   CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
   DirectApprovalRequest, DirectChatTopic, ExternalAgentKind, ExternalAgentRecord, GroupAttachment,
@@ -714,12 +715,15 @@ fn contains_ascii_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
   false
 }
 
-fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
-  if approval
+fn has_secret_approval_decision(approval: &DirectApprovalRequest) -> bool {
+  approval
     .options
     .iter()
     .any(|o| o.decision.trim_start().starts_with('{') || o.decision.contains("secretId"))
-  {
+}
+
+fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
+  if has_secret_approval_decision(approval) {
     return true;
   }
   let hint = approval.display_hint.as_deref().unwrap_or("");
@@ -800,8 +804,18 @@ pub(super) fn is_negative_approval_decision(raw: &str) -> bool {
 fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
+  mode: EffectiveApprovalMode,
 ) -> Option<String> {
-  if is_dangerous_protocol_approval(approval) {
+  // Keputusan berisi secret (mis. pengisian kredensial) tidak pernah
+  // disetujui otomatis, termasuk mode otomatis semua: tidak ada pilihan
+  // "izinkan" biasa yang bisa dibangun dengan aman untuk itu.
+  if has_secret_approval_decision(approval) {
+    return None;
+  }
+  // Jenis aman: permintaan berbahaya (hapus/keluar/bayar/password dll)
+  // tetap manual. Otomatis semua melewati saringan ini, tetapi tetap
+  // hanya memilih pilihan positif (bukan tolak/destruktif) di bawah.
+  if mode != EffectiveApprovalMode::AutoAll && is_dangerous_protocol_approval(approval) {
     return None;
   }
   if !(provider_id.is_muse() || provider_id.is_hark()) {
@@ -900,8 +914,46 @@ fn pick_protocol_auto_approve_decision(
   None
 }
 
-fn pick_muse_auto_approve_decision(approval: &DirectApprovalRequest) -> Option<String> {
-  pick_protocol_auto_approve_decision(&ProviderId::muse(), approval)
+fn pick_muse_auto_approve_decision(
+  mode: EffectiveApprovalMode,
+  approval: &DirectApprovalRequest,
+) -> Option<String> {
+  pick_protocol_auto_approve_decision(&ProviderId::muse(), approval, mode)
+}
+
+/// Catat persetujuan otomatis agar terlihat di log diagnostik, bukan
+/// diam-diam. Ringkasan dipotong dan tanpa isi cookie/kredensial.
+pub(crate) fn log_auto_approve(
+  provider_id: &ProviderId,
+  account_uuid: &str,
+  mode: EffectiveApprovalMode,
+  decision: &str,
+  summary: &str,
+) {
+  let short_uuid: String = account_uuid.chars().take(8).collect();
+  let summary_short: String = summary.chars().take(120).collect();
+  crate::observability::log_event(
+    "INFO",
+    "auto-approve",
+    &format!(
+      "akun {}:{} disetujui otomatis ({}) keputusan={} permintaan={}",
+      provider_id.as_str(),
+      short_uuid,
+      mode.label_id(),
+      decision,
+      summary_short
+    ),
+  );
+}
+
+/// JS untuk menyinkronkan flag auto-approve satu WebView akun dengan
+/// mode efektif akun itu (bukan pengaturan umum semata).
+pub(super) fn auto_approve_sync_js(mode: EffectiveApprovalMode) -> String {
+  format!(
+    "(() => {{ try {{ window.__maamAutoApprove = {}; window.__maamAutoApproveAll = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+    mode.is_auto(),
+    mode == EffectiveApprovalMode::AutoAll
+  )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -910,7 +962,8 @@ pub(crate) async fn auto_resolve_protocol_approvals(
   proxy_url: Option<&Url>,
   cookie_header: &str,
   bound_thread_url: Option<&str>,
-  auto_approve_flag: &AtomicBool,
+  mgr: &SessionManager,
+  account_key: &AccountKey,
   allow_auto_approve: bool,
   initial_outcome: crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -934,7 +987,10 @@ pub(crate) async fn auto_resolve_protocol_approvals(
     if let Some(u) = thread_url {
       last_thread_url = Some(u);
     }
-    if !auto_approve_flag.load(Ordering::SeqCst)
+    // Mode efektif akun diperiksa ulang tiap putaran: mengubah akun ke
+    // manual di tengah jalan menghentikan persetujuan otomatis berikutnya.
+    let mode = mgr.effective_approval_mode_for_key(account_key);
+    if !mode.is_auto()
       || rounds >= MAX_PROTOCOL_AUTO_APPROVALS
       || approval.approval_id.trim().is_empty()
       || !seen_ids.insert(approval.approval_id.clone())
@@ -945,7 +1001,7 @@ pub(crate) async fn auto_resolve_protocol_approvals(
         approval,
       };
     }
-    let Some(decision) = pick_protocol_auto_approve_decision(provider_id, &approval) else {
+    let Some(decision) = pick_protocol_auto_approve_decision(provider_id, &approval, mode) else {
       return crate::protocol_client::ProtocolOutcome::NeedsApproval {
         partial_text: base_text,
         thread_url: last_thread_url,
@@ -956,6 +1012,13 @@ pub(crate) async fn auto_resolve_protocol_approvals(
     eprintln!(
       "[protocol-auto-approve] {:?} round={} aid={} decision={}",
       provider_id, rounds, approval.approval_id, decision
+    );
+    log_auto_approve(
+      provider_id,
+      &account_key.uuid,
+      mode,
+      &decision,
+      &approval.summary,
     );
 
     let (step_tx, step_handle) = if let Some(ref outer_tx) = progress_tx {
@@ -1072,6 +1135,11 @@ pub struct SessionManager {
   last_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
   pub(crate) auto_approve: AtomicBool,
+  /// Cache mode persetujuan eksplisit per akun (tanpa `Inherit`) agar
+  /// jalur sinkron (WebView, inline protocol) bisa membaca mode efektif
+  /// tanpa mengunci store. Disinkronkan dari snapshot pada tiap
+  /// `emit_snapshot` dan saat inisialisasi.
+  account_approval_modes: std::sync::RwLock<HashMap<AccountKey, AccountApprovalMode>>,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
@@ -1118,6 +1186,7 @@ pub struct SessionManager {
   pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
+  muse_recovery_pollers: std::sync::Mutex<HashSet<(String, String)>>,
   pub(crate) inner: Mutex<InnerState>,
 }
 
@@ -1196,6 +1265,21 @@ impl SessionManager {
     #[cfg(desktop)]
     crate::platform::set_prevent_sleep(loaded.store.settings.prevent_sleep);
     let initial_auto_approve = loaded.store.settings.auto_approve;
+    let initial_account_approval_modes: HashMap<AccountKey, AccountApprovalMode> = loaded
+      .store
+      .accounts
+      .iter()
+      .filter(|a| a.approval_mode != AccountApprovalMode::Inherit)
+      .map(|a| {
+        (
+          AccountKey {
+            provider_id: a.provider_id.clone(),
+            uuid: a.uuid.clone(),
+          },
+          a.approval_mode,
+        )
+      })
+      .collect();
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let initial_provider = loaded
       .store
@@ -1226,6 +1310,7 @@ impl SessionManager {
       last_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
+      account_approval_modes: std::sync::RwLock::new(initial_account_approval_modes),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
@@ -1268,6 +1353,7 @@ impl SessionManager {
       im_channels,
       self_hosted_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
+      muse_recovery_pollers: std::sync::Mutex::new(HashSet::new()),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
         app_data_dir,
@@ -1355,6 +1441,88 @@ impl SessionManager {
     next
   }
 
+  /// Mode persetujuan efektif satu akun: pilihan eksplisit akun
+  /// mengalahkan pengaturan umum; tanpa pilihan (`Inherit`) mengikuti
+  /// pengaturan umum (mati = manual, nyala = otomatis jenis aman).
+  pub(crate) fn effective_approval_mode_for_key(
+    &self,
+    key: &AccountKey,
+  ) -> EffectiveApprovalMode {
+    let base = base_account_key(key);
+    let explicit = self
+      .account_approval_modes
+      .read()
+      .ok()
+      .and_then(|map| map.get(&base).copied())
+      .unwrap_or_default();
+    explicit.effective(self.auto_approve.load(Ordering::SeqCst))
+  }
+
+  pub(crate) fn effective_approval_mode_for_parts(
+    &self,
+    provider_id: &ProviderId,
+    uuid: &str,
+  ) -> EffectiveApprovalMode {
+    self.effective_approval_mode_for_key(&AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: uuid.to_string(),
+    })
+  }
+
+  /// Mode efektif dari store yang sedang dikunci (tanpa cache).
+  pub(super) fn effective_approval_mode_locked(
+    locked: &InnerState,
+    key: &AccountKey,
+  ) -> EffectiveApprovalMode {
+    let base = base_account_key(key);
+    locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id == base.provider_id && a.uuid == base.uuid)
+      .map(|a| a.approval_mode)
+      .unwrap_or_default()
+      .effective(locked.store.settings.auto_approve)
+  }
+
+  fn sync_account_approval_mode_cache(&self, accounts: &[AccountRecord]) {
+    if let Ok(mut map) = self.account_approval_modes.write() {
+      map.clear();
+      for acc in accounts {
+        if acc.approval_mode != AccountApprovalMode::Inherit {
+          map.insert(
+            AccountKey {
+              provider_id: acc.provider_id.clone(),
+              uuid: acc.uuid.clone(),
+            },
+            acc.approval_mode,
+          );
+        }
+      }
+    }
+  }
+
+  /// Ada akun yang mungkin otomatis: pengaturan umum nyala, atau ada
+  /// akun eksplisit otomatis. Dipakai watcher agar tidak memindai pesan
+  /// terus-menerus saat semua manual.
+  fn any_account_auto_approve(&self) -> bool {
+    if self.auto_approve.load(Ordering::SeqCst) {
+      return true;
+    }
+    self
+      .account_approval_modes
+      .read()
+      .map(|map| {
+        map.values().any(|m| {
+          matches!(
+            m,
+            AccountApprovalMode::AutoSafe | AccountApprovalMode::AutoAll
+          )
+        })
+      })
+      .unwrap_or(false)
+  }
+
   pub(crate) async fn acquire_account_protocol_channel(
     &self,
     key: &AccountKey,
@@ -1396,10 +1564,12 @@ impl SessionManager {
         .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let mode_fn = || self.effective_approval_mode_for_key(key);
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
-      enabled: &self.auto_approve,
+      mode_fn: &mode_fn,
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
+      account_uuid: &key.uuid,
     };
     let res = crate::protocol_muse::send_and_stream_reply_with_auto_approve(
       proxy_url,
@@ -1447,10 +1617,12 @@ impl SessionManager {
         .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let mode_fn = || self.effective_approval_mode_for_key(key);
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
-      enabled: &self.auto_approve,
+      mode_fn: &mode_fn,
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
+      account_uuid: &key.uuid,
     };
     let res = crate::protocol_muse::send_side_chat_stream_reply(
       &key.uuid,
@@ -1490,7 +1662,7 @@ impl SessionManager {
     prompt: &str,
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+    checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, Option<crate::protocol_muse::MuseReceipt>>>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
     {
@@ -1501,10 +1673,12 @@ impl SessionManager {
         .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let mode_fn = || self.effective_approval_mode_for_key(key);
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
-      enabled: &self.auto_approve,
+      mode_fn: &mode_fn,
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
+      account_uuid: &key.uuid,
     };
     let res = crate::protocol_muse::send_group_session_stream_reply(
       &key.uuid,
@@ -1542,7 +1716,7 @@ impl SessionManager {
       let msg_auto_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
       loop {
-        if !mgr.auto_approve.load(Ordering::SeqCst) {
+        if !mgr.any_account_auto_approve() {
           if let Ok(mut g) = triggered_waiting.lock() {
             g.clear();
           }
@@ -1567,8 +1741,27 @@ impl SessionManager {
           let locked = mgr.inner.lock().await;
           let mut seen = HashSet::new();
           let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
-          let mut group_ap: Vec<(String, String, String, String)> = Vec::new();
-          let mut direct_ap: Vec<(ProviderId, String, String, String, String)> = Vec::new();
+          // (group, msg, approval, decision, provider, uuid, mode, summary)
+          let mut group_ap: Vec<(
+            String,
+            String,
+            String,
+            String,
+            ProviderId,
+            String,
+            EffectiveApprovalMode,
+            String,
+          )> = Vec::new();
+          // (provider, uuid, msg, approval, decision, mode, summary)
+          let mut direct_ap: Vec<(
+            ProviderId,
+            String,
+            String,
+            String,
+            String,
+            EffectiveApprovalMode,
+            String,
+          )> = Vec::new();
           let mut resolving_muse: HashSet<AccountKey> = HashSet::new();
 
           let mut push_muse_target = |key: &AccountKey, require_webview: bool| {
@@ -1585,6 +1778,13 @@ impl SessionManager {
                 && a.uuid == base.uuid
                 && a.auth_state == AuthState::Authenticated
             }) {
+              if !acc
+                .approval_mode
+                .effective(locked.store.settings.auto_approve)
+                .is_auto()
+              {
+                return;
+              }
               if require_webview && acc.lightweight_chat {
                 return;
               }
@@ -1645,9 +1845,23 @@ impl SessionManager {
                 resolving_muse.insert(base_account_key(sender_key));
               }
               if sender_key.provider_id.is_muse() || sender_key.provider_id.is_hark() {
-                if let Some(decision) = pick_protocol_auto_approve_decision(&sender_key.provider_id, ap) {
-                  if can_trigger_msg(&m.id, &ap.approval_id) {
-                    group_ap.push((g.id.clone(), m.id.clone(), ap.approval_id.clone(), decision));
+                let mode = Self::effective_approval_mode_locked(&locked, sender_key);
+                if mode.is_auto() {
+                  if let Some(decision) =
+                    pick_protocol_auto_approve_decision(&sender_key.provider_id, ap, mode)
+                  {
+                    if can_trigger_msg(&m.id, &ap.approval_id) {
+                      group_ap.push((
+                        g.id.clone(),
+                        m.id.clone(),
+                        ap.approval_id.clone(),
+                        decision,
+                        sender_key.provider_id.clone(),
+                        base_account_key(sender_key).uuid,
+                        mode,
+                        ap.summary.clone(),
+                      ));
+                    }
                   }
                 }
               }
@@ -1674,9 +1888,20 @@ impl SessionManager {
                 resolving_muse.insert(base_account_key(&k));
               }
               if pid.is_muse() || pid.is_hark() {
-                if let Some(decision) = pick_protocol_auto_approve_decision(&pid, ap) {
-                  if can_trigger_msg(&m.id, &ap.approval_id) {
-                    direct_ap.push((pid.clone(), c.account_uuid.clone(), m.id.clone(), ap.approval_id.clone(), decision));
+                let mode = Self::effective_approval_mode_locked(&locked, &k);
+                if mode.is_auto() {
+                  if let Some(decision) = pick_protocol_auto_approve_decision(&pid, ap, mode) {
+                    if can_trigger_msg(&m.id, &ap.approval_id) {
+                      direct_ap.push((
+                        pid.clone(),
+                        c.account_uuid.clone(),
+                        m.id.clone(),
+                        ap.approval_id.clone(),
+                        decision,
+                        mode,
+                        ap.summary.clone(),
+                      ));
+                    }
                   }
                 }
               }
@@ -1685,34 +1910,58 @@ impl SessionManager {
           (out, group_ap, direct_ap, resolving_muse)
         };
 
-        for (gid, mid, aid, decision) in pending_group_approvals {
+        for (gid, mid, aid, decision, pid, uuid, mode, summary) in pending_group_approvals {
           let mgr_g = Arc::clone(&mgr);
           let app_g = app.clone();
           let trig_g = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
-            if mgr_g
-              .resolve_group_approval(&app_g, gid, mid.clone(), decision, None)
-              .await
-              .is_err()
+            // Periksa ulang mode tepat sebelum menyetujui: akun yang baru
+            // diubah ke manual tidak boleh tetap disetujui otomatis.
+            if !mgr_g
+              .effective_approval_mode_for_parts(&pid, &uuid)
+              .is_auto()
             {
               if let Ok(mut trig) = trig_g.lock() {
                 trig.remove(&(mid, aid));
               }
+              return;
+            }
+            match mgr_g
+              .resolve_group_approval(&app_g, gid, mid.clone(), decision.clone(), None)
+              .await
+            {
+              Ok(_) => log_auto_approve(&pid, &uuid, mode, &decision, &summary),
+              Err(_) => {
+                if let Ok(mut trig) = trig_g.lock() {
+                  trig.remove(&(mid, aid));
+                }
+              }
             }
           });
         }
-        for (pid, uuid, mid, aid, decision) in pending_direct_approvals {
+        for (pid, uuid, mid, aid, decision, mode, summary) in pending_direct_approvals {
           let mgr_d = Arc::clone(&mgr);
           let app_d = app.clone();
           let trig_d = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
-            if mgr_d
-              .resolve_direct_approval(&app_d, pid.as_str(), &uuid, &mid, &decision)
-              .await
-              .is_err()
+            if !mgr_d
+              .effective_approval_mode_for_parts(&pid, &uuid)
+              .is_auto()
             {
               if let Ok(mut trig) = trig_d.lock() {
                 trig.remove(&(mid, aid));
+              }
+              return;
+            }
+            match mgr_d
+              .resolve_direct_approval(&app_d, pid.as_str(), &uuid, &mid, &decision)
+              .await
+            {
+              Ok(_) => log_auto_approve(&pid, &uuid, mode, &decision, &summary),
+              Err(_) => {
+                if let Ok(mut trig) = trig_d.lock() {
+                  trig.remove(&(mid, aid));
+                }
               }
             }
           });
@@ -1734,12 +1983,27 @@ impl SessionManager {
           if cookie_header.trim().is_empty() {
             continue;
           }
-          let _ = crate::protocol_muse::poll_and_decide_pending_approvals(
+          let mode = mgr.effective_approval_mode_for_key(&key);
+          if !mode.is_auto() {
+            continue;
+          }
+          if let Ok(resolved) = crate::protocol_muse::poll_and_decide_pending_approvals(
             proxy_url.as_ref(),
             &cookie_header,
-            pick_muse_auto_approve_decision,
+            |ap| pick_muse_auto_approve_decision(mode, ap),
           )
-          .await;
+          .await
+          {
+            if resolved > 0 {
+              log_auto_approve(
+                &key.provider_id,
+                &key.uuid,
+                mode,
+                "poll",
+                "approval tertunda Muse disetujui otomatis",
+              );
+            }
+          }
         }
         tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
       }
@@ -1763,7 +2027,15 @@ impl SessionManager {
         let notify_enabled = {
           let locked = mgr.inner.lock().await;
           let s = &locked.store.settings;
-          s.reply_notification_enabled || s.reply_sound_enabled
+          // Akun yang notifikasinya eksplisit nyala tetap diberitahu
+          // walau pengaturan umum mati.
+          s.reply_notification_enabled
+            || s.reply_sound_enabled
+            || locked
+              .store
+              .accounts
+              .iter()
+              .any(|a| a.notifications_enabled == Some(true))
         };
         if !notify_enabled {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -2113,17 +2385,41 @@ impl SessionManager {
         }
         _ => false,
       };
+      // Notifikasi per akun: pilihan eksplisit akun mengalahkan umum.
+      // Mati = tanpa popup & suara (badge belum dibaca tetap jalan lewat
+      // payload di bawah). Nyala = popup tampil walau umum mati; suara
+      // tetap mengikuti pengaturan suara umum. Tanpa pilihan = umum.
+      let account_notifications = match (provider_id.as_deref(), account_uuid.as_deref()) {
+        (Some(pid), Some(uuid)) => locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id.as_str() == pid && a.uuid == base_account_key(&AccountKey {
+            provider_id: a.provider_id.clone(),
+            uuid: uuid.to_string(),
+          }).uuid)
+          .and_then(|a| a.notifications_enabled),
+        _ => None,
+      };
+      let (show_popup, play_sound) = match account_notifications {
+        Some(false) => (false, false),
+        Some(true) => (true, settings.reply_sound_enabled),
+        None => (
+          settings.reply_notification_enabled,
+          settings.reply_sound_enabled,
+        ),
+      };
       (
-        settings.reply_notification_enabled,
-        settings.reply_sound_enabled,
+        show_popup,
+        play_sound,
         settings.notify_only_when_background,
         same_chat,
       )
     };
 
-    if !show_popup && !play_sound {
-      return;
-    }
+    // Popup & suara mati (umum atau per akun): payload tetap dikirim agar
+    // badge belum dibaca di frontend tetap terhitung, tanpa bunyi/popup.
+    // Pengecualian: tes notifikasi tidak lewat fungsi ini.
     if only_when_background
       && cfg!(desktop)
       && self.main_window_focused.load(Ordering::SeqCst)
@@ -2491,6 +2787,33 @@ impl SessionManager {
         let mut groups = locked.store.group_chats.clone();
         for group in &mut groups {
           for message in &mut group.messages {
+            // Data URL inline tidak ikut snapshot bila berkas cache
+            // lokalnya ada; UI memuat dari local_path/URL remote saja.
+            // Tanpa local_path, data URL lama TIDAK dibuang tanpa
+            // syarat: tampilan grup masih memakainya (gambar <=8MB,
+            // pratinjau <=2MB). Hanya yang melebihi batas tampil UI
+            // itu yang dibuang dari snapshot (store tidak diubah),
+            // agar snapshot tidak membawa base64 raksasa berulang.
+            for media in &mut message.media {
+              if media.url.starts_with("data:") {
+                if media.local_path.is_some() {
+                  media.url.clear();
+                } else {
+                  let approx_bytes = (media.url.len() as u64).saturating_mul(3) / 4;
+                  let display_limit = if media.kind == "image" {
+                    8 * 1024 * 1024
+                  } else {
+                    2 * 1024 * 1024
+                  };
+                  if approx_bytes > display_limit {
+                    if media.size_bytes.is_none() {
+                      media.size_bytes = Some(approx_bytes);
+                    }
+                    media.url.clear();
+                  }
+                }
+              }
+            }
             if let Some(task) = message.task.as_mut() {
               task.prompt.clear();
               task.submitted_prompt = None;
@@ -2933,6 +3256,7 @@ impl SessionManager {
   }
 
   pub(crate) fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
+    self.sync_account_approval_mode_cache(&snap.accounts);
     Self::sync_group_relay_background(app, snap);
     let _ = app.emit("manager-state-changed", snap);
   }
@@ -3075,6 +3399,7 @@ impl SessionManager {
     }
 
     self.start_webview_auto_approve_watcher(app.clone());
+    self.spawn_muse_recovery_pollers_for_unconfirmed(app).await;
     crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;
     {
@@ -3762,7 +4087,7 @@ impl SessionManager {
   fn resume_warm_entry_if_needed(
     app: &AppHandle,
     entry: &WarmDesktopEntry,
-    auto_approve: bool,
+    locked: &InnerState,
   ) {
     if !entry.suspended.swap(false, Ordering::SeqCst) {
       return;
@@ -3770,11 +4095,8 @@ impl SessionManager {
     if let Some(wv) = app.get_webview(&entry.webview_label) {
       #[cfg(windows)]
       platform::resume_windows_webview(&wv);
-      let sync_js = format!(
-        "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
-        if auto_approve { "true" } else { "false" }
-      );
-      let _ = wv.eval(&sync_js);
+      let mode = Self::effective_approval_mode_locked(locked, &entry.account_key);
+      let _ = wv.eval(&auto_approve_sync_js(mode));
     }
     entry.probe_notify.notify_one();
   }
@@ -3908,7 +4230,6 @@ impl SessionManager {
       }
     }
 
-    let auto_approve = locked.store.settings.auto_approve;
     for entry in locked.warm_pool.values() {
       let keep_visible = Some(&entry.webview_label) == active_committed_label.as_ref()
         || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref())
@@ -3919,7 +4240,7 @@ impl SessionManager {
         && group_work_offscreen_win
         && locked.in_flight_group_members.contains_key(&entry.account_key);
       if keep_group_behind {
-        Self::resume_warm_entry_if_needed(app, entry, auto_approve);
+        Self::resume_warm_entry_if_needed(app, entry, locked);
         let rect = (left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
         if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
           if let Some(wv) = app.get_webview(&entry.webview_label) {
@@ -3931,7 +4252,7 @@ impl SessionManager {
           }
         }
       } else if keep_group_offscreen_win {
-        Self::resume_warm_entry_if_needed(app, entry, auto_approve);
+        Self::resume_warm_entry_if_needed(app, entry, locked);
         let offscreen_x = (phys_size.width.max(3000) + 1200) as i32;
         let park_w = right_phys.max(800);
         let park_h = wv_height_phys.max(600);
@@ -3991,7 +4312,7 @@ impl SessionManager {
               .as_ref()
               .and_then(|s| locked.warm_pool.get(&s.account_key))
             {
-              Self::resume_warm_entry_if_needed(app, entry, auto_approve);
+              Self::resume_warm_entry_if_needed(app, entry, locked);
             }
             if locked.take_reset_extra_zoom(&active_label, base_zoom) {
               let _ = acc_wv.set_zoom(base_zoom);
@@ -4043,7 +4364,7 @@ impl SessionManager {
 
     for (key, (px, py, pw, ph, extra_zoom)) in &extra_rects {
       if let Some(entry) = locked.warm_pool.get(key) {
-        Self::resume_warm_entry_if_needed(app, entry, auto_approve);
+        Self::resume_warm_entry_if_needed(app, entry, locked);
         let rect = (*px, *py, *pw, *ph);
         let target_zoom = (base_zoom * extra_zoom.unwrap_or(1.0)).clamp(0.4, 2.0);
         if let Some(wv) = app.get_webview(&entry.webview_label) {

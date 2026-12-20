@@ -962,6 +962,61 @@ pub struct CueAgentProfile {
   pub role_prompt: Option<String>,
 }
 
+/// Metode persetujuan (approval) per akun.
+///
+/// `Inherit` adalah default untuk data lama: mengikuti pengaturan umum
+/// `AppSettings::auto_approve` (mati = manual, nyala = otomatis jenis
+/// aman), sehingga perilaku lama tidak berubah. Pilihan lain eksplisit
+/// per akun dan mengalahkan pengaturan umum untuk akun itu saja.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountApprovalMode {
+  #[default]
+  Inherit,
+  Manual,
+  AutoSafe,
+  AutoAll,
+}
+
+/// Mode persetujuan efektif setelah digabung dengan pengaturan umum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveApprovalMode {
+  Manual,
+  AutoSafe,
+  AutoAll,
+}
+
+impl AccountApprovalMode {
+  pub fn effective(self, global_auto_approve: bool) -> EffectiveApprovalMode {
+    match self {
+      AccountApprovalMode::Inherit => {
+        if global_auto_approve {
+          EffectiveApprovalMode::AutoSafe
+        } else {
+          EffectiveApprovalMode::Manual
+        }
+      }
+      AccountApprovalMode::Manual => EffectiveApprovalMode::Manual,
+      AccountApprovalMode::AutoSafe => EffectiveApprovalMode::AutoSafe,
+      AccountApprovalMode::AutoAll => EffectiveApprovalMode::AutoAll,
+    }
+  }
+}
+
+impl EffectiveApprovalMode {
+  pub fn is_auto(self) -> bool {
+    !matches!(self, EffectiveApprovalMode::Manual)
+  }
+
+  pub fn label_id(self) -> &'static str {
+    match self {
+      EffectiveApprovalMode::Manual => "manual",
+      EffectiveApprovalMode::AutoSafe => "otomatis jenis aman",
+      EffectiveApprovalMode::AutoAll => "otomatis semua",
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecord {
@@ -1001,6 +1056,14 @@ pub struct AccountRecord {
   pub cookie_session_only: bool,
   #[serde(default)]
   pub lightweight_chat: bool,
+  /// Notifikasi per akun: `None` = ikuti pengaturan umum (default data
+  /// lama), `Some(true)` = nyala untuk akun ini, `Some(false)` = mati
+  /// untuk akun ini (termasuk balasan grup dari akun ini).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub notifications_enabled: Option<bool>,
+  /// Metode persetujuan per akun; data lama tanpa field ini = `Inherit`.
+  #[serde(default)]
+  pub approval_mode: AccountApprovalMode,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub cue_agents: Vec<CueAgentProfile>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1471,6 +1534,8 @@ pub struct GroupReplyTask {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub dot_receipt: Option<crate::protocol_dot::DotFollowupMeta>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub muse_receipt: Option<crate::protocol_muse::MuseReceipt>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub submitted_prompt: Option<String>,
   #[serde(default)]
   pub submission_unconfirmed: bool,
@@ -1496,6 +1561,7 @@ impl GroupReplyTask {
       fallback_instruction: None,
       attachment: None,
       dot_receipt: None,
+      muse_receipt: None,
       submitted_prompt: None,
       submission_unconfirmed: false,
       await_dispatch: false,
@@ -2352,6 +2418,15 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+      let notifications_enabled = item_obj
+        .get("notificationsEnabled")
+        .or_else(|| item_obj.get("notifications_enabled"))
+        .and_then(|v| v.as_bool());
+      let approval_mode = item_obj
+        .get("approvalMode")
+        .or_else(|| item_obj.get("approval_mode"))
+        .and_then(|v| serde_json::from_value::<AccountApprovalMode>(v.clone()).ok())
+        .unwrap_or_default();
       let auth_updated_at_ms = item_obj
         .get("authUpdatedAtMs")
         .or_else(|| item_obj.get("auth_updated_at_ms"))
@@ -2379,6 +2454,8 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         cookie_expires_at_ms,
         cookie_session_only,
         lightweight_chat,
+        notifications_enabled,
+        approval_mode,
         cue_agents,
         active_cue_agent_uid,
       });
@@ -4295,6 +4372,69 @@ mod tests {
   }
 
   #[test]
+  fn migrate_account_preferences_defaults_and_preserves_overrides() {
+    // Data lama tanpa field preferensi: notifikasi ikuti umum,
+    // persetujuan ikuti umum (manual bila umum mati).
+    let legacy = json!({
+      "version": 2,
+      "accounts": [{
+        "providerId": "muse",
+        "uuid": "00000000-0000-4000-8000-000000000071",
+        "alias": "lama",
+        "authState": "authenticated"
+      }]
+    });
+    let (store, _) = migrate_from_value(legacy).expect("migrate legacy account");
+    assert_eq!(store.accounts[0].notifications_enabled, None);
+    assert_eq!(store.accounts[0].approval_mode, AccountApprovalMode::Inherit);
+    assert_eq!(
+      store.accounts[0].approval_mode.effective(store.settings.auto_approve),
+      EffectiveApprovalMode::Manual
+    );
+
+    let custom = json!({
+      "version": 2,
+      "accounts": [
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000072",
+          "alias": "senyap-manual",
+          "authState": "authenticated",
+          "notificationsEnabled": false,
+          "approvalMode": "manual"
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000073",
+          "alias": "nyala-semua",
+          "authState": "authenticated",
+          "notifications_enabled": true,
+          "approval_mode": "auto_all"
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000074",
+          "alias": "aman",
+          "authState": "authenticated",
+          "approvalMode": "auto_safe"
+        }
+      ]
+    });
+    let (store, _) = migrate_from_value(custom).expect("migrate account preferences");
+    assert_eq!(store.accounts[0].notifications_enabled, Some(false));
+    assert_eq!(store.accounts[0].approval_mode, AccountApprovalMode::Manual);
+    assert_eq!(store.accounts[1].notifications_enabled, Some(true));
+    assert_eq!(store.accounts[1].approval_mode, AccountApprovalMode::AutoAll);
+    assert_eq!(store.accounts[2].approval_mode, AccountApprovalMode::AutoSafe);
+
+    // Roundtrip serialisasi mempertahankan preferensi.
+    let reserialized = serde_json::to_value(&store).expect("serialize store");
+    let (roundtrip, _) = migrate_from_value(reserialized).expect("roundtrip preferences");
+    assert_eq!(roundtrip.accounts[0].notifications_enabled, Some(false));
+    assert_eq!(roundtrip.accounts[1].approval_mode, AccountApprovalMode::AutoAll);
+  }
+
+  #[test]
   fn migrate_notification_settings_defaults_and_preserves_overrides() {
     let legacy = json!({
       "version": 2,
@@ -4732,5 +4872,24 @@ mod tests {
     assert_eq!(gw.pools.len(), 1);
     assert_eq!(gw.pools[0].model_alias, "muse-pool");
     assert_eq!(gw.pools[0].account_keys.len(), 1);
+  }
+
+  #[test]
+  fn group_reply_task_old_json_without_muse_receipt_defaults_none() {
+    let task: GroupReplyTask = serde_json::from_value(serde_json::json!({
+      "userMsgId": "u1",
+      "prompt": "Halo"
+    }))
+    .unwrap();
+    assert!(task.muse_receipt.is_none());
+    assert!(!task.submission_unconfirmed);
+    let mut task = task;
+    task.muse_receipt = Some(crate::protocol_muse::MuseReceipt {
+      session_id: "sesi-1".to_string(),
+      node_id: "node-1".to_string(),
+    });
+    let json = serde_json::to_value(&task).unwrap();
+    assert_eq!(json["museReceipt"]["sessionId"], "sesi-1");
+    assert_eq!(json["museReceipt"]["nodeId"], "node-1");
   }
 }

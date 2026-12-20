@@ -40,6 +40,7 @@ export function getLanguage(): AppLanguage {
 
 export function setLanguage(next: AppLanguage): void {
   language = next;
+  backendCache.clear();
   document.documentElement.lang = next;
   document.title = titleFor(next);
   try {
@@ -577,10 +578,52 @@ const BACKEND_PATTERN_RULES_ID: ReadonlyArray<
   [/^(.+?)\s*\(HTTP\s*(\d+)\)$/, (_, msg, code) => `${tBackend(msg)} (HTTP ${code})`],
 ];
 
-export function tBackend(source: string): string {
-  if (language === "zh-CN" || !source || !CJK_RE.test(source)) {
-    return source;
+// Frasa kamus untuk jaring pengaman tBackend: diurutkan terpanjang
+// dulu SEKALI (malas, saat pertama dibutuhkan), bukan di-sort ulang
+// dari ~2.4rb entri pada setiap panggilan. Hasil per string juga
+// di-cache (kunci menyertakan bahasa; dibersihkan saat bahasa ganti),
+// karena render Monitor memanggil tBackend untuk teks kuota yang sama
+// berulang kali per akun per render.
+let backendPhrasesSorted: ReadonlyArray<readonly [string, string]> | null = null;
+function backendPhrases(): ReadonlyArray<readonly [string, string]> {
+  if (!backendPhrasesSorted) {
+    const seen = new Set<string>();
+    const entries: Array<readonly [string, string]> = [];
+    for (const [k, v] of [
+      ...Object.entries(backendIndonesian),
+      ...Object.entries(indonesian),
+    ]) {
+      if (!CJK_RE.test(k) || seen.has(k)) continue;
+      seen.add(k);
+      entries.push([k, v] as const);
+    }
+    entries.sort((a, b) => b[0].length - a[0].length);
+    backendPhrasesSorted = entries;
   }
+  return backendPhrasesSorted;
+}
+
+const backendCache = new Map<string, string>();
+const BACKEND_CACHE_MAX = 512;
+
+export function tBackend(source: string | null | undefined): string {
+  // Null-safe: label/nilai kuota dari backend bisa null atau bukan
+  // string pada data lama/sinkronisasi; jangan sampai meledak render.
+  const raw =
+    typeof source === "string" ? source : source == null ? "" : String(source);
+  if (language === "zh-CN" || !raw || !CJK_RE.test(raw)) {
+    return raw;
+  }
+  const cacheKey = `${language}\u0000${raw}`;
+  const cached = backendCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const result = tBackendUncached(raw);
+  if (backendCache.size >= BACKEND_CACHE_MAX) backendCache.clear();
+  backendCache.set(cacheKey, result);
+  return result;
+}
+
+function tBackendUncached(source: string): string {
   const trimmed = source.trim();
   const dict = translations[language];
   if (Object.hasOwn(dict, trimmed)) {
@@ -597,13 +640,13 @@ export function tBackend(source: string): string {
       }
     }
     // Jaring pengaman: teks backend lama/baru yang belum punya kunci
-    // persis diganti frasa demi frasa dari kamus (terpanjang dulu),
-    // lalu sisa aksara Han dibuang agar Mandarin tidak bocor ke UI grup.
+    // persis diganti frasa demi frasa dari kamus (terpanjang dulu,
+    // daftar sudah terurut sekali), lalu sisa aksara Han dibuang agar
+    // Mandarin tidak bocor ke UI grup.
     let out = source;
-    const phrases = [...Object.entries(backendIndonesian), ...Object.entries(indonesian)]
-      .filter(([k]) => CJK_RE.test(k) && out.includes(k))
-      .sort((a, b) => b[0].length - a[0].length);
-    for (const [k, v] of phrases) out = out.split(k).join(v);
+    for (const [k, v] of backendPhrases()) {
+      if (out.includes(k)) out = out.split(k).join(v);
+    }
     out = out.replace(/[\u4e00-\u9fff]+/g, " ").replace(/\s{2,}/g, " ").replace(/\s+([，。！？：；、,.!?;:])/g, "$1").trim();
     return out || "Terjadi kesalahan, coba lagi";
   }

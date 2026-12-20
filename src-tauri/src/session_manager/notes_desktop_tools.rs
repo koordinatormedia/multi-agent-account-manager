@@ -1229,7 +1229,12 @@ impl SessionManager {
       let risk = classify_tool_risk(&act.tool, &act.args);
       let summary = summarize_tool_call(&act.tool, &act.args);
       let (allow_gui, allow_high_risk) = get_chat_desktop_session_allows(chat_key);
-      let global_auto = self.auto_approve.load(Ordering::SeqCst)
+      // Bypass persetujuan desktop mengikuti mode akun pemanggil;
+      // perintah katastrofik tidak pernah otomatis, termasuk mode
+      // otomatis semua.
+      let global_auto = self
+        .effective_approval_mode_for_parts(member_pid, member_uuid)
+        .is_auto()
         && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
       let need_approval = if global_auto {
         false
@@ -1865,7 +1870,8 @@ impl SessionManager {
           "尚未开启「电脑控制」开关（请在 内置大脑 → 电脑控制 中开启）".to_string(),
         )
       } else {
-        let global_auto_enabled = self.auto_approve.load(Ordering::SeqCst);
+        let global_auto_enabled =
+          self.effective_approval_mode_for_key(&key).is_auto();
         let mut need_confirm_labels: Vec<String> = Vec::new();
         for act in &actions {
           let risk = classify_tool_risk(&act.tool, &act.args);
@@ -3036,7 +3042,7 @@ impl SessionManager {
 
     let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
 
-    let (snap, warm_labels, suspended_labels, should_trigger_prewarm) = {
+    let (snap, warm_labels, label_modes, suspended_labels, should_trigger_prewarm) = {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
       let next_prevent_sleep = prevent_sleep.unwrap_or(previous.prevent_sleep);
@@ -3181,26 +3187,40 @@ impl SessionManager {
       locked.global_shortcut_active = global_shortcut_active;
       locked.global_shortcut_error = global_shortcut_error;
       #[cfg(desktop)]
-      let (labels, suspended_labels) = {
+      let (labels, label_modes, suspended_labels) = {
         let labels = locked
           .warm_pool
           .values()
           .map(|e| e.webview_label.clone())
           .collect::<Vec<_>>();
+        // Mode efektif per WebView akun (termasuk popup-nya), agar
+        // perubahan pengaturan umum tidak menimpa pilihan per akun.
+        let mut label_modes: Vec<(String, EffectiveApprovalMode)> = Vec::new();
+        for entry in locked.warm_pool.values() {
+          let mode = Self::effective_approval_mode_locked(&locked, &entry.account_key);
+          label_modes.push((entry.webview_label.clone(), mode));
+          if let Some(popup_label) = &entry.popup_label {
+            label_modes.push((popup_label.clone(), mode));
+          }
+        }
         let suspended = locked
           .warm_pool
           .values()
           .filter(|e| e.suspended.load(Ordering::SeqCst))
           .map(|e| e.webview_label.clone())
           .collect::<std::collections::HashSet<_>>();
-        (labels, suspended)
+        (labels, label_modes, suspended)
       };
       #[cfg(not(desktop))]
-      let (labels, suspended_labels): (Vec<String>, std::collections::HashSet<String>) =
-        (Vec::new(), std::collections::HashSet::new());
+      let (labels, label_modes, suspended_labels): (
+        Vec<String>,
+        Vec<(String, EffectiveApprovalMode)>,
+        std::collections::HashSet<String>,
+      ) = (Vec::new(), Vec::new(), std::collections::HashSet::new());
       (
         Self::snapshot_from_locked(&locked),
         labels,
+        label_modes,
         suspended_labels,
         (previous.isolate_same_proxy_keep_alive && !next_isolate)
           || next_max_warm > previous.max_warm_desktop_views,
@@ -3209,15 +3229,13 @@ impl SessionManager {
 
     #[cfg(desktop)]
     {
-      let sync_js = format!(
-        "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
-        if next_auto_approve { "true" } else { "false" }
-      );
-      for (label, wv) in app.webviews() {
-        if label == "manager" || suspended_labels.contains(&label) {
+      for (label, mode) in &label_modes {
+        if suspended_labels.contains(label) {
           continue;
         }
-        let _ = wv.eval(&sync_js);
+        if let Some(wv) = app.get_webview(label) {
+          let _ = wv.eval(&auto_approve_sync_js(*mode));
+        }
       }
       Self::apply_ui_zoom_to_webviews(app, snap.settings.ui_zoom_percent, &warm_labels);
       if should_trigger_prewarm {
@@ -3231,7 +3249,7 @@ impl SessionManager {
     #[cfg(not(desktop))]
     {
       Self::apply_ui_zoom_to_webviews(app, snap.settings.ui_zoom_percent, &warm_labels);
-      let _ = (warm_labels, suspended_labels, should_trigger_prewarm);
+      let _ = (warm_labels, label_modes, suspended_labels, should_trigger_prewarm);
     }
 
     // Pilihan latar belakang baru disimpan saat aplikasi di depan: ini

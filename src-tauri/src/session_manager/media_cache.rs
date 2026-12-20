@@ -234,8 +234,6 @@ impl SessionManager {
     app_data_dir: &std::path::Path,
     text: &str,
   ) -> (String, Vec<GroupMediaAttachment>) {
-    use base64::Engine as _;
-
     const MAX_LOCAL_FILES: usize = 12;
     const MAX_LOCAL_FILE_BYTES: u64 = 50 * 1024 * 1024;
     let cache_dir = app_data_dir.join("media_cache");
@@ -329,18 +327,11 @@ impl SessionManager {
                   let resolved_mime = Self::mime_from_cache_filename(&cache_name).to_string();
                   let text_preview =
                     Self::extract_utf8_text_preview(&bytes, Some(&resolved_mime), Some(&file_name), "");
-                  let inline_url = if kind == "image" && bytes.len() <= 256 * 1024 {
-                    format!(
-                      "data:{};base64,{}",
-                      resolved_mime,
-                      base64::engine::general_purpose::STANDARD.encode(&bytes)
-                    )
-                  } else {
-                    String::new()
-                  };
+                  // Tanpa data URL inline: snapshot hanya membawa
+                  // metadata + local_path; bytes asli ada di berkas cache.
                   out_media.push(GroupMediaAttachment {
                     kind: kind.to_string(),
-                    url: inline_url,
+                    url: String::new(),
                     mime_type: Some(resolved_mime),
                     name: Some(file_name.clone()),
                     local_path: Some(cache_name),
@@ -384,13 +375,81 @@ impl SessionManager {
     (normalized, out_media)
   }
 
-  pub(super) async fn process_reply_text_and_media(
+  /// Media yang masih butuh unduh jaringan: belum ada berkas cache
+  /// lokal dan URL-nya http(s). Data URL tidak pernah diunduh (bytes
+  /// sudah di tangan, langsung ditulis ke cache saat prepare).
+  pub(super) fn media_needs_download(item: &GroupMediaAttachment) -> bool {
+    item
+      .local_path
+      .as_deref()
+      .map(str::trim)
+      .filter(|p| !p.is_empty())
+      .is_none()
+      && (item.url.starts_with("http://") || item.url.starts_with("https://"))
+  }
+
+  /// Buang data URL inline dari media yang akan masuk store/snapshot.
+  /// Bytes aslinya tetap ada di berkas cache (local_path) atau, untuk
+  /// tautan http(s), di URL jarak jauhnya.
+  pub(super) fn strip_inline_data_url(item: &mut GroupMediaAttachment) {
+    if item.url.trim_start().starts_with("data:") {
+      item.url.clear();
+    }
+  }
+
+  /// Tulis media data URL ke berkas cache (lokal, tanpa jaringan) lalu
+  /// kosongkan URL-nya. Kembalikan (media, berhasil_menulis_berkas).
+  pub(super) fn cache_data_url_media(
+    app_data_dir: &Path,
+    mut item: GroupMediaAttachment,
+  ) -> (GroupMediaAttachment, bool) {
+    let trimmed_url = item.url.trim().to_string();
+    let Some((mime, bytes)) = Self::decode_data_url_bytes(&trimmed_url) else {
+      item.url.clear();
+      return (item, false);
+    };
+    item.mime_type = Some(mime.clone());
+    item.size_bytes = Some(bytes.len() as u64);
+    if bytes.len() > 15 * 1024 * 1024 {
+      item.url.clear();
+      return (item, false);
+    }
+    let refined_kind =
+      crate::protocol_client::classify_media_kind("", Some(mime.as_str()), item.name.as_deref());
+    if item.kind == "file" || refined_kind != "file" {
+      item.kind = refined_kind.to_string();
+    }
+    let cache_dir = app_data_dir.join("media_cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let ext = Self::safe_media_cache_ext(Some(mime.as_str()), item.name.as_deref(), "");
+    let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+    if std::fs::write(cache_dir.join(&cache_name), &bytes).is_err() {
+      item.url.clear();
+      return (item, false);
+    }
+    if item.text_preview.is_none() {
+      item.text_preview =
+        Self::extract_utf8_text_preview(&bytes, Some(mime.as_str()), item.name.as_deref(), "");
+    }
+    item.local_path = Some(cache_name);
+    item.url.clear();
+    (item, true)
+  }
+
+  /// Siapkan teks + media balasan TANPA unduh jaringan: pesan bisa
+  /// langsung Done dengan teks dan placeholder media (metadata +
+  /// URL http(s) jarak jauh, tanpa data URL inline). Berkas lokal
+  /// markdown dan data URL ditulis ke cache karena bytes-nya sudah
+  /// ada di tangan. Unduh http(s) menyusul di latar belakang (grup,
+  /// untuk anggota) atau lazy saat anggota penerima membutuhkannya;
+  /// tampilan pengguna tidak menunggu unduhan.
+  pub(super) async fn prepare_reply_text_and_media(
     &self,
     raw_text: String,
     mut remote_media: Vec<GroupMediaAttachment>,
-    provider_id: &ProviderId,
-    proxy_url: Option<&reqwest::Url>,
-    cookie_header: &str,
+    _provider_id: &ProviderId,
+    _proxy_url: Option<&reqwest::Url>,
+    _cookie_header: &str,
   ) -> (String, Vec<GroupMediaAttachment>) {
     let app_data_dir = {
       let locked = self.inner.lock().await;
@@ -407,18 +466,275 @@ impl SessionManager {
         remote_media.push(item);
       }
     }
-    if !remote_media.is_empty() {
-      let cached_remote = Self::cache_group_media_attachments(
-        &app_data_dir,
-        provider_id,
-        proxy_url,
-        cookie_header,
-        remote_media,
-      )
-      .await;
-      all_media.extend(cached_remote);
+    let mut wrote_file = false;
+    for item in remote_media.into_iter().take(10) {
+      if item
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .is_some()
+      {
+        let mut item = item;
+        Self::strip_inline_data_url(&mut item);
+        all_media.push(item);
+      } else if item.url.trim_start().starts_with("data:") {
+        let (item, wrote) = Self::cache_data_url_media(&app_data_dir, item);
+        wrote_file |= wrote;
+        all_media.push(item);
+      } else {
+        // Placeholder http(s): metadata + URL jarak jauh saja.
+        all_media.push(item);
+      }
+    }
+    if wrote_file {
+      Self::prune_media_cache_dir(&app_data_dir.join("media_cache"));
     }
     (clean_text, all_media)
+  }
+
+  /// Klaim unduh media per pesan grup agar unduh latar belakang dan
+  /// unduh lazy saat penerusan ke anggota tidak mengunduh berkas yang
+  /// sama dua kali. Kunci: "group_id\nmsg_id".
+  fn media_download_claims() -> &'static std::sync::Mutex<HashSet<String>> {
+    static CLAIMS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+      std::sync::OnceLock::new();
+    CLAIMS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+  }
+
+  fn media_download_key(group_id: &str, msg_id: &str) -> String {
+    format!("{group_id}\n{msg_id}")
+  }
+
+  /// true bila klaim berhasil diambil pemanggil ini.
+  pub(super) fn try_claim_media_download(group_id: &str, msg_id: &str) -> bool {
+    let key = Self::media_download_key(group_id, msg_id);
+    match Self::media_download_claims().lock() {
+      Ok(mut set) => set.insert(key),
+      Err(poisoned) => poisoned.into_inner().insert(key),
+    }
+  }
+
+  pub(super) fn release_media_download(group_id: &str, msg_id: &str) {
+    let key = Self::media_download_key(group_id, msg_id);
+    match Self::media_download_claims().lock() {
+      Ok(mut set) => {
+        set.remove(&key);
+      }
+      Err(poisoned) => {
+        poisoned.into_inner().remove(&key);
+      }
+    }
+  }
+
+  pub(super) fn media_download_in_flight(group_id: &str, msg_id: &str) -> bool {
+    let key = Self::media_download_key(group_id, msg_id);
+    match Self::media_download_claims().lock() {
+      Ok(set) => set.contains(&key),
+      Err(poisoned) => poisoned.into_inner().contains(&key),
+    }
+  }
+
+  /// Tunggu unduh latar belakang pesan ini selesai (terbatas), dipakai
+  /// jalur lazy penerusan ke anggota agar tidak mengunduh ulang.
+  pub(super) async fn wait_media_download(group_id: &str, msg_id: &str) {
+    for _ in 0..160 {
+      if !Self::media_download_in_flight(group_id, msg_id) {
+        return;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+  }
+
+  /// Unduh media http(s) satu pesan grup di latar belakang (paralel
+  /// terbatas maks 3 di cache_group_media_attachments), lalu perbarui
+  /// pesan + shared_files. Dipanggil SESUDAH pesan Done dengan teks,
+  /// hanya untuk grup (anggota lain yang membutuhkan berkasnya);
+  /// tampilan pengguna tidak menunggu ini.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn spawn_group_media_background_cache(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    provider_id: ProviderId,
+    proxy_url: Option<Url>,
+    cookie_header: String,
+    media: Vec<GroupMediaAttachment>,
+  ) {
+    let pending: Vec<GroupMediaAttachment> =
+      media.into_iter().filter(Self::media_needs_download).collect();
+    if pending.is_empty() {
+      return;
+    }
+    if !Self::try_claim_media_download(group_id, msg_id) {
+      return;
+    }
+    let mgr = Arc::clone(self);
+    let app = app.clone();
+    let group_id = group_id.to_string();
+    let msg_id = msg_id.to_string();
+    tauri::async_runtime::spawn(async move {
+      let app_data_dir = {
+        let locked = mgr.inner.lock().await;
+        locked.app_data_dir.clone()
+      };
+      let cached = Self::cache_group_media_attachments(
+        &app_data_dir,
+        &provider_id,
+        proxy_url.as_ref(),
+        &cookie_header,
+        pending,
+      )
+      .await;
+      mgr
+        .update_group_message_media(&app, &group_id, &msg_id, cached)
+        .await;
+      Self::release_media_download(&group_id, &msg_id);
+    });
+  }
+
+  /// Bangun MirrorMedia dari media pesan anggota untuk cermin IM.
+  /// Berkas berizin "owner" di shared_files tidak ikut ke Telegram.
+  /// Sumber berkas: local_path cache bila ada, data URL lama bila
+  /// masih tersisa, atau URL http(s) jarak jauh.
+  pub(super) fn mirror_media_for_group_message(
+    app_data_dir: &Path,
+    group: &GroupChatRecord,
+    media: &[GroupMediaAttachment],
+  ) -> Vec<crate::im_channel::MirrorMedia> {
+    let owner_locals: HashSet<&str> = group
+      .shared_files
+      .iter()
+      .filter(|f| f.permission == "owner")
+      .filter_map(|f| f.local_path.as_deref().map(str::trim))
+      .filter(|p| !p.is_empty())
+      .collect();
+    let owner_name_urls: HashSet<(&str, &str)> = group
+      .shared_files
+      .iter()
+      .filter(|f| f.permission == "owner" && !f.url.trim().is_empty())
+      .map(|f| (f.name.as_str(), f.url.trim()))
+      .collect();
+    let mut out = Vec::new();
+    for item in media {
+      let local_name = item
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+      if local_name.is_some_and(|lp| owner_locals.contains(lp)) {
+        continue;
+      }
+      let name = item
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(if item.kind.trim().is_empty() {
+          "berkas"
+        } else {
+          item.kind.trim()
+        })
+        .to_string();
+      if owner_name_urls.contains(&(name.as_str(), item.url.trim())) {
+        continue;
+      }
+      let local_path = local_name
+        .filter(|lp| Self::validate_media_cache_filename(lp).is_ok())
+        .map(|lp| app_data_dir.join("media_cache").join(lp))
+        .filter(|path| path.is_file());
+      let data = if local_path.is_none() && item.url.trim_start().starts_with("data:") {
+        Self::decode_data_url_bytes(item.url.trim()).map(|(_, bytes)| bytes)
+      } else {
+        None
+      };
+      let remote_url = if local_path.is_none()
+        && data.is_none()
+        && (item.url.starts_with("http://") || item.url.starts_with("https://"))
+      {
+        Some(item.url.trim().to_string())
+      } else {
+        None
+      };
+      if local_path.is_none() && data.is_none() && remote_url.is_none() {
+        continue;
+      }
+      let mime_type = item
+        .mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| Self::mime_from_cache_filename(&name).to_string());
+      let kind = if item.kind.trim().is_empty() {
+        crate::protocol_client::classify_media_kind(
+          item.url.trim(),
+          Some(mime_type.as_str()),
+          Some(name.as_str()),
+        )
+        .to_string()
+      } else {
+        item.kind.clone()
+      };
+      out.push(crate::im_channel::MirrorMedia {
+        name,
+        mime_type: Some(mime_type),
+        kind,
+        local_path,
+        data,
+        remote_url,
+      });
+    }
+    out
+  }
+
+  /// Bangun MirrorMedia dari lampiran pengguna (data_base64 dan/atau
+  /// local_path) untuk cermin IM pesan pengguna.
+  pub(super) fn mirror_media_from_uploads(
+    atts: &[crate::protocol_client::DirectUploadAttachment],
+  ) -> Vec<crate::im_channel::MirrorMedia> {
+    use base64::Engine as _;
+    let mut out = Vec::new();
+    for att in atts {
+      let local_path = att
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file());
+      let data = if local_path.is_none() && !att.data_base64.trim().is_empty() {
+        base64::engine::general_purpose::STANDARD
+          .decode(att.data_base64.trim())
+          .ok()
+      } else {
+        None
+      };
+      if local_path.is_none() && data.is_none() {
+        continue;
+      }
+      let mime_type = if att.mime_type.trim().is_empty() {
+        Self::mime_from_cache_filename(&att.name).to_string()
+      } else {
+        att.mime_type.trim().to_string()
+      };
+      let kind = crate::protocol_client::classify_media_kind(
+        "",
+        Some(mime_type.as_str()),
+        Some(att.name.as_str()),
+      )
+      .to_string();
+      out.push(crate::im_channel::MirrorMedia {
+        name: att.name.clone(),
+        mime_type: Some(mime_type),
+        kind,
+        local_path,
+        data,
+        remote_url: None,
+      });
+    }
+    out
   }
 
   pub(super) fn decode_data_url_bytes(raw_url: &str) -> Option<(String, Vec<u8>)> {
@@ -581,6 +897,12 @@ impl SessionManager {
     }
   }
 
+  /// Unduh + cache media http(s) secara paralel terbatas (maks 3
+  /// bersamaan), hasil per berkas: satu berkas gagal tidak menggagalkan
+  /// berkas lain dan placeholder-nya dipertahankan agar bisa dicoba
+  /// lagi lazy saat anggota penerima membutuhkannya. Urutan hasil sama
+  /// dengan urutan masukan (maks 10). Data URL ditulis lokal tanpa
+  /// jaringan; URL hasil tidak pernah berupa data URL inline.
   pub(super) async fn cache_group_media_attachments(
     app_data_dir: &Path,
     provider_id: &ProviderId,
@@ -588,118 +910,155 @@ impl SessionManager {
     cookie_header: &str,
     items: Vec<GroupMediaAttachment>,
   ) -> Vec<GroupMediaAttachment> {
-    use base64::Engine as _;
     if items.is_empty() {
       return items;
     }
     let cache_dir = app_data_dir.join("media_cache");
     let _ = std::fs::create_dir_all(&cache_dir);
-    let mut out = Vec::with_capacity(items.len().min(10));
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(3));
+    let jobs = items
+      .into_iter()
+      .take(10)
+      .map(|item| {
+        let semaphore = Arc::clone(&semaphore);
+        let cache_dir = cache_dir.clone();
+        let app_data_dir = app_data_dir.to_path_buf();
+        let provider_id = provider_id.clone();
+        let proxy_url = proxy_url.cloned();
+        let cookie_header = cookie_header.to_string();
+        async move {
+          // Permit hanya untuk unduh jaringan; berkas yang sudah lokal
+          // atau data URL tidak menahan antrean unduhan.
+          let _permit = if Self::media_needs_download(&item) {
+            semaphore.acquire_owned().await.ok()
+          } else {
+            None
+          };
+          Self::cache_one_group_media_attachment(
+            &app_data_dir,
+            &cache_dir,
+            &provider_id,
+            proxy_url.as_ref(),
+            &cookie_header,
+            item,
+          )
+          .await
+        }
+      })
+      .collect::<Vec<_>>();
+    let results = futures_util::future::join_all(jobs).await;
     let mut wrote_file = false;
-
-    for mut item in items.into_iter().take(10) {
-      if item.local_path.as_ref().is_some_and(|p| !p.is_empty()) {
-        out.push(item);
-        continue;
-      }
-      let trimmed_url = item.url.trim().to_string();
-      let mut fetched_mime = item.mime_type.clone();
-      let mut bytes_opt: Option<Vec<u8>> = None;
-
-      if let Some((mime, bytes)) = Self::decode_data_url_bytes(&trimmed_url) {
-        fetched_mime = Some(mime);
-        if bytes.len() <= 15 * 1024 * 1024 {
-          bytes_opt = Some(bytes);
-        }
-      } else if let Some(mut response) = crate::protocol_client::fetch_media_response(
-        proxy_url, provider_id, cookie_header, &trimmed_url,
-      )
-      .await
-      {
-        if let Some(content_type) = response
-          .headers()
-          .get(reqwest::header::CONTENT_TYPE)
-          .and_then(|value| value.to_str().ok())
-          .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
-          .filter(|value| !value.is_empty())
-        {
-          fetched_mime = Some(content_type);
-        }
-        if item.name.is_none() {
-          if let Some(disposition) = response
-            .headers()
-            .get(reqwest::header::CONTENT_DISPOSITION)
-            .and_then(|value| value.to_str().ok())
-          {
-            if let Some(index) = disposition.to_ascii_lowercase().find("filename=") {
-              let name = disposition[index + 9..]
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(['"', '\''])
-                .trim();
-              if !name.is_empty() {
-                item.name = Some(name.to_string());
-              }
-            }
-          }
-        }
-        let max_bytes = if item.kind == "image" { 10 } else { 25 } * 1024 * 1024;
-        bytes_opt = crate::protocol_client::read_media_bytes(&mut response, max_bytes).await;
-      }
-
-      if let Some(bytes) = bytes_opt {
-        let refined_kind = crate::protocol_client::classify_media_kind(
-          &trimmed_url,
-          fetched_mime.as_deref(),
-          item.name.as_deref(),
-        );
-        if item.kind == "file" || refined_kind != "file" {
-          item.kind = refined_kind.to_string();
-        }
-        let ext = Self::safe_media_cache_ext(
-          fetched_mime.as_deref(),
-          item.name.as_deref(),
-          &trimmed_url,
-        );
-        let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
-        let cache_path = cache_dir.join(&cache_name);
-        if std::fs::write(&cache_path, &bytes).is_ok() {
-          wrote_file = true;
-          item.local_path = Some(cache_name);
-          item.size_bytes = Some(bytes.len() as u64);
-          item.mime_type = fetched_mime.clone();
-          if item.text_preview.is_none() {
-            item.text_preview = Self::extract_utf8_text_preview(
-              &bytes,
-              fetched_mime.as_deref(),
-              item.name.as_deref(),
-              &trimmed_url,
-            );
-          }
-          if item.kind == "image" && bytes.len() <= 256 * 1024 {
-            let mime = fetched_mime
-              .as_deref()
-              .filter(|s| s.starts_with("image/"))
-              .unwrap_or("image/png");
-            item.url = format!(
-              "data:{};base64,{}",
-              mime,
-              base64::engine::general_purpose::STANDARD.encode(&bytes)
-            );
-          } else if trimmed_url.starts_with("data:") && (item.kind != "image" || bytes.len() > 256 * 1024) {
-            item.url.clear();
-          }
-        }
-      }
-
+    let mut out = Vec::with_capacity(results.len());
+    for (item, wrote) in results {
+      wrote_file |= wrote;
       out.push(item);
     }
     if wrote_file {
       Self::prune_media_cache_dir(&cache_dir);
     }
     out
+  }
+
+  /// Cache satu berkas media. Kembalikan (media, menulis_berkas_baru).
+  async fn cache_one_group_media_attachment(
+    app_data_dir: &Path,
+    cache_dir: &Path,
+    provider_id: &ProviderId,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    mut item: GroupMediaAttachment,
+  ) -> (GroupMediaAttachment, bool) {
+    if item
+      .local_path
+      .as_deref()
+      .map(str::trim)
+      .filter(|p| !p.is_empty())
+      .is_some()
+    {
+      Self::strip_inline_data_url(&mut item);
+      return (item, false);
+    }
+    let trimmed_url = item.url.trim().to_string();
+    if trimmed_url.starts_with("data:") {
+      return Self::cache_data_url_media(app_data_dir, item);
+    }
+    if !trimmed_url.starts_with("http://") && !trimmed_url.starts_with("https://") {
+      return (item, false);
+    }
+    let mut fetched_mime = item.mime_type.clone();
+    let mut bytes_opt: Option<Vec<u8>> = None;
+    if let Some(mut response) = crate::protocol_client::fetch_media_response(
+      proxy_url,
+      provider_id,
+      cookie_header,
+      &trimmed_url,
+    )
+    .await
+    {
+      if let Some(content_type) = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
+        .filter(|value| !value.is_empty())
+      {
+        fetched_mime = Some(content_type);
+      }
+      if item.name.is_none() {
+        if let Some(disposition) = response
+          .headers()
+          .get(reqwest::header::CONTENT_DISPOSITION)
+          .and_then(|value| value.to_str().ok())
+        {
+          if let Some(index) = disposition.to_ascii_lowercase().find("filename=") {
+            let name = disposition[index + 9..]
+              .split(';')
+              .next()
+              .unwrap_or("")
+              .trim()
+              .trim_matches(['"', '\''])
+              .trim();
+            if !name.is_empty() {
+              item.name = Some(name.to_string());
+            }
+          }
+        }
+      }
+      let max_bytes = if item.kind == "image" { 10 } else { 25 } * 1024 * 1024;
+      bytes_opt = crate::protocol_client::read_media_bytes(&mut response, max_bytes).await;
+    }
+    let Some(bytes) = bytes_opt else {
+      // Gagal unduh: placeholder metadata + URL jarak jauh tetap ada.
+      return (item, false);
+    };
+    let refined_kind = crate::protocol_client::classify_media_kind(
+      &trimmed_url,
+      fetched_mime.as_deref(),
+      item.name.as_deref(),
+    );
+    if item.kind == "file" || refined_kind != "file" {
+      item.kind = refined_kind.to_string();
+    }
+    let ext = Self::safe_media_cache_ext(fetched_mime.as_deref(), item.name.as_deref(), &trimmed_url);
+    let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+    if std::fs::write(cache_dir.join(&cache_name), &bytes).is_err() {
+      return (item, false);
+    }
+    item.local_path = Some(cache_name);
+    item.size_bytes = Some(bytes.len() as u64);
+    item.mime_type = fetched_mime.clone();
+    if item.text_preview.is_none() {
+      item.text_preview = Self::extract_utf8_text_preview(
+        &bytes,
+        fetched_mime.as_deref(),
+        item.name.as_deref(),
+        &trimmed_url,
+      );
+    }
+    // url tetap tautan http(s) jarak jauh (bukan data URL inline):
+    // snapshot membawa metadata + local_path + tautan itu saja.
+    item.url = trimmed_url;
+    (item, true)
   }
 
   #[cfg(desktop)]
@@ -807,18 +1166,10 @@ impl SessionManager {
       let resolved_mime = mime_opt
         .map(ToString::to_string)
         .unwrap_or_else(|| Self::mime_from_cache_filename(&cache_name).to_string());
-      let inline_url = if kind == "image" && bytes.len() <= 256 * 1024 {
-        format!(
-          "data:{};base64,{}",
-          resolved_mime,
-          base64::engine::general_purpose::STANDARD.encode(&bytes)
-        )
-      } else {
-        String::new()
-      };
+      // Tanpa data URL inline (lihat extract_and_cache di atas).
       out.push(GroupMediaAttachment {
         kind: kind.to_string(),
-        url: inline_url,
+        url: String::new(),
         mime_type: Some(resolved_mime),
         name: Some(att.name.clone()),
         local_path: Some(cache_name),
@@ -995,24 +1346,234 @@ impl SessionManager {
     (out, failures)
   }
 
-  /// Lampiran untuk satu giliran anggota. Sumber, berurutan:
-  /// 1. media pesan pengguna giliran ini,
-  /// 2. media hasil AI (semua jenis, bukan hanya visual) dari putaran
-  ///    yang sama yang sudah ter-cache,
-  /// 3. shared_files grup versi terakhir per nama yang belum pernah
-  ///    diterima anggota ini (opened_by) — jadi berkas AI/pengguna
-  ///    diteruskan juga ke anggota yang dibangunkan pada putaran/
-  ///    balasan berikutnya, bukan hanya putaran yang sama.
-  /// Berkas berizin "owner" tidak diteruskan. Anggota yang sudah
-  /// menerima versi yang sama tidak diunggahi ulang (dedup per
-  /// anggota+versi, tercatat di opened_by sesudah unggah berhasil).
-  pub(super) async fn load_user_turn_attachments(
+  /// Segarkan item placeholder dari media pesan di store (hasil unduh
+  /// latar belakang), dicocokkan per URL jarak jauh.
+  async fn refresh_media_items_from_store(
     &self,
     group_id: &str,
+    msg_id: &str,
+    items: &mut [GroupMediaAttachment],
+    indices: &[usize],
+  ) {
+    if indices.is_empty() {
+      return;
+    }
+    let stored_media = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+        .map(|m| m.media.clone())
+        .unwrap_or_default()
+    };
+    for idx in indices {
+      let Some(item) = items.get_mut(*idx) else {
+        continue;
+      };
+      if let Some(stored) = stored_media
+        .iter()
+        .find(|m| !m.url.is_empty() && m.url.trim() == item.url.trim())
+      {
+        *item = stored.clone();
+      }
+    }
+  }
+
+  /// Normalisasi teks untuk pencocokan penyebutan nama berkas:
+  /// huruf kecil, pemisah `_`/`-` menjadi spasi (pengguna sering
+  /// menulis "laporan akhir" untuk `laporan_akhir.pdf`).
+  fn normalize_attachment_mention_text(raw: &str) -> String {
+    raw.trim()
+      .to_lowercase()
+      .chars()
+      .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+      .collect()
+  }
+
+  /// Apakah `needle` muncul di `haystack` sebagai kata/frasa utuh
+  /// (bukan potongan kata lain, mis. "data" di dalam "database").
+  fn mention_contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+      return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+      let begin = start + pos;
+      let end = begin + needle.len();
+      let before_ok = haystack[..begin]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric());
+      let after_ok = haystack[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric());
+      if before_ok && after_ok {
+        return true;
+      }
+      start = begin + needle.chars().next().map_or(1, |c| c.len_utf8());
+    }
+    false
+  }
+
+  /// Berkas bersama lama hanya relevan bila namanya disebut di utas
+  /// sekarang: nama penuh (dengan ekstensi) atau nama tanpa ekstensi
+  /// yang cukup khas (minimal 4 karakter) disebut sebagai kata utuh.
+  pub(super) fn shared_file_mentioned_in(name: &str, texts: &[&str]) -> bool {
+    let normalized_name = Self::normalize_attachment_mention_text(name);
+    if normalized_name.is_empty() {
+      return false;
+    }
+    let stem = normalized_name
+      .rsplit_once('.')
+      .map(|(stem, _)| stem.trim())
+      .filter(|stem| stem.chars().count() >= 4);
+    texts.iter().any(|text| {
+      let normalized_text = Self::normalize_attachment_mention_text(text);
+      Self::mention_contains_word(&normalized_text, &normalized_name)
+        || stem.is_some_and(|stem| Self::mention_contains_word(&normalized_text, stem))
+    })
+  }
+
+  /// shared_files versi terakhir per nama yang namanya disebut di
+  /// utas sekarang, urut waktu dibuat. Berkas lama yang tidak
+  /// disebut tidak ikut lampiran otomatis. Izin "owner" tetap
+  /// dikembalikan agar pemanggil bisa melaporkan penahanannya.
+  pub(super) fn mentioned_shared_files<'a>(
+    shared_files: &'a [GroupSharedFile],
+    texts: &[&str],
+  ) -> Vec<&'a GroupSharedFile> {
+    let mut latest_by_name: HashMap<&str, &GroupSharedFile> = HashMap::new();
+    for f in shared_files {
+      let replace = latest_by_name
+        .get(f.name.as_str())
+        .is_none_or(|cur| f.version >= cur.version);
+      if replace {
+        latest_by_name.insert(f.name.as_str(), f);
+      }
+    }
+    let mut mentioned: Vec<&GroupSharedFile> = latest_by_name
+      .into_values()
+      .filter(|f| Self::shared_file_mentioned_in(&f.name, texts))
+      .collect();
+    mentioned.sort_by_key(|f| f.created_at_ms);
+    mentioned
+  }
+
+  /// Isi catatan sistem lampiran: peringatan batas/kegagalan
+  /// lampiran berdiri sendiri, bukan ditempel ke balasan anggota
+  /// (yang ikut dicerminkan ke Telegram). Baris dobel dibuang.
+  pub(super) fn attachment_system_note_content(notices: &[String]) -> Option<String> {
+    let mut lines: Vec<&str> = Vec::new();
+    for notice in notices {
+      for line in notice.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !lines.contains(&line) {
+          lines.push(line);
+        }
+      }
+    }
+    if lines.is_empty() {
+      None
+    } else {
+      Some(format!("Catatan sistem lampiran:\n{}", lines.join("\n")))
+    }
+  }
+
+  pub(super) fn is_attachment_system_note(
+    message: &GroupChatMessage,
     user_msg_id: &str,
+    content: &str,
+  ) -> bool {
+    message.role == "system"
+      && message.reply_to_id.as_deref() == Some(user_msg_id)
+      && message.content == content
+  }
+
+  /// Tempel peringatan lampiran sebagai pesan sistem terpisah di
+  /// grup (role "system", tanpa pengirim anggota): terlihat di
+  /// aplikasi, tidak menjadi balasan anggota, dan tidak dicerminkan
+  /// ke Telegram (cermin hanya untuk pesan assistant yang Done).
+  /// Isi yang sama untuk putaran yang sama hanya dicatat sekali,
+  /// walau beberapa anggota memuat lampiran yang sama.
+  pub(super) async fn append_group_attachment_system_note(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    user_msg_id: &str,
+    notices: &[String],
+  ) {
+    let Some(content) = Self::attachment_system_note_content(notices) else {
+      return;
+    };
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(g_idx) = locked.store.group_chats.iter().position(|g| g.id == group_id) else {
+        return;
+      };
+      if locked.store.group_chats[g_idx]
+        .messages
+        .iter()
+        .any(|m| Self::is_attachment_system_note(m, user_msg_id, &content))
+      {
+        return;
+      }
+      let topic_id = locked.store.group_chats[g_idx]
+        .messages
+        .iter()
+        .find(|m| m.id == user_msg_id)
+        .and_then(|m| m.topic_id.clone());
+      let note_id = Uuid::new_v4().hyphenated().to_string();
+      locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+        id: note_id.clone(),
+        role: "system".to_string(),
+        sender: None,
+        sender_name: "Sistem".to_string(),
+        content,
+        created_at_ms: now_ms(),
+        status: GroupReplyStatus::Done,
+        reply_to_id: Some(user_msg_id.to_string()),
+        kind: GroupMessageKind::Announcement,
+        topic_id,
+        ..Default::default()
+      });
+      if locked.persist_message(&note_id).is_err() {
+        locked.store.group_chats[g_idx]
+          .messages
+          .retain(|m| m.id != note_id);
+        return;
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
+  /// Lampiran otomatis untuk satu giliran anggota, dibatasi pada
+  /// media pesan/utas sekarang. Sumber, berurutan:
+  /// 1. media pesan pengguna giliran ini,
+  /// 2. media pesan yang dikutip pengguna dan pesan pemicu giliran
+  ///    anggota ini (reply_to placeholder-nya),
+  /// 3. media hasil AI (semua jenis, bukan hanya visual) dari
+  ///    putaran yang sama (task.user_msg_id sama),
+  /// 4. shared_files lama versi terakhir per nama HANYA bila namanya
+  ///    disebut di utas sekarang (pesan pengguna, kutipan, pemicu,
+  ///    atau balasan anggota putaran yang sama).
+  /// Berkas bersama lama yang tidak disebut tidak diunggah otomatis.
+  /// Berkas berizin "owner" tidak diteruskan (dilaporkan). Dedup
+  /// opened_by hanya untuk sumber otomatis putaran yang sama;
+  /// lampiran yang ditunjuk/disebut secara eksplisit dikirim lagi
+  /// karena memang dibutuhkan pada giliran ini.
+  pub(super) async fn load_user_turn_attachments(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    user_msg_id: &str,
+    member_msg_id: &str,
     member_key: &AccountKey,
   ) -> TurnAttachments {
-    let (app_data_dir, items, shared_ids, blocked_owner, mut failures) = {
+    let (app_data_dir, items, item_sources, shared_ids, blocked_owner, mut failures) = {
       let locked = self.inner.lock().await;
       self.sync_protected_shared_cache(&locked);
       let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
@@ -1037,22 +1598,79 @@ impl SessionManager {
         map
       };
       let mut items: Vec<GroupMediaAttachment> = Vec::new();
+      // Sumber tiap item (id pesan + pengirim) untuk unduh lazy:
+      // placeholder http(s) baru diunduh saat anggota penerima ini
+      // benar-benar membutuhkannya, dengan kredensial pengirimnya.
+      let mut item_sources: Vec<Option<(String, Option<AccountKey>)>> = Vec::new();
       let mut shared_ids: Vec<(String, String)> = Vec::new();
       let mut blocked_owner: Vec<String> = Vec::new();
       let mut failures: Vec<String> = Vec::new();
       let mut seen_paths: HashSet<String> = HashSet::new();
+      let mut seen_remote_urls: HashSet<String> = HashSet::new();
 
-      // 1+2: media pesan pengguna dan media AI putaran yang sama.
-      let mut candidates: Vec<GroupMediaAttachment> = Vec::new();
-      if let Some(um) = grp
+      // Teks utas sekarang untuk menentukan berkas bersama lama yang
+      // disebut: pesan pengguna, pesan yang dikutipnya, pesan
+      // pemicu giliran anggota ini, dan balasan anggota lain pada
+      // putaran yang sama.
+      let user_msg = grp
         .messages
         .iter()
-        .find(|m| m.id == user_msg_id && m.role == "user")
-      {
-        candidates.extend(um.media.iter().cloned());
+        .find(|m| m.id == user_msg_id && m.role == "user");
+      let quoted_msg = user_msg
+        .and_then(|um| um.reply_to_id.as_deref())
+        .and_then(|rid| grp.messages.iter().find(|m| m.id == rid));
+      let trigger_msg = grp
+        .messages
+        .iter()
+        .find(|m| m.id == member_msg_id)
+        .and_then(|m| m.reply_to_id.as_deref())
+        .filter(|rid| *rid != user_msg_id)
+        .and_then(|rid| grp.messages.iter().find(|m| m.id == rid));
+      let mut thread_texts: Vec<&str> = Vec::new();
+      if let Some(um) = user_msg {
+        thread_texts.push(um.content.as_str());
+      }
+      if let Some(qm) = quoted_msg {
+        thread_texts.push(qm.content.as_str());
+      }
+      if let Some(tm) = trigger_msg {
+        thread_texts.push(tm.content.as_str());
+      }
+      for m in grp.messages.iter().filter(|m| {
+        m.role == "assistant"
+          && m.task
+            .as_ref()
+            .is_some_and(|t| t.user_msg_id == user_msg_id)
+          && !m.content.trim().is_empty()
+      }) {
+        thread_texts.push(m.content.as_str());
+      }
+
+      // 1+2+3: media pesan pengguna, kutipan/pemicu (eksplisit), dan
+      // media AI putaran yang sama. Bendera terakhir menandai sumber
+      // eksplisit yang melewati dedup opened_by.
+      let mut candidates: Vec<(GroupMediaAttachment, String, Option<AccountKey>, bool)> =
+        Vec::new();
+      if let Some(um) = user_msg {
+        candidates.extend(
+          um.media
+            .iter()
+            .cloned()
+            .map(|att| (att, um.id.clone(), um.sender.clone(), true)),
+        );
+      }
+      for explicit_msg in [quoted_msg, trigger_msg].into_iter().flatten() {
+        candidates.extend(
+          explicit_msg
+            .media
+            .iter()
+            .cloned()
+            .map(|att| (att, explicit_msg.id.clone(), explicit_msg.sender.clone(), true)),
+        );
       }
       for m in grp.messages.iter().filter(|m| {
         m.role != "user"
+          && m.role != "system"
           && m.task
             .as_ref()
             .is_some_and(|t| t.user_msg_id == user_msg_id)
@@ -1060,9 +1678,18 @@ impl SessionManager {
           // Hasil anggota ini sendiri tidak diunggah balik kepadanya.
           && m.sender.as_ref() != Some(member_key)
       }) {
-        candidates.extend(m.media.iter().cloned());
+        candidates.extend(
+          m.media
+            .iter()
+            .cloned()
+            .map(|att| (att, m.id.clone(), m.sender.clone(), false)),
+        );
       }
-      for att in candidates {
+      for (att, source_msg_id, source_sender, explicit) in candidates {
+        if Self::media_needs_download(&att) && !seen_remote_urls.insert(att.url.trim().to_string())
+        {
+          continue;
+        }
         let path_key = att
           .local_path
           .as_deref()
@@ -1078,8 +1705,9 @@ impl SessionManager {
               blocked_owner.push(shared.name.clone());
               continue;
             }
-            if shared.opened_by.contains(member_key) {
-              // Versi ini sudah diterima anggota pada giliran lalu.
+            if !explicit && shared.opened_by.contains(member_key) {
+              // Versi ini sudah diterima anggota pada giliran lalu;
+              // sumber eksplisit (ditunjuk/dikutip) tetap dikirim.
               continue;
             }
             if !shared_ids.iter().any(|(id, _)| id == &shared.id) {
@@ -1088,44 +1716,36 @@ impl SessionManager {
           }
         }
         items.push(att);
+        item_sources.push(Some((source_msg_id, source_sender)));
       }
 
-      // 3: shared_files versi terakhir per nama, belum dibuka anggota.
-      let mut latest_by_name: HashMap<&str, &GroupSharedFile> = HashMap::new();
-      for f in &grp.shared_files {
-        let replace = latest_by_name
-          .get(f.name.as_str())
-          .is_none_or(|cur| f.version >= cur.version);
-        if replace {
-          latest_by_name.insert(f.name.as_str(), f);
-        }
-      }
-      let mut shared_latest: Vec<&GroupSharedFile> = latest_by_name.into_values().collect();
-      shared_latest.sort_by_key(|f| f.created_at_ms);
-      for f in shared_latest {
-        let Some(lp) = f
+      // 4: shared_files lama hanya bila namanya disebut di utas
+      // sekarang. Penyebutan eksplisit melewati dedup opened_by;
+      // berkas owner yang disebut tetap ditahan dan dilaporkan.
+      // Berkas yang disebut tetapi belum ter-cache lokal tetap masuk
+      // daftar agar kegagalannya dilaporkan, bukan dilewati diam-diam.
+      for f in Self::mentioned_shared_files(&grp.shared_files, &thread_texts) {
+        let lp = f
           .local_path
           .as_deref()
           .map(str::trim)
-          .filter(|s| !s.is_empty())
-        else {
-          continue;
-        };
-        if seen_paths.contains(lp) {
-          continue;
+          .filter(|s| !s.is_empty());
+        if let Some(lp) = lp {
+          if seen_paths.contains(lp) {
+            continue;
+          }
         }
         if f.permission == "owner" {
-          // Hanya laporkan bila berkasnya relevan dengan giliran ini
-          // (sudah ditangani di atas); sisanya diam-diam memang bukan
-          // untuk anggota.
+          if !blocked_owner.contains(&f.name) {
+            blocked_owner.push(f.name.clone());
+          }
           continue;
         }
-        if f.opened_by.contains(member_key) {
-          continue;
-        }
-        seen_paths.insert(lp.to_string());
-        if !shared_ids.iter().any(|(id, _)| id == &f.id) {
-          shared_ids.push((f.id.clone(), lp.to_string()));
+        if let Some(lp) = lp {
+          seen_paths.insert(lp.to_string());
+          if !shared_ids.iter().any(|(id, _)| id == &f.id) {
+            shared_ids.push((f.id.clone(), lp.to_string()));
+          }
         }
         items.push(GroupMediaAttachment {
           kind: if f.kind.trim().is_empty() {
@@ -1136,11 +1756,12 @@ impl SessionManager {
           url: f.url.clone(),
           mime_type: f.mime_type.clone(),
           name: Some(f.name.clone()),
-          local_path: Some(lp.to_string()),
+          local_path: lp.map(ToString::to_string),
           text_preview: None,
           size_bytes: f.size_bytes,
           sync_blob_sha256: None,
         });
+        item_sources.push(None);
       }
 
       if items.len() > 8 {
@@ -1150,6 +1771,7 @@ impl SessionManager {
             extra.name.as_deref().unwrap_or("berkas")
           ));
         }
+        item_sources.truncate(8);
         // shared_ids untuk berkas yang terpotong tidak ditandai dibuka.
         let kept_paths: HashSet<&str> = items
           .iter()
@@ -1160,11 +1782,158 @@ impl SessionManager {
       (
         locked.app_data_dir.clone(),
         items,
+        item_sources,
         shared_ids,
         blocked_owner,
         failures,
       )
     };
+    let mut items = items;
+    let mut item_sources = item_sources;
+    let mut shared_ids = shared_ids;
+    let mut blocked_owner = blocked_owner;
+    // Unduh lazy per pesan sumber, hanya berkas yang lolos batas dan
+    // benar-benar akan diteruskan ke anggota penerima ini. Bila unduh
+    // latar belakang pesan itu sedang berjalan, tunggu hasilnya dan
+    // pakai cache-nya; bila belum/tidak berjalan, unduh di sini
+    // (paralel maks 3, hasil dibangun ulang per berkas) lalu perbarui
+    // pesan + shared_files agar giliran berikutnya tinggal memakai
+    // cache. Kegagalan per berkas membiarkan placeholder-nya, yang
+    // kemudian dilaporkan load_cached_attachments_report.
+    let mut source_msg_ids: Vec<String> = Vec::new();
+    for source in item_sources.iter().flatten() {
+      if !source_msg_ids.contains(&source.0) {
+        source_msg_ids.push(source.0.clone());
+      }
+    }
+    for source_msg_id in source_msg_ids {
+      let pending_idx = |items: &[GroupMediaAttachment],
+                         sources: &[Option<(String, Option<AccountKey>)>]|
+       -> Vec<usize> {
+        items
+          .iter()
+          .enumerate()
+          .filter(|(idx, item)| {
+            Self::media_needs_download(item)
+              && sources
+                .get(*idx)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|(mid, _)| mid == &source_msg_id)
+          })
+          .map(|(idx, _)| idx)
+          .collect()
+      };
+      if pending_idx(&items, &item_sources).is_empty() {
+        continue;
+      }
+      if Self::media_download_in_flight(group_id, &source_msg_id) {
+        Self::wait_media_download(group_id, &source_msg_id).await;
+        self
+          .refresh_media_items_from_store(
+            group_id,
+            &source_msg_id,
+            &mut items,
+            &pending_idx(&items, &item_sources),
+          )
+          .await;
+      }
+      let pending = pending_idx(&items, &item_sources);
+      if pending.is_empty() {
+        continue;
+      }
+      if !Self::try_claim_media_download(group_id, &source_msg_id) {
+        // Unduh lain baru saja mulai; tunggu lalu ambil hasil cache-nya.
+        Self::wait_media_download(group_id, &source_msg_id).await;
+        self
+          .refresh_media_items_from_store(group_id, &source_msg_id, &mut items, &pending)
+          .await;
+        continue;
+      }
+      let sender = pending
+        .first()
+        .and_then(|idx| item_sources.get(*idx))
+        .and_then(|s| s.as_ref())
+        .and_then(|(_, sender)| sender.clone());
+      let (provider_id, proxy_url) = match &sender {
+        Some(sender_key) => {
+          let locked = self.inner.lock().await;
+          let proxy = Self::find_group_member_account_locked(&locked, sender_key)
+            .and_then(|acc| {
+              Self::resolve_account_effective_proxy(&locked.store, acc)
+                .ok()
+                .flatten()
+            });
+          (sender_key.provider_id.clone(), proxy)
+        }
+        None => (ProviderId::muse(), None),
+      };
+      let cookie_header = match &sender {
+        Some(sender_key) if !sender_key.provider_id.is_external() => self
+          .read_protocol_cookie_header_for_key(app, &base_account_key(sender_key))
+          .await
+          .unwrap_or_default(),
+        _ => String::new(),
+      };
+      let pending_items: Vec<GroupMediaAttachment> =
+        pending.iter().map(|idx| items[*idx].clone()).collect();
+      let cached = Self::cache_group_media_attachments(
+        &app_data_dir,
+        &provider_id,
+        proxy_url.as_ref(),
+        &cookie_header,
+        pending_items,
+      )
+      .await;
+      self
+        .update_group_message_media(app, group_id, &source_msg_id, cached.clone())
+        .await;
+      for (idx, cached_item) in pending.iter().zip(cached) {
+        items[*idx] = cached_item;
+      }
+      Self::release_media_download(group_id, &source_msg_id);
+    }
+    // Berkas yang baru ter-cache (latar belakang/lazy) kini punya
+    // shared_files: catat id-nya agar opened_by ditandai sesudah
+    // unggah berhasil, dan tahan yang ternyata berizin owner.
+    {
+      let locked = self.inner.lock().await;
+      if let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) {
+        let mut blocked_idx: Vec<usize> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+          let Some(lp) = item
+            .local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+          else {
+            continue;
+          };
+          let Some(shared) = grp
+            .shared_files
+            .iter()
+            .filter(|f| f.local_path.as_deref().map(str::trim) == Some(lp))
+            .max_by_key(|f| f.version)
+          else {
+            continue;
+          };
+          if shared.permission == "owner" {
+            blocked_owner.push(shared.name.clone());
+            blocked_idx.push(idx);
+          } else if !shared.opened_by.contains(member_key)
+            && !shared_ids.iter().any(|(id, _)| id == &shared.id)
+          {
+            shared_ids.push((shared.id.clone(), lp.to_string()));
+          }
+        }
+        for idx in blocked_idx.into_iter().rev() {
+          items.remove(idx);
+          if idx < item_sources.len() {
+            item_sources.remove(idx);
+          }
+        }
+      }
+    }
+    let _ = &item_sources;
     let (uploads, load_failures) =
       Self::load_cached_attachments_report(&app_data_dir, &items);
     failures.extend(load_failures);
@@ -1225,18 +1994,35 @@ impl SessionManager {
         return;
       }
       grp.metrics.attachments_opened += newly;
-      locked.persist_or_notify(MessageWrites::All);
+      // Jalur media: hanya metadata grup yang berubah, tidak ada pesan
+      // yang perlu ditulis ulang.
+      let no_messages: Vec<String> = Vec::new();
+      locked.persist_or_notify(MessageWrites::OnlyMany(&no_messages));
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
   }
 
-  /// Penanda terlihat untuk kegagalan/penolakan lampiran, ditempel di
-  /// pesan grup agar tidak terkesan berkas ikut terkirim.
+  /// Penanda terlihat untuk kegagalan/penolakan lampiran. Hasilnya
+  /// dicatat sebagai catatan sistem terpisah (lihat
+  /// append_group_attachment_system_note), bukan ditempel ke
+  /// balasan anggota, agar tidak terkesan berkas ikut terkirim dan
+  /// tidak ikut dicerminkan ke Telegram.
   pub(super) fn attachment_notice(
     failures: &[String],
     blocked_owner: &[String],
   ) -> Option<String> {
+    let dedup = |items: &[String]| -> Vec<&str> {
+      let mut out: Vec<&str> = Vec::new();
+      for item in items {
+        if !out.contains(&item.as_str()) {
+          out.push(item.as_str());
+        }
+      }
+      out
+    };
+    let failures = dedup(failures);
+    let blocked_owner = dedup(blocked_owner);
     let mut parts: Vec<String> = Vec::new();
     if !failures.is_empty() {
       parts.push(format!(
@@ -1765,7 +2551,7 @@ impl SessionManager {
             }
             let raw_text = m.text.clone();
             let (clean_text, _) = mgr
-              .process_reply_text_and_media(
+              .prepare_reply_text_and_media(
                 m.text,
                 Vec::new(),
                 &key.provider_id,
@@ -1876,7 +2662,13 @@ impl SessionManager {
                 any_new_or_grown = true;
               }
               if mutated {
-                if locked.persist().is_ok() {
+                let changed_ids: Vec<String> =
+                  push_events.iter().map(|(mid, _)| mid.clone()).collect();
+                let save_result = {
+                  let InnerState { storage, store, .. } = &mut *locked;
+                  storage.save(store, MessageWrites::OnlyMany(&changed_ids))
+                };
+                if save_result.is_ok() {
                   mgr.mark_store_dirty();
                   for (mid, payload) in push_events {
                     Self::spawn_self_hosted_event_push_with_media(
@@ -2076,6 +2868,7 @@ impl SessionManager {
         let mut emitted_snap: Option<ManagerSnapshot> = None;
         let mut push_events: Vec<(String, crate::self_hosted_sync::SyncEventPayload)> = Vec::new();
         let mut updated_action_msgs: Vec<(String, String)> = Vec::new();
+        let mut media_background_jobs: Vec<(String, Vec<GroupMediaAttachment>)> = Vec::new();
 
         let processed = {
           let mut out = Vec::with_capacity(snap.messages.len());
@@ -2092,7 +2885,7 @@ impl SessionManager {
             }
             let raw_media_empty = m.media.is_empty();
             let (clean_text, cached_media) = mgr
-              .process_reply_text_and_media(
+              .prepare_reply_text_and_media(
                 m.text,
                 m.media,
                 &member_key.provider_id,
@@ -2145,6 +2938,7 @@ impl SessionManager {
                     && !existing.content.contains(trimmed_clean)
                     && trimmed_clean.chars().count() > existing.content.trim().chars().count();
                   let mut new_media_added = false;
+                  let mut added_media: Vec<GroupMediaAttachment> = Vec::new();
                   for item in cached_media {
                     let dup = existing.media.iter().any(|em| {
                       (!item.url.is_empty() && em.url == item.url)
@@ -2155,9 +2949,13 @@ impl SessionManager {
                           .is_some_and(|(a, b)| a == b)
                     });
                     if !dup {
+                      added_media.push(item.clone());
                       existing.media.push(item);
                       new_media_added = true;
                     }
+                  }
+                  if !added_media.is_empty() {
+                    media_background_jobs.push((existing.id.clone(), added_media));
                   }
                   if text_grew || new_media_added {
                     if text_grew {
@@ -2186,6 +2984,9 @@ impl SessionManager {
                   continue;
                 }
                 let created_at_ms = if created_ms > 0 { created_ms } else { now_ms() };
+                if !cached_media.is_empty() {
+                  media_background_jobs.push((msg_id.clone(), cached_media.clone()));
+                }
                 let new_msg = GroupChatMessage {
                   id: msg_id.clone(),
                   role: "assistant".to_string(),
@@ -2223,7 +3024,13 @@ impl SessionManager {
                 any_new_or_grown = true;
               }
               if mutated {
-                if locked.persist().is_ok() {
+                let changed_ids: Vec<String> =
+                  push_events.iter().map(|(mid, _)| mid.clone()).collect();
+                let save_result = {
+                  let InnerState { storage, store, .. } = &mut *locked;
+                  storage.save(store, MessageWrites::OnlyMany(&changed_ids))
+                };
+                if save_result.is_ok() {
                   mgr.mark_store_dirty();
                   for (mid, payload) in push_events {
                     Self::spawn_self_hosted_event_push_with_media(
@@ -2250,6 +3057,19 @@ impl SessionManager {
         }
         if let Some(snap_out) = emitted_snap {
           mgr.emit_snapshot(&app_h, &snap_out);
+        }
+        // Pesan sudah tampil Done dengan teks + placeholder; unduh
+        // media menyusul di latar belakang untuk anggota lain.
+        for (mid, media) in media_background_jobs {
+          mgr.spawn_group_media_background_cache(
+            &app_h,
+            &group_id,
+            &mid,
+            member_key.provider_id.clone(),
+            proxy_url.clone(),
+            cookie_header.clone(),
+            media,
+          );
         }
         for (mid, txt) in updated_action_msgs {
           if let Some(pos) = deferred_action_msgs.iter().position(|(id, _)| id == &mid) {
@@ -2423,10 +3243,6 @@ impl SessionManager {
       let mut current_last_id = initial_last_event_id;
       let mut current_thread_url = bound_thread_url;
       let mut reconnects = 0usize;
-      let app_data_dir = {
-        let locked = mgr.inner.lock().await;
-        locked.app_data_dir.clone()
-      };
 
       'outer: loop {
         if *cancel_rx.borrow() {
@@ -2480,29 +3296,46 @@ impl SessionManager {
                 if m.created_at_ms > 0 && m.created_at_ms + 3_000 < turn_started_ms {
                   continue;
                 }
-                let clean_text = m.content.trim().to_string();
-                let combined_media = crate::protocol_cue::convert_attachments_to_media(
-                  proxy_url.as_ref(),
-                  &cookie_header,
-                  &clean_text,
-                  m.attachments,
-                )
-                .await;
-                let cached_media = if combined_media.is_empty() {
-                  Vec::new()
-                } else {
-                  Self::cache_group_media_attachments(
-                    &app_data_dir,
+                // Tanpa unduh di jalur tampil: lampiran Cue menjadi
+                // placeholder metadata + URL, unduhnya latar belakang
+                // sesudah pesan Done (convert lama mengunduh gambar
+                // menjadi data URL berurutan sebelum pesan tampil).
+                let placeholder_media: Vec<GroupMediaAttachment> = m
+                  .attachments
+                  .into_iter()
+                  .filter(|(url, _, _)| !url.trim().is_empty())
+                  .map(|(url, mime_type, name)| {
+                    let kind = crate::protocol_client::classify_media_kind(
+                      url.trim(),
+                      mime_type.as_deref(),
+                      name.as_deref(),
+                    );
+                    GroupMediaAttachment {
+                      kind: kind.to_string(),
+                      url: url.trim().to_string(),
+                      mime_type,
+                      name,
+                      local_path: None,
+                      text_preview: None,
+                      size_bytes: None,
+                      sync_blob_sha256: None,
+                    }
+                  })
+                  .collect();
+                let (clean_text, cached_media) = mgr
+                  .prepare_reply_text_and_media(
+                    m.content.trim().to_string(),
+                    placeholder_media,
                     &ProviderId::cue(),
                     proxy_url.as_ref(),
                     &cookie_header,
-                    combined_media,
                   )
-                  .await
-                };
+                  .await;
                 if clean_text.is_empty() && cached_media.is_empty() {
                   continue;
                 }
+                let media_job = cached_media.clone();
+                let mut media_target_msg_id: Option<String> = None;
 
                 let mut should_stop = false;
                 let mut emitted_snap: Option<ManagerSnapshot> = None;
@@ -2527,6 +3360,7 @@ impl SessionManager {
                           }
                         });
                       if let Some(idx) = existing_idx {
+                        media_target_msg_id = Some(g.messages[idx].id.clone());
                         let existing = &mut g.messages[idx];
                         if existing.remote_id.is_none() {
                           existing.remote_id = Some(m.id.clone());
@@ -2551,6 +3385,7 @@ impl SessionManager {
                         }
                       } else {
                         let created_at_ms = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
+                        media_target_msg_id = Some(format!("cue-grp-{}", m.id));
                         g.messages.push(GroupChatMessage {
                           id: format!("cue-grp-{}", m.id),
                           role: "assistant".to_string(),
@@ -2576,7 +3411,9 @@ impl SessionManager {
                         mutated = true;
                       }
                       if mutated {
-                        locked.persist_or_notify(MessageWrites::All);
+                        let changed_ids: Vec<String> =
+                          media_target_msg_id.clone().into_iter().collect();
+                        locked.persist_or_notify(MessageWrites::OnlyMany(&changed_ids));
                         emitted_snap = Some(Self::snapshot_from_locked(&locked));
                       }
                     }
@@ -2586,6 +3423,19 @@ impl SessionManager {
                 }
                 if let Some(snap) = emitted_snap {
                   mgr.emit_snapshot(&app_h, &snap);
+                }
+                if !should_stop {
+                  if let Some(target_msg_id) = media_target_msg_id {
+                    mgr.spawn_group_media_background_cache(
+                      &app_h,
+                      &group_id,
+                      &target_msg_id,
+                      ProviderId::cue(),
+                      proxy_url.clone(),
+                      cookie_header.clone(),
+                      media_job,
+                    );
+                  }
                 }
                 if should_stop {
                   cancelled_or_expired = true;
@@ -2654,6 +3504,33 @@ impl SessionManager {
     if media.is_empty() {
       return;
     }
+    // Data URL yang masih tersisa ditulis ke cache di luar lock agar
+    // store/snapshot tidak pernah membawa data URL inline.
+    let app_data_dir_pre = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
+    let media: Vec<GroupMediaAttachment> = media
+      .into_iter()
+      .map(|mut item| {
+        if item.url.trim_start().starts_with("data:") {
+          if item
+            .local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .is_some()
+          {
+            Self::strip_inline_data_url(&mut item);
+            item
+          } else {
+            Self::cache_data_url_media(&app_data_dir_pre, item).0
+          }
+        } else {
+          item
+        }
+      })
+      .collect();
     let snap = {
       let mut locked = self.inner.lock().await;
       let app_data_dir = locked.app_data_dir.clone();
@@ -2665,7 +3542,37 @@ impl SessionManager {
       };
       let sender = g.messages[m_idx].sender.clone();
       let sender_name = g.messages[m_idx].sender_name.clone();
-      g.messages[m_idx].media = media.clone();
+      // Gabung per berkas, bukan ganti seluruh vec: placeholder yang
+      // sudah tampil diperbarui hasil unduhnya, media lain di pesan
+      // yang sama (mis. dari watcher) tidak hilang/terdobel.
+      for item in &media {
+        let existing_idx = g.messages[m_idx].media.iter().position(|em| {
+          em.local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .is_some_and(|lp| item.local_path.as_deref().map(str::trim) == Some(lp))
+            || (!em.url.is_empty() && em.url.trim() == item.url.trim())
+        });
+        match existing_idx {
+          Some(idx) => {
+            let existing = &mut g.messages[m_idx].media[idx];
+            // Hasil gagal unduh (placeholder) tidak menimpa berkas
+            // yang sudah ter-cache.
+            if !(Self::media_needs_download(item)
+              && existing
+                .local_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .is_some())
+            {
+              *existing = item.clone();
+            }
+          }
+          None => g.messages[m_idx].media.push(item.clone()),
+        }
+      }
       // Media hasil AI yang sudah ter-cache (semua jenis: gambar,
       // video, audio, dokumen, berkas lain) menjadi berkas bersama
       // berversi agar diteruskan ke anggota berikutnya/balasan
@@ -2727,7 +3634,10 @@ impl SessionManager {
         });
       }
       Self::protect_shared_cache_names(&app_data_dir.join("media_cache"), &protected_names);
-      locked.persist_or_notify(MessageWrites::All);
+      // Jalur media: tulis hanya pesan ini, bukan seluruh riwayat di
+      // bawah lock (penyebab hang snapshot/persist sebelumnya).
+      let changed_ids = vec![msg_id.to_string()];
+      locked.persist_or_notify(MessageWrites::OnlyMany(&changed_ids));
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
