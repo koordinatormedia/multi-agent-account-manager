@@ -493,6 +493,9 @@ export interface GroupSharedSkill {
 export type GroupConversationMode = "free" | "meeting";
 export type GroupMessageKind = "free" | "directed" | "announcement" | "meeting";
 export interface GroupReaction { emoji: string; member?: AccountKey | null; memberName: string; createdAtMs: number }
+/** Kehadiran anggota pada pesan pemicu, diturunkan dari reaksi backend:
+ *  👍 setuju, ⏭️ lewati, 🤫/🔇/💤 diam (sah, bukan belum selesai). */
+export type GroupMemberPresence = "setuju" | "lewati" | "diam";
 export interface GroupTopic { id: string; title: string; createdAtMs: number; archived?: boolean }
 export interface GroupDecision { id: string; title: string; status: string; detail?: string; createdAtMs: number; updatedAtMs: number }
 export interface GroupSharedFile { id: string; name: string; kind: string; mimeType?: string | null; url: string; localPath?: string | null; sizeBytes?: number | null; version: number; uploadedByName: string; permission: string; openedBy?: AccountKey[]; createdAtMs: number }
@@ -723,6 +726,8 @@ export interface GroupChatMessage {
   replyToId?: string | null;
   kind?: GroupMessageKind;
   topicId?: string | null;
+  /** Hanya frontend: gelembung optimistis sebelum snapshot backend tiba. */
+  optimistic?: boolean;
   mentions?: AccountKey[];
   reactions?: GroupReaction[];
   readBy?: AccountKey[];

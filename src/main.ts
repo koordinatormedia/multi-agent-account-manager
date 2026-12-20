@@ -259,6 +259,7 @@ import type {
   GroupAutomationConfig,
   GroupChatMessage,
   GroupChatRecord,
+  GroupMemberPresence,
   GroupMessageKind,
   GroupMemberRole,
   GroupRelayTemplate,
@@ -1331,7 +1332,9 @@ async function buildUploadAttachmentsWithPdfText(
   return Promise.all(
     files.map(async (f) => {
       const b64 = f.dataBase64 ?? (f.textContent != null ? utf8ToBase64(f.textContent) : "");
-      let extractedText = f.extractedText;
+      // Berkas teks kecil selalu terkirim sebagai lampiran: base64 isi berkas
+      // + extractedText teksnya, tidak dilebur ke content pesan.
+      let extractedText = f.extractedText ?? (f.textContent != null ? f.textContent : undefined);
       const isPdf =
         f.mimeType.toLowerCase().includes("pdf") || f.name.toLowerCase().endsWith(".pdf");
       if (isPdf && !extractedText && b64) {
@@ -3695,6 +3698,10 @@ function computeDesktopSplitLayout(): {
 }
 let groupTargetPopoverOpen = false;
 const groupTaskSummaryExpanded: Record<string, boolean> = {};
+// Lipat papan grup & opsi composer per grup; undefined = bawaan platform
+// (mobile terlipat agar area pesan luas, desktop terbuka).
+const groupRoomBoardExpanded: Record<string, boolean> = {};
+const groupComposerOptionsExpanded: Record<string, boolean> = {};
 let groupStoppingId = "";
 type DesktopChatSortMode = "manual" | "recent";
 function loadDesktopChatSortMode(): DesktopChatSortMode {
@@ -4039,6 +4046,9 @@ const MODAL_INNER_SCROLL_SELECTORS = [
 function modalOverlayClass(): string {
   return shouldAnimateModal ? "inline-modal animate-in" : "inline-modal";
 }
+// State composer per grup+utas: kunci `${groupId}::${topicId ?? ""}` agar
+// draft/target/jenis/kutipan/lampiran tiap utas paralel tidak saling menimpa.
+// Utas "Semua utas" memakai topicId kosong.
 const groupDrafts: Record<string, string> = {};
 const groupReplyToMsgId: Record<string, string | null> = {};
 const groupAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
@@ -4046,6 +4056,106 @@ const groupTargets: Record<string, AccountKey[]> = {};
 const groupAutoChannels: Record<string, string[]> = {};
 const groupSelectedTemplateIds: Record<string, string> = {};
 const groupMessageKinds: Record<string, GroupMessageKind> = {};
+function groupComposerKey(groupId: string, topicId?: string | null): string {
+  return `${groupId}::${topicId ?? ""}`;
+}
+function activeGroupTopicId(groupId: string): string | null {
+  return snapshot?.groupChats.find((g) => g.id === groupId)?.activeTopicId ?? null;
+}
+function groupComposerKeyFor(groupId: string): string {
+  return groupComposerKey(groupId, activeGroupTopicId(groupId));
+}
+// Kunci kirim hanya selama invoke dan hanya untuk grup+utas itu, bukan global:
+// utas lain tetap bisa kirim, dan sesudah invoke selesai pengguna bisa langsung
+// mengirim pesan kedua selagi anggota masih berjalan.
+const groupSendingKeys = new Set<string>();
+// Enter/kirim kedua saat invoke utas yang sama masih jalan: diantrekan dan
+// dikirim berurutan begitu invoke pertama selesai, draft tidak hilang.
+const groupSendQueuedKeys = new Set<string>();
+function isGroupComposerSending(composerKey: string): boolean {
+  return groupSendingKeys.has(composerKey);
+}
+// Gelembung optimistis lokal per kunci composer; dibuang begitu pesan pengguna
+// yang sama muncul di snapshot backend (rekonsiliasi di prune di bawah).
+const groupOptimisticMessages: Record<string, GroupChatMessage[]> = {};
+const groupOptimisticConfirmedIds = new Set<string>();
+function pruneGroupOptimisticMessages(group: GroupChatRecord): GroupChatMessage[] {
+  const prefix = `${group.id}::`;
+  const kept: GroupChatMessage[] = [];
+  for (const key of Object.keys(groupOptimisticMessages)) {
+    if (!key.startsWith(prefix)) continue;
+    const list = (groupOptimisticMessages[key] ?? []).filter((opt) => {
+      const confirmed = groupOptimisticConfirmedIds.has(opt.id);
+      const matched = group.messages.some(
+        (m) =>
+          m.role === "user" &&
+          (m.topicId ?? null) === (opt.topicId ?? null) &&
+          m.createdAtMs >= opt.createdAtMs - 10000 &&
+          (m.content === opt.content ||
+            (confirmed && m.createdAtMs >= opt.createdAtMs - 2000))
+      );
+      const expired = confirmed && Date.now() - opt.createdAtMs > 60000;
+      if (matched || expired) {
+        groupOptimisticConfirmedIds.delete(opt.id);
+        return false;
+      }
+      return true;
+    });
+    if (list.length > 0) {
+      groupOptimisticMessages[key] = list;
+      kept.push(...list);
+    } else {
+      delete groupOptimisticMessages[key];
+    }
+  }
+  return kept.sort((a, b) => a.createdAtMs - b.createdAtMs);
+}
+function groupTopicTitle(group: GroupChatRecord, topicId?: string | null): string | null {
+  if (!topicId) return null;
+  return (group.topics ?? []).find((tp) => tp.id === topicId)?.title ?? null;
+}
+function renderGroupThreadPillHtml(group: GroupChatRecord, topicId?: string | null): string {
+  if (!topicId) return "";
+  const title = groupTopicTitle(group, topicId) ?? t("Utas");
+  return `<span class="group-thread-pill" title="#${escapeHtml(title)}">#${escapeHtml(title)}</span>`;
+}
+// Cuplikan kutipan: isi teks, atau nama berkas untuk pesan lampiran-saja.
+function groupMessageQuoteSnippet(msg: GroupChatMessage): string {
+  const text = msg.content.replace(/\s+/g, " ").trim();
+  if (text) return text.slice(0, 120);
+  const names = (msg.media ?? []).map((m) => m.name?.trim()).filter(Boolean);
+  return names.length > 0 ? names.join(", ") : "";
+}
+function groupMessageQuotable(msg: GroupChatMessage): boolean {
+  return Boolean(msg.content.trim()) || (msg.media?.length ?? 0) > 0;
+}
+// Reaksi backend pada pesan pemicu: setuju/lewati/diam. Diam itu sah dan
+// selesai, bukan "belum menjawab".
+function groupReactionPresence(emoji: string): GroupMemberPresence | null {
+  if (emoji === "👍" || emoji === "✅") return "setuju";
+  if (emoji.startsWith("⏭") || emoji === "⏩") return "lewati";
+  if (["🤫", "🔇", "💤", "🙊", "🤐"].includes(emoji)) return "diam";
+  return null;
+}
+function groupPresenceLabel(presence: GroupMemberPresence): string {
+  return presence === "setuju" ? t("Setuju") : presence === "lewati" ? t("Lewati") : t("Diam");
+}
+function groupPresenceEmoji(presence: GroupMemberPresence): string {
+  return presence === "setuju" ? "👍" : presence === "lewati" ? "⏭️" : "🤫";
+}
+// Kehadiran per anggota dari reaksi pada satu pesan pemicu.
+function groupTriggerPresence(
+  trigger: GroupChatMessage | undefined
+): Map<string, { presence: GroupMemberPresence; name: string; member: AccountKey | null }> {
+  const out = new Map<string, { presence: GroupMemberPresence; name: string; member: AccountKey | null }>();
+  for (const r of trigger?.reactions ?? []) {
+    const presence = groupReactionPresence(r.emoji);
+    if (!presence) continue;
+    const key = r.member ? `${r.member.providerId}::${r.member.uuid}` : `name:${r.memberName}`;
+    out.set(key, { presence, name: r.memberName, member: r.member ?? null });
+  }
+  return out;
+}
 let groupTaskFilter: "all" | GroupTaskCardStatus = "all";
 let drawerTaskFormOpen = false;
 let drawerTaskTitleDraft = "";
@@ -4059,7 +4169,6 @@ type ChatScrollState = {
 };
 const chatScrollStates: Record<string, ChatScrollState> = {};
 const forceChatScrollBottomKeys = new Set<string>();
-let groupSending = false;
 let imeComposing = false;
 let lastCompositionEndMs = 0;
 let pendingRenderAfterComposition = false;
@@ -8163,13 +8272,37 @@ async function setModal(
 // terdelegasi agar tetap hidup sesudah render ulang.
 if (typeof document !== "undefined") {
   document.addEventListener("click", (ev) => {
-    const el = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-room-action],[data-room-react],[data-group-kind]");
+    const targetEl = ev.target as HTMLElement | null;
+    if (targetEl?.closest("[data-room-board-toggle]") && snapshot?.activeGroupId) {
+      const gid = snapshot.activeGroupId;
+      const current = groupRoomBoardExpanded[gid] ?? !isMobilePlatform(snapshot.platform);
+      groupRoomBoardExpanded[gid] = !current;
+      const grp = snapshot.groupChats.find((g) => g.id === gid);
+      const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
+      if (liveSlot && grp) {
+        liveSlot.innerHTML = renderGroupLiveStatusSlotHtml(snapshot, grp);
+        bindGroupLiveStatusEvents();
+      }
+      return;
+    }
+    const optionsToggle = targetEl?.closest<HTMLElement>("[data-composer-options-toggle]");
+    if (optionsToggle && snapshot?.activeGroupId) {
+      const gid = snapshot.activeGroupId;
+      const next = !(groupComposerOptionsExpanded[gid] ?? false);
+      groupComposerOptionsExpanded[gid] = next;
+      document.querySelector<HTMLElement>(".group-composer")?.classList.toggle("options-collapsed", !next);
+      optionsToggle.setAttribute("aria-expanded", next ? "true" : "false");
+      const caret = optionsToggle.querySelector(".group-task-summary-caret");
+      if (caret) caret.textContent = next ? "▼" : "▶";
+      return;
+    }
+    const el = targetEl?.closest<HTMLElement>("[data-room-action],[data-room-react],[data-group-kind]");
     if (!el || !snapshot?.activeGroupId) return;
     const gid = snapshot.activeGroupId;
     const group = snapshot.groupChats.find((g) => g.id === gid);
     if (!group) return;
     if (el.dataset.groupKind) {
-      groupMessageKinds[gid] = el.dataset.groupKind as GroupMessageKind;
+      groupMessageKinds[groupComposerKeyFor(gid)] = el.dataset.groupKind as GroupMessageKind;
       render();
       return;
     }
@@ -14508,7 +14641,13 @@ function getRecentMessagesForOwner(state: ManagerSnapshot, owner: string): Group
   return [];
 }
 
-function chatPage(state: ManagerSnapshot, owner: string, recent: GroupChatMessage[], query: string) {
+function chatPage(
+  state: ManagerSnapshot,
+  owner: string,
+  recent: GroupChatMessage[],
+  query: string,
+  filter?: (m: GroupChatMessage) => boolean
+) {
   const start = state.historyStarts?.[owner] ?? 0;
   if (earlierMessages && earlierMessages.owner !== owner) {
     earlierMessages = null;
@@ -14540,17 +14679,25 @@ function chatPage(state: ManagerSnapshot, owner: string, recent: GroupChatMessag
   }
   const loaded = earlierMessages?.messages ?? [];
   const before = earlierMessages ? earlierMessages.from : start;
-  const matches = (m: GroupChatMessage) =>
-    m.content.toLowerCase().includes(query) || (m.senderName ?? "").toLowerCase().includes(query);
-  const messages = query ? recent.filter(matches) : recent;
-  const history = query ? loaded.filter(matches) : loaded;
+  const matchesQuery = (m: GroupChatMessage) =>
+    !query ||
+    m.content.toLowerCase().includes(query) ||
+    (m.senderName ?? "").toLowerCase().includes(query) ||
+    (m.media ?? []).some((x) => (x.name ?? "").toLowerCase().includes(query));
+  const matches = (m: GroupChatMessage) => matchesQuery(m) && (!filter || filter(m));
+  const messages = recent.filter(matches);
+  const history = loaded.filter(matches);
+  const totalPool = [...recent, ...loaded].filter((m) => !filter || filter(m));
   return {
     owner, messages, history, before,
-    visible: messages.length + history.length, total: recent.length + loaded.length,
+    visible: messages.length + history.length, total: totalPool.length,
   };
 }
 
-function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>): string {
+function renderHistory(
+  { owner, before, history }: ReturnType<typeof chatPage>,
+  group?: GroupChatRecord
+): string {
   const button = before > 0
     ? `<button class="mini-link-btn" type="button" data-history-owner="${escapeHtml(owner)}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
     : "";
@@ -14560,7 +14707,7 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
     const content = message.noteActions?.length ? stripNoteActionBlocksForDisplay(message.content) : message.content;
     return `<div class="group-msg ${role}" data-msg-id="${escapeHtml(message.id)}">
       <div class="group-msg-col">
-        <div class="group-msg-head">${escapeHtml(name)} · ${escapeHtml(formatChatDividerTime(message.createdAtMs))}</div>
+        <div class="group-msg-head">${escapeHtml(name)} · ${escapeHtml(formatChatDividerTime(message.createdAtMs))}${group ? renderGroupThreadPillHtml(group, message.topicId ?? null) : ""}</div>
         <div class="group-bubble ${role}">
           <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content || message.error || "", [])}</div>
           ${renderMessageMediaHtml(message.media ?? [])}
@@ -16215,45 +16362,29 @@ function formatComposerHintText(
   draft: string,
   selectedTargets: AccountKey[],
   members: Array<{ key: AccountKey; alias: string; categoryId: string }>,
-  selectedAutoChannels: Array<{ id: string; label: string }> = []
+  selectedAutoChannels: Array<{ id: string; label: string }> = [],
+  kind: GroupMessageKind = "free",
+  hasQuote = false
 ): string {
+  // Hint harus sama dengan perilaku backend berbasis kejadian, tidak lebih longgar.
+  if (kind === "announcement") {
+    return t("Pengumuman: tidak ada yang dibangunkan untuk menjawab.");
+  }
+  if (kind === "meeting") {
+    return t("Rapat: anggota bergiliran sampai selesai atau Hentikan ditekan.");
+  }
   const inline = extractComposerAtMentions(draft, members);
-  const unlimitedHint = "Obrolan bebas: yang disebut menjawab, yang lain boleh setuju/lewati";
-  if (inline.hasMention) {
-    if (inline.isAll) {
-      return t("检测到 @全体成员：{0}", unlimitedHint);
-    }
-    const inlineCats = new Set(
-      inline.targets
-        .map((tk) => members.find((m) => sameAccountKey(m.key, tk))?.categoryId)
-        .filter((x): x is string => Boolean(x))
-    );
-    const extraAuto = selectedAutoChannels.filter((c) => !inlineCats.has(c.id));
-    if (extraAuto.length > 0) {
-      return t(
-        "检测到正文 @{0}：由其先答，并同时转发给 {1}；{2}",
-        inline.labels.join("、@"),
-        extraAuto.map((c) => t("{0}(自动选号)", c.label)).join("、"),
-        unlimitedHint
-      );
-    }
-    return t("检测到正文 @{0}：由其先答；{1}", inline.labels[0] ?? "", unlimitedHint);
+  const hasTarget =
+    inline.hasMention || selectedTargets.length > 0 || selectedAutoChannels.length > 0 || hasQuote;
+  if (kind === "directed") {
+    return hasTarget
+      ? t("Terarah: hanya yang disebut/dibalas yang menjawab.")
+      : t("Terarah butuh target: pilih anggota, ketik @mention, atau kutip pesan dulu — tanpa itu pesan tidak dikirim.");
   }
-  const hasExplicit = selectedTargets.length > 0;
-  const hasAuto = selectedAutoChannels.length > 0;
-  if (hasExplicit || hasAuto) {
-    const parts: string[] = [];
-    for (const t of selectedTargets) {
-      parts.push(
-        `@${members.find((m) => sameAccountKey(m.key, t))?.alias ?? t.uuid.slice(0, 6)}`
-      );
-    }
-    for (const ac of selectedAutoChannels) {
-      parts.push(t("{0}(自动按额度选号)", ac.label));
-    }
-    return t("由 {0} 先答；{1}", parts[0] ?? "", unlimitedHint);
-  }
-  return "Obrolan bebas bawaan; ketik @ untuk menyebut anggota, atau pilih Terarah/Pengumuman/Rapat";
+  // Bebas berbasis kejadian.
+  return hasTarget
+    ? t("Bebas: hanya yang disebut/dibalas yang dibangunkan; yang lain diam dan tidak dibangunkan.")
+    : t("Bebas: tanpa sebutan hanya peserta utas ini yang dibangunkan (utas baru semua diundang sekali); diam = tidak dibangunkan.");
 }
 
 function getLatestRoundCompletedReplies(
@@ -16332,7 +16463,13 @@ function renderGroupStopButtonHtml(group: GroupChatRecord, inline = false): stri
 
 
 function groupKindLabel(kind: GroupMessageKind | undefined): string {
-  return kind === "directed" ? "Terarah" : kind === "announcement" ? "Pengumuman" : kind === "meeting" ? "Rapat" : "Bebas";
+  return kind === "directed" ? t("Terarah") : kind === "announcement" ? t("Pengumuman") : kind === "meeting" ? t("Rapat") : t("Bebas");
+}
+function currentGroupMessageKind(group: GroupChatRecord): GroupMessageKind {
+  return (
+    groupMessageKinds[groupComposerKey(group.id, group.activeTopicId ?? null)] ??
+    (group.conversationMode === "meeting" ? "meeting" : "free")
+  );
 }
 
 function renderGroupRoomBoardHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
@@ -16345,48 +16482,120 @@ function renderGroupRoomBoardHtml(state: ManagerSnapshot, group: GroupChatRecord
   const memory = group.groupMemory ?? [];
   const m = group.metrics;
   const avgWait = m && m.waitSamples > 0 ? Math.round(m.totalWaitMs / m.waitSamples / 1000) : 0;
+  const lastTrigger =
+    [...group.messages].reverse().find(
+      (x) => x.role === "user" && (!group.activeTopicId || (x.topicId ?? null) === group.activeTopicId)
+    ) ?? [...group.messages].reverse().find((x) => x.role === "user");
+  const triggerPresence = groupTriggerPresence(lastTrigger);
   const memberStatus = group.members.map((mem) => {
     const meta = resolveMemberMeta(state, mem);
     const latest = [...group.messages].reverse().find((x) => x.sender && sameAccountKey(x.sender, mem));
-    const status = meta.loggedOut ? "offline" : latest?.status === "streaming" ? "menulis" : latest?.status === "sending" ? "berpikir" : latest?.status === "queued" ? "menunggu" : latest?.status === "waiting_approval" ? "menunggu izin" : "hadir";
+    const running = latest?.status === "streaming" || latest?.status === "sending" || latest?.status === "queued" || latest?.status === "waiting_approval";
+    const presence = triggerPresence.get(`${mem.providerId}::${mem.uuid}`)?.presence;
+    const legacyPresence: GroupMemberPresence | null =
+      latest?.status === "done" && latest.content.trim() === "Setuju." ? "setuju"
+      : latest?.status === "done" && latest.content.trim() === "Lewati." ? "lewati"
+      : null;
+    const shownPresence = !running ? presence ?? legacyPresence : null;
+    const status = meta.loggedOut ? "offline"
+      : latest?.status === "streaming" ? t("menulis")
+      : latest?.status === "sending" ? t("berpikir")
+      : latest?.status === "queued" ? t("menunggu")
+      : latest?.status === "waiting_approval" ? t("menunggu izin")
+      : shownPresence ? `${groupPresenceEmoji(shownPresence)} ${groupPresenceLabel(shownPresence)}`
+      : t("hadir");
     const isCoord = group.coordinator && sameAccountKey(group.coordinator, mem);
-    return `<span class="group-round-chip"><span class="group-round-name">${escapeHtml(meta.alias)}${isCoord ? " · koordinator" : ""}</span><span class="group-round-badge">${status}</span><button class="mini-btn" data-room-action="skip_member" data-room-uuid="${escapeHtml(mem.uuid)}" type="button">Lewati</button></span>`;
+    return `<span class="group-round-chip${shownPresence === "diam" ? " silent" : ""}"><span class="group-round-name">${escapeHtml(meta.alias)}${isCoord ? ` · ${escapeHtml(t("koordinator"))}` : ""}</span><span class="group-round-badge">${escapeHtml(status)}</span><button class="mini-btn" data-room-action="skip_member" data-room-uuid="${escapeHtml(mem.uuid)}" type="button">${escapeHtml(t("Lewati"))}</button></span>`;
   }).join("");
-  return `<div class="group-task-summary-bar expanded">
+  const boardExpanded = groupRoomBoardExpanded[group.id] ?? !isMobilePlatform(state.platform);
+  const latestByMemberStatus = group.members.map((mem) =>
+    [...group.messages].reverse().find((x) => x.sender && sameAccountKey(x.sender, mem))?.status
+  );
+  const writingCount = latestByMemberStatus.filter((st) => st === "streaming" || st === "sending").length;
+  const queuedCount = latestByMemberStatus.filter((st) => st === "queued").length;
+  const silentCount = [...triggerPresence.values()].filter((v) => v.presence === "diam").length;
+  const boardSummary = [
+    group.activeTopicId ? `#${groupTopicTitle(group, group.activeTopicId) ?? t("Utas")}` : "",
+    t("{0} anggota", group.members.length),
+    writingCount > 0 ? t("{0} menulis", writingCount) : "",
+    queuedCount > 0 ? t("{0} antre", queuedCount) : "",
+    silentCount > 0 ? t("{0} diam", silentCount) : "",
+    pinnedTasks.length > 0 ? t("{0} tugas", pinnedTasks.length) : "",
+    decisions.length > 0 ? t("{0} keputusan", decisions.length) : "",
+    files.length > 0 ? t("{0} berkas", files.length) : "",
+  ].filter(Boolean).join(" · ");
+  if (!boardExpanded) {
+    return `<div class="group-task-summary-bar group-room-board collapsed">
+    <button class="group-room-board-toggle" data-room-board-toggle="1" type="button" aria-expanded="false">
+      <span class="group-task-summary-caret">▶</span>
+      <span class="group-task-summary-label">${escapeHtml(t("Papan grup"))} · ${escapeHtml(mode === "meeting" ? t("Rapat") : t("Bebas"))}</span>
+      <span class="group-task-summary-meta">${escapeHtml(boardSummary)}</span>
+      <span class="group-room-board-open">${escapeHtml(t("Buka"))}</span>
+    </button>
+  </div>`;
+  }
+  return `<div class="group-task-summary-bar expanded group-room-board">
     <div class="group-task-summary-head">
-      <span class="group-task-summary-label">Papan grup terpin · ${mode === "meeting" ? "Rapat bergiliran" : "Obrolan bebas"}</span>
-      <button class="mini-btn" data-room-action="set_mode" data-room-mode="${mode === "meeting" ? "free" : "meeting"}" type="button">${mode === "meeting" ? "Ke bebas" : "Ke rapat"}</button>
-      <button class="mini-btn" data-room-action="set_agenda" type="button">Agenda</button>
-      <button class="mini-btn" data-room-action="add_decision" type="button">+ Keputusan</button>
-      <button class="mini-btn" data-room-action="upsert_task" type="button">+ Tugas</button>
-      <button class="mini-btn" data-room-action="create_topic" type="button">+ Utas</button>
-      <button class="mini-btn" data-room-action="add_memory" type="button">+ Memori grup</button>
-      <button class="mini-btn" data-room-action="add_skill" type="button">Bagikan skill</button>
-      <button class="mini-btn" data-room-action="set_coordinator" type="button">Koordinator</button>
+      <button class="group-room-board-toggle" data-room-board-toggle="1" type="button" aria-expanded="true">
+        <span class="group-task-summary-caret">▼</span>
+        <span class="group-task-summary-label">${escapeHtml(t("Papan grup"))} · ${escapeHtml(mode === "meeting" ? t("Rapat bergiliran") : t("Obrolan bebas"))}</span>
+        <span class="group-room-board-open">${escapeHtml(t("Tutup"))}</span>
+      </button>
+      <button class="mini-btn" data-room-action="set_mode" data-room-mode="${mode === "meeting" ? "free" : "meeting"}" type="button">${escapeHtml(mode === "meeting" ? t("Ke bebas") : t("Ke rapat"))}</button>
+      <button class="mini-btn" data-room-action="set_agenda" type="button">${escapeHtml(t("Agenda"))}</button>
+      <button class="mini-btn" data-room-action="add_decision" type="button">${escapeHtml(t("+ Keputusan"))}</button>
+      <button class="mini-btn" data-room-action="upsert_task" type="button">${escapeHtml(t("+ Tugas"))}</button>
+      <button class="mini-btn" data-room-action="create_topic" type="button">${escapeHtml(t("+ Utas"))}</button>
+      <button class="mini-btn" data-room-action="add_memory" type="button">${escapeHtml(t("+ Memori grup"))}</button>
+      <button class="mini-btn" data-room-action="add_skill" type="button">${escapeHtml(t("Bagikan skill"))}</button>
+      <button class="mini-btn" data-room-action="set_coordinator" type="button">${escapeHtml(t("Koordinator"))}</button>
     </div>
+    <div class="group-room-board-body">
     ${group.agenda ? `<div class="group-task-summary-row"><span class="group-task-summary-title">Agenda: ${escapeHtml(group.agenda)}</span></div>` : ""}
     <div class="group-round-chips">${memberStatus}</div>
-    ${topics.length ? `<div class="group-round-chips"><button class="group-target-chip ${!group.activeTopicId ? "active" : ""}" data-room-action="select_topic" data-room-id="" type="button">Semua utas</button>${topics.map((t) => `<button class="group-target-chip ${group.activeTopicId === t.id ? "active" : ""}" data-room-action="select_topic" data-room-id="${escapeHtml(t.id)}" type="button">#${escapeHtml(t.title)}</button>`).join("")}</div>` : ""}
+    ${topics.length ? `<div class="group-round-chips"><button class="group-target-chip ${!group.activeTopicId ? "active" : ""}" data-room-action="select_topic" data-room-id="" type="button">${escapeHtml(t("Semua utas"))}</button>${topics.map((t) => `<button class="group-target-chip ${group.activeTopicId === t.id ? "active" : ""}" data-room-action="select_topic" data-room-id="${escapeHtml(t.id)}" type="button">#${escapeHtml(t.title)}</button>`).join("")}</div>` : ""}
     ${decisions.map((d) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Keputusan [${escapeHtml(d.status)}]: ${escapeHtml(d.title)} ${escapeHtml(d.detail ?? "")}</span><button class="mini-btn" data-room-action="delete_decision" data-room-id="${escapeHtml(d.id)}" type="button">Hapus</button></div>`).join("")}
     ${pinnedTasks.map((c) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Tugas: ${escapeHtml(tBackend(c.title))} · ${escapeHtml(c.currentOwnerName || "-")} · peninjau ${escapeHtml(c.reviewerName || "-")}${c.deadlineMs ? ` · tenggat ${new Date(c.deadlineMs).toLocaleDateString("id-ID")}` : ""}${c.definitionOfDone ? ` · selesai bila ${escapeHtml(c.definitionOfDone)}` : ""}</span></div>`).join("")}
     ${files.slice(-6).map((f) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Berkas bersama: ${escapeHtml(f.name)} v${f.version}${f.sizeBytes ? ` · ${Math.round(f.sizeBytes / 1024)} KB` : ""} · izin ${escapeHtml(f.permission)} · dibuka ${f.openedBy?.length ?? 0}</span>${renderMessageMediaHtml([{ kind: f.kind, url: f.url, mimeType: f.mimeType, name: f.name, localPath: f.localPath, sizeBytes: f.sizeBytes }])}<button class="mini-btn" data-room-action="mark_file_opened" data-room-id="${escapeHtml(f.id)}" type="button">Tandai dibuka</button><button class="mini-btn" data-room-action="set_file_permission" data-room-id="${escapeHtml(f.id)}" data-room-perm="${f.permission === "owner" ? "group" : "owner"}" type="button">${f.permission === "owner" ? "Izinkan grup" : "Khusus pemilik"}</button></div>`).join("")}
     ${skills.map((sk) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Skill: ${escapeHtml(tBackend(sk.name))} v${escapeHtml(sk.version || "1")} · sumber ${escapeHtml(sk.source || "-")} · lisensi ${escapeHtml(sk.license || "-")} · dependensi ${escapeHtml((sk.dependencies ?? []).join(", ") || "-")} · keamanan ${escapeHtml(sk.securityScan || "belum dipindai")} · ${sk.approvedByOwner || !sk.source ? "disetujui" : "menunggu persetujuan pemilik"}</span>${!sk.approvedByOwner && sk.source ? `<button class="mini-btn" data-room-action="approve_skill" data-room-id="${escapeHtml(sk.id)}" type="button">Setujui skill</button>` : ""}</div>`).join("")}
     ${memory.map((it) => `<div class="group-task-summary-row"><span class="group-task-summary-title">Memori grup [${escapeHtml(it.permission)}]: ${escapeHtml(it.title)} — ${escapeHtml(it.content)}</span><button class="mini-btn" data-room-action="set_memory_permission" data-room-id="${escapeHtml(it.id)}" data-room-perm="${it.permission === "owner" ? "group" : "owner"}" type="button">${it.permission === "owner" ? "Izinkan grup" : "Khusus pemilik"}</button><button class="mini-btn" data-room-action="delete_memory" data-room-id="${escapeHtml(it.id)}" type="button">Hapus</button></div>`).join("")}
     ${m ? `<div class="group-task-summary-row"><span class="group-task-summary-meta">Pengukuran: ${m.messagesSent} pesan · ${m.repliesDone} jawaban · rata-rata tunggu ${avgWait} dtk · duplikat dicegah ${m.duplicatesBlocked} · lampiran dibuka ${m.attachmentsOpened}</span></div>` : ""}
+    </div>
   </div>`;
 }
 
 function renderGroupKindChipsHtml(group: GroupChatRecord): string {
-  const current = groupMessageKinds[group.id] ?? (group.conversationMode === "meeting" ? "meeting" : "free");
-  const kinds: Array<[GroupMessageKind, string]> = [["free", "Bebas"], ["directed", "Terarah"], ["announcement", "Pengumuman"], ["meeting", "Rapat"]];
-  return `<div class="group-round-chips">${kinds.map(([k, label]) => `<button class="group-target-chip ${current === k ? "active" : ""}" data-group-kind="${k}" type="button">${label}</button>`).join("")}<span class="group-task-summary-meta">${current === "announcement" ? "Tidak ada yang wajib menjawab" : current === "directed" ? "Hanya @mention yang menjawab" : current === "meeting" ? "Bergiliran sampai selesai/Hentikan" : "Semua bisa menjawab, setuju/lewati bila tak ada tambahan"}</span></div>`;
+  const current = currentGroupMessageKind(group);
+  const kinds: GroupMessageKind[] = ["free", "directed", "announcement", "meeting"];
+  const meta = current === "announcement" ? t("Tidak ada yang dibangunkan")
+    : current === "directed" ? t("Hanya yang disebut/dibalas")
+    : current === "meeting" ? t("Bergiliran sampai selesai/Hentikan")
+    : t("Peserta utas; diam sah");
+  return `<div class="group-round-chips">${kinds.map((k) => `<button class="group-target-chip ${current === k ? "active" : ""}" data-group-kind="${k}" type="button">${escapeHtml(groupKindLabel(k))}</button>`).join("")}<span class="group-task-summary-meta">${escapeHtml(meta)}</span></div>`;
 }
 
 function renderGroupReactionsHtml(msg: GroupChatMessage): string {
-  const counts = new Map<string, number>();
-  for (const r of msg.reactions ?? []) counts.set(r.emoji, (counts.get(r.emoji) ?? 0) + 1);
-  const existing = [...counts.entries()].map(([e, n]) => `<span class="group-round-chip">${e} ${n}</span>`).join("");
-  return `<div class="group-round-chips">${existing}<button class="mini-btn" data-room-react="👍" data-room-msg="${escapeHtml(msg.id)}" type="button">Setuju</button><button class="mini-btn" data-room-react="⏭️" data-room-msg="${escapeHtml(msg.id)}" type="button">Lewati</button><button class="mini-btn" data-room-react="❤️" data-room-msg="${escapeHtml(msg.id)}" type="button">❤️</button>${msg.duplicateOf ? `<span class="group-round-badge">duplikat dicegah</span>` : ""}${msg.waitMs ? `<span class="group-round-badge">${Math.round(msg.waitMs / 1000)} dtk</span>` : ""}</div>`;
+  const presenceNames = new Map<GroupMemberPresence, string[]>();
+  const otherCounts = new Map<string, number>();
+  for (const r of msg.reactions ?? []) {
+    const presence = groupReactionPresence(r.emoji);
+    if (presence) {
+      const names = presenceNames.get(presence) ?? [];
+      names.push(r.memberName);
+      presenceNames.set(presence, names);
+    } else {
+      otherCounts.set(r.emoji, (otherCounts.get(r.emoji) ?? 0) + 1);
+    }
+  }
+  const presenceHtml = (["setuju", "lewati", "diam"] as GroupMemberPresence[])
+    .filter((pr) => (presenceNames.get(pr)?.length ?? 0) > 0)
+    .map((pr) => {
+      const names = presenceNames.get(pr) ?? [];
+      return `<span class="group-round-chip group-reaction-chip${pr === "diam" ? " silent" : ""}" title="${escapeHtml(names.join(", "))}">${groupPresenceEmoji(pr)}<span class="group-round-badge">${escapeHtml(groupPresenceLabel(pr))} ${names.length}</span></span>`;
+    })
+    .join("");
+  const otherHtml = [...otherCounts.entries()].map(([e, n]) => `<span class="group-round-chip">${e} ${n}</span>`).join("");
+  return `<div class="group-round-chips">${presenceHtml}${otherHtml}<button class="mini-btn" data-room-react="👍" data-room-msg="${escapeHtml(msg.id)}" type="button">${escapeHtml(t("Setuju"))}</button><button class="mini-btn" data-room-react="⏭️" data-room-msg="${escapeHtml(msg.id)}" type="button">${escapeHtml(t("Lewati"))}</button><button class="mini-btn" data-room-react="❤️" data-room-msg="${escapeHtml(msg.id)}" type="button">❤️</button>${msg.duplicateOf ? `<span class="group-round-badge">duplikat dicegah</span>` : ""}${msg.waitMs ? `<span class="group-round-badge">${Math.round(msg.waitMs / 1000)} dtk</span>` : ""}</div>`;
 }
 
 function renderGroupTaskSummaryBarHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
@@ -16447,9 +16656,20 @@ function renderGroupTaskSummaryBarHtml(state: ManagerSnapshot, group: GroupChatR
 function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
   let lastUserIdx = -1;
   for (let i = group.messages.length - 1; i >= 0; i -= 1) {
-    if (group.messages[i].role === "user") {
+    if (
+      group.messages[i].role === "user" &&
+      (!group.activeTopicId || (group.messages[i].topicId ?? null) === group.activeTopicId)
+    ) {
       lastUserIdx = i;
       break;
+    }
+  }
+  if (lastUserIdx < 0) {
+    for (let i = group.messages.length - 1; i >= 0; i -= 1) {
+      if (group.messages[i].role === "user") {
+        lastUserIdx = i;
+        break;
+      }
     }
   }
   if (lastUserIdx < 0) return "";
@@ -16461,7 +16681,11 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
     byUserMsg.length > 0
       ? byUserMsg
       : group.messages.slice(lastUserIdx + 1).filter((m) => m.role === "assistant");
-  if (roundMsgs.length === 0) return "";
+  // Reaksi pada pesan pemicu: diam/lewati/setuju adalah selesai, bukan
+  // "belum menjawab", walau tidak ada gelembung asisten untuk anggota itu.
+  const presence = groupTriggerPresence(lastUser);
+  if (roundMsgs.length === 0 && presence.size === 0) return "";
+  const roundKind = lastUser.kind ?? (group.conversationMode === "meeting" ? "meeting" : "free");
 
   const latestByMember = new Map<string, GroupChatMessage>();
   for (const m of roundMsgs) {
@@ -16469,51 +16693,88 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
     latestByMember.set(key, m);
   }
   const entries = Array.from(latestByMember.values());
-  const visible = entries.slice(0, 8);
-  const overflow = entries.length - visible.length;
-  const chipsHtml = visible
-    .map((m) => {
-      const name = resolveGroupMessageSenderName(state, m);
-      let cls = "done";
-      let badge = t("已说完");
-      if (m.status === "queued") {
-        cls = "active queued";
-        badge = t("候场中");
-      } else if (m.status === "sending") {
-        cls = "active";
-        badge = t("思考中");
-      } else if (m.status === "streaming") {
-        cls = "active";
-        badge = t("输入中");
-      } else if (m.status === "waiting_approval" || m.status === "needs_auth") {
-        cls = "warn";
-        badge = t("待确认");
-      } else if (m.status === "error") {
-        const stopped = m.stageLabel === "已手动停止" || Boolean(m.error?.includes("停止"));
-        cls = "err";
-        badge = stopped ? t("已停止") : t("受阻");
-      } else if (m.stageLabel === "已拦截空转") {
-        cls = "warn";
-        badge = t("已拦截空转");
-      }
-      return `<span class="group-round-chip ${cls}"><span class="group-round-name">${escapeHtml(name)}</span><span class="group-round-badge">${escapeHtml(badge)}</span></span>`;
-    })
+  const presenceOnly = [...presence.entries()]
+    .filter(([key]) => !latestByMember.has(key))
+    .map(([, v]) => v);
+  // Placeholder antrean Bebas yang akan diam diringkas jadi satu chip,
+  // tidak dibariskan satu-satu memenuhi layar.
+  const queuedFree = roundKind === "free" ? entries.filter((m) => m.status === "queued") : [];
+  const queuedFreeIds = new Set(queuedFree.map((m) => m.id));
+  const chipEntries = entries.filter((m) => !queuedFreeIds.has(m.id));
+  const visible = chipEntries.slice(0, 8);
+  const overflow = chipEntries.length - visible.length;
+  const entryChip = (m: GroupChatMessage): string => {
+    const name = resolveGroupMessageSenderName(state, m);
+    let cls = "done";
+    let badge = t("已说完");
+    const memberPresence = m.sender
+      ? presence.get(`${m.sender.providerId}::${m.sender.uuid}`)?.presence
+      : undefined;
+    if (m.status === "queued") {
+      cls = "active queued";
+      badge = t("候场中");
+    } else if (m.status === "sending") {
+      cls = "active";
+      badge = t("思考中");
+    } else if (m.status === "streaming") {
+      cls = "active";
+      badge = t("输入中");
+    } else if (m.status === "waiting_approval" || m.status === "needs_auth") {
+      cls = "warn";
+      badge = t("待确认");
+    } else if (m.status === "error") {
+      const stopped = m.stageLabel === "已手动停止" || Boolean(m.error?.includes("停止"));
+      cls = "err";
+      badge = stopped ? t("已停止") : t("受阻");
+    } else if (m.stageLabel === "已拦截空转") {
+      cls = "warn";
+      badge = t("已拦截空转");
+    } else if (memberPresence) {
+      cls = memberPresence === "diam" ? "done silent" : "done";
+      badge = `${groupPresenceEmoji(memberPresence)} ${groupPresenceLabel(memberPresence)}`;
+    } else if (m.content.trim() === "Setuju." || m.content.trim() === "Lewati.") {
+      const legacy: GroupMemberPresence = m.content.trim() === "Setuju." ? "setuju" : "lewati";
+      badge = `${groupPresenceEmoji(legacy)} ${groupPresenceLabel(legacy)}`;
+    }
+    return `<span class="group-round-chip ${cls}"><span class="group-round-name">${escapeHtml(name)}</span><span class="group-round-badge">${escapeHtml(badge)}</span></span>`;
+  };
+  const presenceChips = presenceOnly
+    .slice(0, 8)
+    .map((v) => `<span class="group-round-chip done${v.presence === "diam" ? " silent" : ""}"><span class="group-round-name">${escapeHtml(v.name)}</span><span class="group-round-badge">${groupPresenceEmoji(v.presence)} ${escapeHtml(groupPresenceLabel(v.presence))}</span></span>`)
     .join("");
+  const queuedChip = queuedFree.length > 0
+    ? `<span class="group-round-chip active queued"><span class="group-round-badge">${escapeHtml(t("{0} antre", queuedFree.length))}</span></span>`
+    : "";
+  const chipsHtml = visible.map(entryChip).join("") + presenceChips + queuedChip;
   const quickStop = renderGroupStopButtonHtml(group, true);
+  const threadPill = renderGroupThreadPillHtml(group, lastUser.topicId ?? null);
   if (isMobilePlatform(state.platform)) {
-    const activeN = entries.filter((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued").length;
+    const activeN = entries.filter((m) => m.status === "sending" || m.status === "streaming").length;
+    const queuedN = entries.filter((m) => m.status === "queued").length;
     const warnN = entries.filter((m) => m.status === "waiting_approval" || m.status === "needs_auth" || m.stageLabel === "已拦截空转").length;
     const errN = entries.filter((m) => m.status === "error").length;
-    const doneN = entries.length - activeN - warnN - errN;
+    const silentN = [...presence.values()].filter((v) => v.presence === "diam").length;
+    // Diam/lewati/setuju (termasuk reaksi tanpa gelembung) dihitung selesai;
+    // antrean Bebas tidak masuk penyebut karena yang diam jadi reaksi.
+    const finishedN =
+      entries.filter((m) => m.status === "done").length + presenceOnly.length;
+    const denomN = Math.max(
+      entries.length - queuedFree.length + presenceOnly.length,
+      finishedN,
+      1
+    );
     const parts = [
       activeN > 0 ? `<span class="group-round-sum active">${escapeHtml(t("{0} 进行中", activeN))}</span>` : "",
+      queuedN > 0 ? `<span class="group-round-sum">${escapeHtml(t("{0} antre", queuedN))}</span>` : "",
+      silentN > 0 ? `<span class="group-round-sum silent">🤫 ${escapeHtml(t("{0} diam", silentN))}</span>` : "",
       warnN > 0 ? `<span class="group-round-sum warn">${escapeHtml(t("{0} 待确认", warnN))}</span>` : "",
       errN > 0 ? `<span class="group-round-sum err">${escapeHtml(t("{0} 受阻", errN))}</span>` : "",
     ].join("");
     return `
     <div class="group-round-status-bar compact${groupRoundExpanded ? " expanded" : ""}">
       <button class="group-round-toggle" type="button" aria-expanded="${groupRoundExpanded ? "true" : "false"}">
-        <span class="group-round-label">${tHtml("本轮")} ${doneN}/${entries.length}</span>
+        <span class="group-round-label">${tHtml("本轮")} ${finishedN}/${denomN}</span>
+        ${threadPill}
         ${parts}
         <span class="group-round-caret">${groupRoundExpanded ? "▴" : "▾"}</span>
       </button>
@@ -16525,6 +16786,7 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
   return `
     <div class="group-round-status-bar">
       <span class="group-round-label">${tHtml("本轮状态")}</span>
+      ${threadPill}
       <div class="group-round-chips">
         ${chipsHtml}
         ${overflow > 0 ? `<span class="group-round-more">+${overflow}</span>` : ""}
@@ -16534,6 +16796,7 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
   `;
 }
 
+
 function renderGroupLiveStatusSlotHtml(state: ManagerSnapshot, group: GroupChatRecord): string {
   return renderGroupRoomBoardHtml(state, group) + renderGroupTaskSummaryBarHtml(state, group) + renderGroupRoundStatusBarHtml(state, group);
 }
@@ -16542,7 +16805,17 @@ function renderGroupMessagesHtml(
   state: ManagerSnapshot,
   activeGroup: GroupChatRecord,
   memberAliases: string[],
-  page = chatPage(state, `group:${activeGroup.id}`, activeGroup.messages, groupSearchQuery.trim().toLowerCase())
+  page = chatPage(
+    state,
+    `group:${activeGroup.id}`,
+    activeGroup.messages,
+    groupSearchQuery.trim().toLowerCase(),
+    // Utas aktif menyaring daftar pesan; "Semua utas" (activeTopicId kosong)
+    // tetap menampilkan semuanya dengan lencana #utas per gelembung.
+    activeGroup.activeTopicId
+      ? (m) => (m.topicId ?? null) === activeGroup.activeTopicId
+      : undefined
+  )
 ): string {
   const groupAliasCounts = new Map<string, number>();
   for (const m of activeGroup.members) {
@@ -16550,23 +16823,83 @@ function renderGroupMessagesHtml(
     const k = meta.alias.trim().toLowerCase();
     groupAliasCounts.set(k, (groupAliasCounts.get(k) ?? 0) + 1);
   }
+  const activeTopicId = activeGroup.activeTopicId ?? null;
+  const searchQ = groupSearchQuery.trim().toLowerCase();
+  const optimisticMsgs = pruneGroupOptimisticMessages(activeGroup).filter(
+    (opt) =>
+      (!activeTopicId || (opt.topicId ?? null) === activeTopicId) &&
+      (!searchQ ||
+        opt.content.toLowerCase().includes(searchQ) ||
+        (opt.media ?? []).some((x) => (x.name ?? "").toLowerCase().includes(searchQ)))
+  );
+  const optimisticHtml = optimisticMsgs
+    .map((opt) => {
+      const quoted = opt.replyToId
+        ? activeGroup.messages.find((m) => m.id === opt.replyToId)
+        : undefined;
+      const quotedHtml = quoted && groupMessageQuotable(quoted)
+        ? `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(quoted.role === "user" ? t("我") : resolveGroupMessageSenderName(state, quoted))}：</span>${escapeHtml(groupMessageQuoteSnippet(quoted))}</div>`
+        : "";
+      return `
+        <div class="group-msg user optimistic" data-msg-id="${escapeHtml(opt.id)}">
+          <div class="group-msg-user-col">
+            <div class="group-bubble user">
+              ${quotedHtml}
+              ${opt.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(opt.content, memberAliases)}</div>` : ""}
+              ${renderMessageMediaHtml(opt.media ?? [])}
+              ${renderGroupThreadPillHtml(activeGroup, opt.topicId ?? null)}
+              <span class="group-stage-pill">${escapeHtml(groupKindLabel(opt.kind))}</span>
+              <span class="group-status-pill sending">${tHtml("发送中…")}</span>
+            </div>
+          </div>
+          ${renderUserAvatarHtml()}
+        </div>`;
+    })
+    .join("");
+  // Placeholder antrean Bebas >2 diringkas satu baris; yang diam nanti jadi
+  // reaksi di pesan pemicu, bukan barisan gelembung kosong.
+  const queuedFreeIds = new Set(
+    page.messages
+      .filter(
+        (m) =>
+          m.role === "assistant" &&
+          m.status === "queued" &&
+          !m.content.trim() &&
+          (m.kind ?? (activeGroup.conversationMode === "meeting" ? "meeting" : "free")) === "free"
+      )
+      .map((m) => m.id)
+  );
+  const collapseQueued = queuedFreeIds.size > 2;
+  let queuedSummaryShown = false;
   let prevGroupMsgMs: number | null = null;
-  return renderHistory(page) + (activeGroup.messages.length === 0
+  return renderHistory(page, activeGroup) + (activeGroup.messages.length === 0 && optimisticMsgs.length === 0
     ? `
       <div class="group-empty-chat">
         <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
         <div class="group-empty-desc">${tHtml("所有成员将轮流互动，无轮次上限，直到讨论完成或点击「停止群聊」；输入 @ 可点名成员，网页成员将自动绑定独立专属会话。")}</div>
       </div>
     `
-    : page.visible === 0
-      ? `
+    : page.visible === 0 && optimisticMsgs.length === 0
+      ? searchQ
+        ? `
         <div class="group-empty-chat">
           <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
           <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(groupSearchQuery))}</div>
         </div>
       `
+        : `
+        <div class="group-empty-chat">
+          <div class="group-empty-title">${escapeHtml(t("Belum ada pesan di utas ini"))}</div>
+          <div class="group-empty-desc">${escapeHtml(t("Pesan di utas lain tidak ditampilkan di sini. Pilih Semua utas untuk melihat semuanya."))}</div>
+        </div>
+      `
       : page.messages
           .map((msg: GroupChatMessage) => {
+            if (collapseQueued && queuedFreeIds.has(msg.id)) {
+              if (queuedSummaryShown) return "";
+              queuedSummaryShown = true;
+              return `<div class="group-queued-summary">${escapeHtml(t("{0} anggota menunggu giliran — yang diam akan tampil sebagai reaksi, bukan gelembung kosong.", queuedFreeIds.size))}</div>`;
+            }
             const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
             prevGroupMsgMs = msg.createdAtMs;
             const timeDividerHtml = showTimeDivider
@@ -16592,14 +16925,19 @@ function renderGroupMessagesHtml(
               const quotedRefMsg = msg.replyToId
                 ? activeGroup.messages.find((m) => m.id === msg.replyToId)
                 : undefined;
-              const quotedRefHtml = quotedRefMsg?.content.trim()
+              const quotedRefHtml = quotedRefMsg && groupMessageQuotable(quotedRefMsg)
                 ? (() => {
                     const qSender =
                       quotedRefMsg.role === "user"
                         ? t("我")
                         : resolveGroupMessageSenderName(state, quotedRefMsg);
-                    const qSnippet = quotedRefMsg.content.replace(/\s+/g, " ").trim().slice(0, 120);
-                    return `<details class="group-msg-quote-ref"><summary><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</summary><div>${escapeHtml(quotedRefMsg.content)}</div></details>`;
+                    const qSnippet = groupMessageQuoteSnippet(quotedRefMsg);
+                    const qBody = quotedRefMsg.content.trim() || qSnippet;
+                    const crossThread =
+                      (quotedRefMsg.topicId ?? null) !== (msg.topicId ?? null)
+                        ? `<span class="group-quote-cross">${escapeHtml(t("lintas utas #{0}", groupTopicTitle(activeGroup, quotedRefMsg.topicId ?? null) ?? t("Utas")))}</span> `
+                        : "";
+                    return `<details class="group-msg-quote-ref"><summary>${crossThread}<span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</summary><div>${escapeHtml(qBody)}</div></details>`;
                   })()
                 : "";
               const userMediaHtml = renderMessageMediaHtml(msg.media ?? []);
@@ -16608,7 +16946,7 @@ function renderGroupMessagesHtml(
                 : !userMediaHtml
                   ? `<div class="group-msg-text md-rendered"></div>`
                   : "";
-              const quoteUserBtnHtml = msg.content.trim()
+              const quoteUserBtnHtml = groupMessageQuotable(msg)
                 ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
                 : "";
               return `
@@ -16620,10 +16958,11 @@ function renderGroupMessagesHtml(
                       ${quotedRefHtml}
                       ${userTextHtml}
                       ${userMediaHtml}
-                      <span class="group-stage-pill">${groupKindLabel(msg.kind)}</span>
+                      ${renderGroupThreadPillHtml(activeGroup, msg.topicId ?? null)}
+                      <span class="group-stage-pill">${escapeHtml(groupKindLabel(msg.kind))}</span>
                       ${renderGroupReactionsHtml(msg)}
                       <div class="group-save-ctx-wrap">
-                        <button class="group-pin-icon-btn" data-resend-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("重发消息")}" aria-label="${tHtml("重发消息")}" type="button" ${groupSending ? "disabled" : ""}>${ICON_REFRESH}</button>
+                        <button class="group-pin-icon-btn" data-resend-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("重发消息")}" aria-label="${tHtml("重发消息")}" type="button" ${isGroupComposerSending(groupComposerKey(activeGroup.id, msg.topicId ?? null)) ? "disabled" : ""}>${ICON_REFRESH}</button>
                         ${quoteUserBtnHtml}
                         <button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>
                         <button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>
@@ -16719,15 +17058,16 @@ function renderGroupMessagesHtml(
             const pinBtnHtml = msg.content.trim()
               ? `<button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>`
               : "";
-            const quoteBtnHtml = msg.content.trim()
+            const quoteBtnHtml = groupMessageQuotable(msg)
               ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
               : "";
             const copyBtnHtml = msg.content.trim()
-              ? `${quoteBtnHtml}<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button><button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>`
+              ? `<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button><button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>`
               : "";
+            const quoteCopyBtnHtml = `${quoteBtnHtml}${copyBtnHtml}`;
             const pinHoverAction =
-              syncBtnHtml || pinBtnHtml || copyBtnHtml
-                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
+              syncBtnHtml || pinBtnHtml || quoteCopyBtnHtml
+                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${quoteCopyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
                 : "";
 
             const groupApprovalCard =
@@ -16799,12 +17139,13 @@ function renderGroupMessagesHtml(
                     ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
                     ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
                     ${stagePill}
-                    <span class="group-stage-pill">${groupKindLabel(msg.kind)}</span>
+                    ${renderGroupThreadPillHtml(activeGroup, msg.topicId ?? null)}
+                    <span class="group-stage-pill">${escapeHtml(groupKindLabel(msg.kind))}</span>
                     ${statusPill}
                   </div>
                   <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                     ${bodyContent}
-                    ${msg.content.trim() ? renderGroupReactionsHtml(msg) : ""}
+                    ${msg.content.trim() || (msg.media?.length ?? 0) > 0 ? renderGroupReactionsHtml(msg) : ""}
                     ${noteActionsHtml}
                     ${groupApprovalCard}
                     ${authCard}
@@ -16818,7 +17159,7 @@ function renderGroupMessagesHtml(
               </div>
             `;
           })
-          .join(""));
+          .join("")) + optimisticHtml;
 }
 
 function renderGroupRightStage(state: ManagerSnapshot): string {
@@ -16862,15 +17203,20 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         </select>`
       : "";
   const crossMemberContext = activeGroup.crossMemberContext !== false;
-  const draftVal = groupDrafts[activeGroup.id] ?? "";
-  const activeQuoteId = groupReplyToMsgId[activeGroup.id] ?? null;
+  // Composer utas aktif: draft/target/jenis/kutipan/lampiran milik utas ini saja.
+  const composerKey = groupComposerKey(activeGroup.id, activeGroup.activeTopicId ?? null);
+  const composerKind = currentGroupMessageKind(activeGroup);
+  const isAnnouncement = composerKind === "announcement";
+  const sendingThisThread = isGroupComposerSending(composerKey);
+  const draftVal = groupDrafts[composerKey] ?? "";
+  const activeQuoteId = groupReplyToMsgId[composerKey] ?? null;
   const activeQuoteMsg = activeQuoteId
-    ? activeGroup.messages.find((m) => m.id === activeQuoteId && Boolean(m.content.trim()))
+    ? activeGroup.messages.find((m) => m.id === activeQuoteId && groupMessageQuotable(m))
     : undefined;
   if (activeQuoteId && !activeQuoteMsg) {
-    groupReplyToMsgId[activeGroup.id] = null;
+    groupReplyToMsgId[composerKey] = null;
   }
-  const selectedTargets = (groupTargets[activeGroup.id] ?? []).filter((t) =>
+  const selectedTargets = (groupTargets[composerKey] ?? []).filter((t) =>
     activeGroup.members.some((m) => sameAccountKey(m, t))
   );
   const memberEntries = activeGroup.members.map((m) => {
@@ -16910,13 +17256,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const explicitTargetCats = new Set(
     selectedTargets.map((t) => resolveMemberCategory(state, t).id)
   );
-  const selectedAutoIds = (groupAutoChannels[activeGroup.id] ?? []).filter(
+  const selectedAutoIds = (groupAutoChannels[composerKey] ?? []).filter(
     (catId) =>
       !explicitTargetCats.has(catId) &&
       targetCategories.some((c) => c.id === catId && c.items.length >= 2)
   );
-  if ((groupAutoChannels[activeGroup.id] ?? []).length !== selectedAutoIds.length) {
-    groupAutoChannels[activeGroup.id] = selectedAutoIds;
+  if ((groupAutoChannels[composerKey] ?? []).length !== selectedAutoIds.length) {
+    groupAutoChannels[composerKey] = selectedAutoIds;
   }
   const selectedAutoChannels = selectedAutoIds
     .map((id) => {
@@ -16960,15 +17306,31 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     draftVal,
     selectedTargets,
     composerMembers,
-    selectedAutoChannels
+    selectedAutoChannels,
+    composerKind,
+    Boolean(activeQuoteMsg)
   );
+  const hintWarn =
+    composerKind === "directed" &&
+    selectedTargets.length === 0 &&
+    selectedAutoChannels.length === 0 &&
+    !activeQuoteMsg &&
+    !extractComposerAtMentions(draftVal, composerMembers).hasMention;
   const knowledgeCount =
     (activeGroup.sharedContext?.trim() ? 1 : 0) +
     (activeGroup.sharedSkills ?? []).filter((s) => s.enabled).length;
   const canPinRound = Boolean(getLatestRoundCompletedReplies(state, activeGroup));
 
   const groupQ = groupSearchQuery.trim().toLowerCase();
-  const page = chatPage(state, `group:${activeGroup.id}`, activeGroup.messages, groupQ);
+  const page = chatPage(
+    state,
+    `group:${activeGroup.id}`,
+    activeGroup.messages,
+    groupQ,
+    activeGroup.activeTopicId
+      ? (m) => (m.topicId ?? null) === activeGroup.activeTopicId
+      : undefined
+  );
   const msgsHtml = renderGroupMessagesHtml(state, activeGroup, memberAliases, page);
 
   const isMobile = isMobilePlatform(state.platform);
@@ -17134,8 +17496,17 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           : ""
       }
       <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
-      <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
+      <div class="group-composer ${!isMobile ? "wx-group-composer" : ""} ${(groupComposerOptionsExpanded[activeGroup.id] ?? !isMobile) ? "" : "options-collapsed"}">
         <div id="group-live-status-slot">${renderGroupLiveStatusSlotHtml(state, activeGroup)}</div>
+        ${isMobile ? `<div class="group-composer-slimbar">
+          <button class="group-composer-options-toggle" data-composer-options-toggle="1" type="button" aria-expanded="${(groupComposerOptionsExpanded[activeGroup.id] ?? false) ? "true" : "false"}">
+            <span class="group-task-summary-caret">${(groupComposerOptionsExpanded[activeGroup.id] ?? false) ? "▼" : "▶"}</span>
+            <span>${escapeHtml(t("Opsi"))}</span>
+            <span class="group-composer-slimbar-meta">${escapeHtml(groupKindLabel(composerKind))}${activeGroup.activeTopicId ? ` · #${escapeHtml(groupTopicTitle(activeGroup, activeGroup.activeTopicId) ?? t("Utas"))}` : ""}${isAnnouncement ? "" : ` · @ ${escapeHtml(selectedTargetLabel)}`}</span>
+          </button>
+          <span class="wx-toolbar-stop-wrap">${renderGroupStopButtonHtml(activeGroup, true)}</span>
+        </div>` : ""}
+        <div class="group-composer-options">
         ${
           !isMobile
             ? `
@@ -17144,7 +17515,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               <button class="wx-toolbar-chip ${allowRelayReturn ? "active" : ""}" data-toggle-relay-return="1" type="button" title="${tHtml("允许下游 @ 前序成员退回修改")}">${tHtml("允许退回")}</button>
               <span class="wx-toolbar-stop-wrap">${renderGroupStopButtonHtml(activeGroup)}</span>
               ${relayTemplateSelectHtml}
-              <button id="wx-group-target-popover-btn" class="wx-toolbar-chip ${selectedTargets.length > 0 || selectedAutoChannels.length > 0 || groupTargetPopoverOpen ? "active" : ""}" type="button" title="${tHtml("指定接收成员（输入 @ 也可快捷点名）")}">@ ${escapeHtml(selectedTargetLabel)}</button>
+              ${isAnnouncement ? "" : `<button id="wx-group-target-popover-btn" class="wx-toolbar-chip ${selectedTargets.length > 0 || selectedAutoChannels.length > 0 || groupTargetPopoverOpen ? "active" : ""}" type="button" title="${tHtml("指定接收成员（输入 @ 也可快捷点名）")}">@ ${escapeHtml(selectedTargetLabel)}</button>`}
               <button class="wx-toolbar-chip ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
             </div>
             ${renderGroupKindChipsHtml(activeGroup)}
@@ -17162,12 +17533,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               }
             </div>
           </div>
+          <div id="group-target-hint" class="group-composer-hint${hintWarn ? " warn" : ""}">${escapeHtml(targetHint)}</div>
           ${harkRelayHintHtml}
           ${
-            groupTargetPopoverOpen
+            groupTargetPopoverOpen && !isAnnouncement
               ? `<div class="wx-target-popover">
                   <div class="wx-target-popover-head">
-                    <span>${escapeHtml(tBackend(targetHint))}</span>
+                    <span>${escapeHtml(targetHint)}</span>
                     <button id="wx-target-popover-close" class="wx-drawer-close" type="button">×</button>
                   </div>
                   <div class="group-target-chips grouped">
@@ -17187,7 +17559,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         </div>
         ${renderGroupKindChipsHtml(activeGroup)}
         ${harkRelayHintHtml}
-        <div class="group-target-chips grouped">
+        <div class="group-target-chips grouped"${isAnnouncement ? ' style="display:none"' : ""}>
           <button class="group-target-chip ${selectedTargets.length === 0 && selectedAutoIds.length === 0 ? "active" : ""}" data-group-target="all" type="button">${tHtml("全体成员")}</button>
           ${targetCategories
             .map((cat) => {
@@ -17237,27 +17609,28 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             })
             .join("")}
         </div>
-        <div id="group-target-hint" class="group-composer-hint">${escapeHtml(tBackend(targetHint))}</div>
+        <div id="group-target-hint" class="group-composer-hint${hintWarn ? " warn" : ""}">${escapeHtml(targetHint)}</div>
         `
         }
+        </div>
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
-            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
+            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}">+</button>
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
             <div class="composer-input-box">
               ${
                 activeQuoteMsg
                   ? `<div class="group-quote-bar">
-                      <span class="group-quote-bar-text">${tHtml("引用")} <strong>${escapeHtml(activeQuoteMsg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong>：${escapeHtml(activeQuoteMsg.content.replace(/\s+/g, " ").trim().slice(0, 120))}</span>
+                      <span class="group-quote-bar-text">${escapeHtml(t("Mengutip"))} <strong>${escapeHtml(activeQuoteMsg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong>${(activeQuoteMsg.topicId ?? null) !== (activeGroup.activeTopicId ?? null) ? ` <span class="group-quote-cross">${escapeHtml(t("lintas utas #{0}", groupTopicTitle(activeGroup, activeQuoteMsg.topicId ?? null) ?? t("Utas")))}</span>` : ""}：${escapeHtml(groupMessageQuoteSnippet(activeQuoteMsg))}</span>
                       <button id="group-quote-clear-btn" class="group-quote-clear" type="button" title="${tHtml("取消引用")}" aria-label="${tHtml("取消引用")}">×</button>
                     </div>`
                   : ""
               }
-              ${renderComposerAttachTray(groupAttachedFiles[activeGroup.id] ?? [], "data-remove-group-attach-idx")}
+              ${renderComposerAttachTray(groupAttachedFiles[composerKey] ?? [], "data-remove-group-attach-idx")}
               <textarea
                 id="group-chat-input"
                 class="group-chat-input"
@@ -17265,7 +17638,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
               >${escapeHtml(draftVal)}</textarea>
             </div>
-            <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : t("发送")}</button>
+            <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${sendingThisThread ? "disabled" : ""}>${sendingThisThread ? t("发送中…") : t("发送")}</button>
           </div>
         </div>
       </div>
@@ -17965,12 +18338,14 @@ function bindGroupMessageRegionEvents(
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const gid = state.activeGroupId;
-      if (!gid || groupSending) return;
+      if (!gid) return;
       const mid = btn.dataset.resendGroupMsgId;
       const activeGroup = state.groupChats.find((g) => g.id === gid);
       const msg = activeGroup?.messages.find((m) => m.id === mid);
       if (!activeGroup || !msg) return;
-      groupSending = true;
+      const sendKey = groupComposerKey(gid, msg.topicId ?? null);
+      if (groupSendingKeys.has(sendKey)) return;
+      groupSendingKeys.add(sendKey);
       forceChatScrollBottomKeys.add(`group:${gid}`);
       render();
       restoreScrollPosition();
@@ -17981,6 +18356,7 @@ function bindGroupMessageRegionEvents(
           activeGroup.members.some((m) => sameAccountKey(m, t))
         );
         const targetMembers =
+          msg.kind !== "announcement" &&
           validTargets.length > 0 && validTargets.length < activeGroup.members.length
             ? validTargets
             : null;
@@ -17997,7 +18373,7 @@ function bindGroupMessageRegionEvents(
       } catch (err) {
         if (snapshot) snapshot.notice = String(err);
       } finally {
-        groupSending = false;
+        groupSendingKeys.delete(sendKey);
         render();
         restoreScrollPosition();
       }
@@ -18009,7 +18385,7 @@ function bindGroupMessageRegionEvents(
       if (modal.kind !== "none" || !state.activeGroupId) return;
       const mid = btn.dataset.quoteGroupMsgId ?? "";
       if (!mid) return;
-      groupReplyToMsgId[state.activeGroupId] = mid;
+      groupReplyToMsgId[groupComposerKeyFor(state.activeGroupId)] = mid;
       rerenderPreservingScroll();
       const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
       if (input) {
@@ -19992,12 +20368,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const gid = state.activeGroupId;
-      if (!gid || groupSending) return;
+      if (!gid) return;
       const mid = btn.dataset.resendGroupMsgId;
       const activeGroup = state.groupChats.find((g) => g.id === gid);
       const msg = activeGroup?.messages.find((m) => m.id === mid);
       if (!activeGroup || !msg) return;
-      groupSending = true;
+      const sendKey = groupComposerKey(gid, msg.topicId ?? null);
+      if (groupSendingKeys.has(sendKey)) return;
+      groupSendingKeys.add(sendKey);
       forceChatScrollBottomKeys.add(`group:${gid}`);
       render();
       restoreScrollPosition();
@@ -20008,6 +20386,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           activeGroup.members.some((m) => sameAccountKey(m, t))
         );
         const targetMembers =
+          msg.kind !== "announcement" &&
           validTargets.length > 0 && validTargets.length < activeGroup.members.length
             ? validTargets
             : null;
@@ -20024,7 +20403,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } catch (err) {
         if (snapshot) snapshot.notice = String(err);
       } finally {
-        groupSending = false;
+        groupSendingKeys.delete(sendKey);
         render();
         restoreScrollPosition();
       }
@@ -20036,7 +20415,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.kind !== "none" || !state.activeGroupId) return;
       const mid = btn.dataset.quoteGroupMsgId ?? "";
       if (!mid) return;
-      groupReplyToMsgId[state.activeGroupId] = mid;
+      groupReplyToMsgId[groupComposerKeyFor(state.activeGroupId)] = mid;
       rerenderPreservingScroll();
       const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
       if (input) {
@@ -20047,7 +20426,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#group-quote-clear-btn")?.addEventListener("click", () => {
     if (!state.activeGroupId) return;
-    groupReplyToMsgId[state.activeGroupId] = null;
+    groupReplyToMsgId[groupComposerKeyFor(state.activeGroupId)] = null;
     rerenderPreservingScroll();
   });
 
@@ -20118,9 +20497,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const gid = state.activeGroupId;
     newTopicConfirmGroupId = null;
     if (!gid) return;
-    groupDrafts[gid] = "";
-    groupTargets[gid] = [];
-    groupAutoChannels[gid] = [];
+    for (const store of [groupDrafts, groupTargets, groupAutoChannels, groupReplyToMsgId, groupAttachedFiles, groupMessageKinds, groupOptimisticMessages]) {
+      for (const key of Object.keys(store)) {
+        if (key.startsWith(`${gid}::`)) delete store[key];
+      }
+    }
     await callCommand("start_group_new_topic", { groupId: gid, keepSharedContext });
   };
 
@@ -20225,8 +20606,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector('[data-group-target="all"]')?.addEventListener("click", () => {
     if (!state.activeGroupId) return;
-    groupTargets[state.activeGroupId] = [];
-    groupAutoChannels[state.activeGroupId] = [];
+    const ckey = groupComposerKeyFor(state.activeGroupId);
+    groupTargets[ckey] = [];
+    groupAutoChannels[ckey] = [];
     rerenderPreservingScroll();
   });
 
@@ -20235,18 +20617,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const gid = state.activeGroupId;
       const catId = btn.dataset.groupTargetAuto;
       if (!gid || !catId) return;
-      const currentAuto = [...(groupAutoChannels[gid] ?? [])];
+      const ckey = groupComposerKeyFor(gid);
+      const currentAuto = [...(groupAutoChannels[ckey] ?? [])];
       const idx = currentAuto.indexOf(catId);
       if (idx >= 0) {
         currentAuto.splice(idx, 1);
       } else {
         currentAuto.push(catId);
         // Same-channel mutual exclusion: enabling channel auto clears any @account in that channel
-        groupTargets[gid] = (groupTargets[gid] ?? []).filter(
+        groupTargets[ckey] = (groupTargets[ckey] ?? []).filter(
           (t) => resolveMemberCategory(state, t).id !== catId
         );
       }
-      groupAutoChannels[gid] = currentAuto;
+      groupAutoChannels[ckey] = currentAuto;
       rerenderPreservingScroll();
     });
   });
@@ -20258,17 +20641,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!gid || !catId) return;
       const activeGroup = state.groupChats.find((g) => g.id === gid);
       if (!activeGroup) return;
+      const ckey = groupComposerKeyFor(gid);
       const catMembers = activeGroup.members.filter((m) => {
         const meta = resolveMemberMeta(state, m);
         return !meta.loggedOut && resolveMemberCategory(state, m).id === catId;
       });
       if (catMembers.length === 0) return;
-      const current = [...(groupTargets[gid] ?? [])];
+      const current = [...(groupTargets[ckey] ?? [])];
       const allSelected = catMembers.every((cm) =>
         current.some((cur) => sameAccountKey(cur, cm))
       );
       if (allSelected) {
-        groupTargets[gid] = current.filter(
+        groupTargets[ckey] = current.filter(
           (cur) => !catMembers.some((cm) => sameAccountKey(cur, cm))
         );
       } else {
@@ -20277,8 +20661,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             current.push({ providerId: cm.providerId, uuid: cm.uuid });
           }
         }
-        groupTargets[gid] = current;
-        groupAutoChannels[gid] = (groupAutoChannels[gid] ?? []).filter((c) => c !== catId);
+        groupTargets[ckey] = current;
+        groupAutoChannels[ckey] = (groupAutoChannels[ckey] ?? []).filter((c) => c !== catId);
       }
       rerenderPreservingScroll();
     });
@@ -20290,16 +20674,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const pid = btn.dataset.groupTargetProvider;
       const uuid = btn.dataset.groupTargetUuid;
       if (!gid || !pid || !uuid) return;
-      const current = [...(groupTargets[gid] ?? [])];
+      const ckey = groupComposerKeyFor(gid);
+      const current = [...(groupTargets[ckey] ?? [])];
       const idx = current.findIndex((k) => k.providerId === pid && k.uuid === uuid);
       if (idx >= 0) {
         current.splice(idx, 1);
       } else {
         current.push({ providerId: pid, uuid });
         const catId = resolveMemberCategory(state, { providerId: pid, uuid }).id;
-        groupAutoChannels[gid] = (groupAutoChannels[gid] ?? []).filter((c) => c !== catId);
+        groupAutoChannels[ckey] = (groupAutoChannels[ckey] ?? []).filter((c) => c !== catId);
       }
-      groupTargets[gid] = current;
+      groupTargets[ckey] = current;
       rerenderPreservingScroll();
     });
   });
@@ -20343,6 +20728,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               size: file.size,
               isBinary: false,
               textContent: text,
+              extractedText: text,
             });
             continue;
           }
@@ -20368,7 +20754,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const appendGroupFiles = async (files: FileList | File[] | null) => {
     const gid = state.activeGroupId;
     if (!gid) return;
-    await appendComposerFiles(files, groupAttachedFiles, gid, (msg) => {
+    await appendComposerFiles(files, groupAttachedFiles, groupComposerKeyFor(gid), (msg) => {
       if (snapshot) snapshot.notice = msg;
     });
   };
@@ -20419,7 +20805,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#group-attach-btn")?.addEventListener("click", () => {
     const gid = state.activeGroupId;
     if (!gid) return;
-    void pickDesktopComposerFiles(groupAttachedFiles, gid, "#group-file-input", (msg) => {
+    void pickDesktopComposerFiles(groupAttachedFiles, groupComposerKeyFor(gid), "#group-file-input", (msg) => {
       if (snapshot) snapshot.notice = msg;
     });
   });
@@ -20436,97 +20822,183 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const gid = state.activeGroupId;
       if (!gid) return;
       const idx = Number(btn.dataset.removeGroupAttachIdx ?? "-1");
-      const arr = groupAttachedFiles[gid] ?? [];
+      const ckey = groupComposerKeyFor(gid);
+      const arr = groupAttachedFiles[ckey] ?? [];
       if (idx >= 0 && idx < arr.length) {
         arr.splice(idx, 1);
-        groupAttachedFiles[gid] = arr;
+        groupAttachedFiles[ckey] = arr;
         rerenderPreservingScroll();
       }
     });
   });
 
   const submitGroupMessage = async () => {
-    const gid = state.activeGroupId;
-    if (!gid || groupSending) return;
-    const raw = (groupDrafts[gid] ?? "").trim();
-    const files = groupAttachedFiles[gid] ?? [];
+    const liveState = snapshot ?? state;
+    const gid = liveState.activeGroupId ?? state.activeGroupId;
+    if (!gid) return;
+    const group =
+      liveState.groupChats.find((g) => g.id === gid) ??
+      state.groupChats.find((g) => g.id === gid);
+    if (!group) return;
+    const topicId = group.activeTopicId ?? null;
+    const ckey = groupComposerKey(gid, topicId);
+    // Potret isi composer utas ini seketika, dari textarea bila sedang tampil
+    // (Enter tidak menunggu event input), sebelum await apa pun.
+    const inputEl = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+    const wasFocused = Boolean(inputEl && document.activeElement === inputEl);
+    const rawDraft = inputEl ? inputEl.value : groupDrafts[ckey] ?? "";
+    const raw = rawDraft.trim();
+    const files = [...(groupAttachedFiles[ckey] ?? [])];
     if (!raw && files.length === 0) return;
-    groupSending = true;
-    let replyToId: string | null = null;
+    if (groupSendingKeys.has(ckey)) {
+      groupSendQueuedKeys.add(ckey);
+      return;
+    }
+    const kind =
+      groupMessageKinds[ckey] ?? (group.conversationMode === "meeting" ? "meeting" : "free");
+    const replyToId = groupReplyToMsgId[ckey] ?? null;
+    const chosen =
+      kind === "announcement"
+        ? []
+        : (groupTargets[ckey] ?? []).filter((t) =>
+            group.members.some((m) => sameAccountKey(m, t))
+          );
+    const membersForMention = group.members.map((m) => ({
+      key: m,
+      alias: resolveMemberMeta(liveState, m).alias,
+      providerShort: memberProviderTag(m.providerId),
+    }));
+    const inline = extractComposerAtMentions(raw, membersForMention);
+    let chosenAutoChannels: string[] = [];
+    if (kind !== "announcement" && !inline.isAll) {
+      const explicitForConflict = inline.hasMention ? inline.targets : chosen;
+      const conflictCats = new Set(
+        explicitForConflict.map((t) => resolveMemberCategory(liveState, t).id)
+      );
+      chosenAutoChannels = (groupAutoChannels[ckey] ?? []).filter(
+        (catId) =>
+          !conflictCats.has(catId) &&
+          group.members.some((m) => {
+            const meta = resolveMemberMeta(liveState, m);
+            return !meta.loggedOut && resolveMemberCategory(liveState, m).id === catId;
+          })
+      );
+    }
+    if (
+      kind === "directed" &&
+      chosen.length === 0 &&
+      chosenAutoChannels.length === 0 &&
+      !inline.hasMention &&
+      !replyToId
+    ) {
+      // Terarah tanpa target/@mention/reply: jangan kirim, draft tetap utuh,
+      // opsi dibuka agar target bisa dipilih, hint dijelaskan.
+      groupDrafts[ckey] = rawDraft;
+      groupComposerOptionsExpanded[gid] = true;
+      showInlineNotice(
+        t("Terarah butuh target: pilih anggota, ketik @mention, atau kutip pesan dulu — tanpa itu pesan tidak dikirim.")
+      );
+      document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
+      return;
+    }
+    // Kosongkan composer seketika (state + DOM) agar pengguna bisa langsung
+    // mengetik pesan kedua; ketikan baru tidak akan tertimpa hasil kirim ini.
+    groupSendingKeys.add(ckey);
+    groupDrafts[ckey] = "";
+    groupAttachedFiles[ckey] = [];
+    groupReplyToMsgId[ckey] = null;
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.setSelectionRange(0, 0);
+      autoResizeComposerTextarea(inputEl);
+    }
+    const optimistic: GroupChatMessage = {
+      id: `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      role: "user",
+      sender: null,
+      senderName: "",
+      content: raw,
+      createdAtMs: Date.now(),
+      status: "sending",
+      targets: chosen,
+      error: null,
+      replyToId,
+      kind,
+      topicId,
+      optimistic: true,
+      media: files.map((f) => ({
+        kind: f.previewDataUrl && f.mimeType.startsWith("image/") ? "image" : "document",
+        url: f.previewDataUrl ?? "",
+        mimeType: f.mimeType,
+        name: f.name,
+        localPath: f.localPath ?? null,
+        textPreview: (f.extractedText ?? f.textContent ?? "").slice(0, 1500) || null,
+        sizeBytes: f.size,
+      })),
+    };
+    groupOptimisticMessages[ckey] = [...(groupOptimisticMessages[ckey] ?? []), optimistic];
+    forceChatScrollBottomKeys.add(`group:${gid}`);
+    render();
+    restoreScrollPosition();
+    if (wasFocused) {
+      document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
+    }
     let ok = false;
     try {
-      const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
-      const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
-      const attachBlock = textFiles
-        .map((f) => {
-          const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
-          return `${t("[附件: {0}]", f.name)}\n\`\`\`${ext}\n${(f.textContent ?? "").trimEnd()}\n\`\`\``;
-        })
-        .join("\n\n");
-      const combinedContent = [raw, attachBlock].filter(Boolean).join("\n\n");
-      const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
-      const group = state.groupChats.find((g) => g.id === gid);
-      const chosen = (groupTargets[gid] ?? []).filter((t) =>
-        group?.members.some((m) => sameAccountKey(m, t))
+      // Semua lampiran (termasuk teks kecil) sebagai berkas attachments[],
+      // bukan dilebur ke content.
+      const uploadFiles = files.filter(
+        (f) => f.dataBase64 != null || f.textContent != null || Boolean(f.localPath)
       );
-      const membersForMention = (group?.members ?? []).map((m) => ({
-        key: m,
-        alias: resolveMemberMeta(state, m).alias,
-        providerShort: memberProviderTag(m.providerId),
-      }));
-      const inline = extractComposerAtMentions(combinedContent, membersForMention);
-      let chosenAutoChannels: string[] = [];
-      if (!inline.isAll) {
-        const explicitForConflict = inline.hasMention ? inline.targets : chosen;
-        const conflictCats = new Set(
-          explicitForConflict.map((t) => resolveMemberCategory(state, t).id)
-        );
-        chosenAutoChannels = (groupAutoChannels[gid] ?? []).filter(
-          (catId) =>
-            !conflictCats.has(catId) &&
-            (group?.members ?? []).some((m) => {
-              const meta = resolveMemberMeta(state, m);
-              return !meta.loggedOut && resolveMemberCategory(state, m).id === catId;
-            })
-        );
-        groupAutoChannels[gid] = chosenAutoChannels;
-      }
-      replyToId = groupReplyToMsgId[gid] ?? null;
-      forceChatScrollBottomKeys.add(`group:${gid}`);
-      groupDrafts[gid] = "";
-      groupAttachedFiles[gid] = [];
-      groupReplyToMsgId[gid] = null;
-      render();
-      restoreScrollPosition();
+      const uploadAttachments = await buildUploadAttachmentsWithPdfText(uploadFiles);
       ok = await callCommand("send_group_message", {
         groupId: gid,
-        content: combinedContent,
+        content: raw,
         targetMembers: chosen.length > 0 ? chosen : null,
         autoChannels: chosenAutoChannels.length > 0 ? chosenAutoChannels : null,
         attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
         replyToId,
         templateId: groupSelectedTemplateIds[gid] || null,
-        messageKind: groupMessageKinds[gid] ?? null,
-        topicId: group?.activeTopicId ?? null,
+        messageKind: kind,
+        topicId,
       });
       if (ok) {
+        groupOptimisticConfirmedIds.add(optimistic.id);
         forceChatScrollBottomKeys.add(`group:${gid}`);
       }
+    } catch {
+      ok = false;
     } finally {
-      groupSending = false;
+      groupSendingKeys.delete(ckey);
       if (!ok) {
-        if (!groupDrafts[gid] && raw) groupDrafts[gid] = raw;
-        if ((groupAttachedFiles[gid] ?? []).length === 0 && files.length > 0) {
-          groupAttachedFiles[gid] = files;
-        }
-        if (!groupReplyToMsgId[gid] && replyToId) {
-          groupReplyToMsgId[gid] = replyToId;
-        }
+        const rest = (groupOptimisticMessages[ckey] ?? []).filter((o) => o.id !== optimistic.id);
+        if (rest.length > 0) groupOptimisticMessages[ckey] = rest;
+        else delete groupOptimisticMessages[ckey];
+        groupOptimisticConfirmedIds.delete(optimistic.id);
+        // Pulihkan potret tanpa menimpa ketikan/lampiran baru sesudah kirim.
+        const curDraft = groupDrafts[ckey] ?? "";
+        if (raw) groupDrafts[ckey] = curDraft.trim() ? `${raw}
+
+${curDraft}` : raw;
+        const curFiles = groupAttachedFiles[ckey] ?? [];
+        if (files.length > 0) groupAttachedFiles[ckey] = [...files, ...curFiles];
+        if (!groupReplyToMsgId[ckey] && replyToId) groupReplyToMsgId[ckey] = replyToId;
+        groupSendQueuedKeys.delete(ckey);
       }
       render();
       restoreScrollPosition();
+      if (ok && groupSendQueuedKeys.delete(ckey)) {
+        const stillSameThread = groupComposerKeyFor(gid) === ckey;
+        if (
+          stillSameThread &&
+          ((groupDrafts[ckey] ?? "").trim() || (groupAttachedFiles[ckey] ?? []).length > 0)
+        ) {
+          void submitGroupMessage();
+        }
+      }
     }
   };
+
 
   const bindSlashTemplateMenu = (
     inputEl: HTMLTextAreaElement | null,
@@ -20666,6 +21138,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   if (groupInputEl && state.activeGroupId) {
     const activeGid = state.activeGroupId;
     const activeGroup = state.groupChats.find((g) => g.id === activeGid);
+    const activeCkey = groupComposerKey(activeGid, activeGroup?.activeTopicId ?? null);
     const mentionMenuEl = document.querySelector<HTMLElement>("#group-mention-menu");
     const targetHintEl = document.querySelector<HTMLElement>("#group-target-hint");
 
@@ -20748,7 +21221,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!activeGroup) return;
       const inline = extractComposerAtMentions(groupInputEl.value, composerMembers);
       if (!inline.hasMention) return;
-      const prevAuto = groupAutoChannels[activeGid] ?? [];
+      const prevAuto = groupAutoChannels[activeCkey] ?? [];
       if (prevAuto.length === 0) return;
 
       let nextAuto = prevAuto;
@@ -20762,7 +21235,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
 
       if (nextAuto.length !== prevAuto.length) {
-        groupAutoChannels[activeGid] = nextAuto;
+        groupAutoChannels[activeCkey] = nextAuto;
         const removed = prevAuto.filter((c) => !nextAuto.includes(c));
         for (const catId of removed) {
           document
@@ -20773,7 +21246,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             catInfo &&
               catInfo.items.length > 0 &&
               catInfo.items.every((m) =>
-                (groupTargets[activeGid] ?? []).some((t) => sameAccountKey(t, m.key))
+                (groupTargets[activeCkey] ?? []).some((t) => sameAccountKey(t, m.key))
               )
           );
           if (!allSelected) {
@@ -20782,7 +21255,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               ?.classList.remove("active");
           }
         }
-        const validSelected = (groupTargets[activeGid] ?? []).filter((t) =>
+        const validSelected = (groupTargets[activeCkey] ?? []).filter((t) =>
           activeGroup.members.some((m) => sameAccountKey(m, t))
         );
         if (validSelected.length === 0 && nextAuto.length === 0) {
@@ -20793,20 +21266,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     const updateComposerHint = () => {
       if (!targetHintEl || !activeGroup) return;
-      const validSelected = (groupTargets[activeGid] ?? []).filter((t) =>
+      const validSelected = (groupTargets[activeCkey] ?? []).filter((t) =>
         activeGroup.members.some((m) => sameAccountKey(m, t))
       );
-      const validAutoLabels = (groupAutoChannels[activeGid] ?? [])
+      const validAutoLabels = (groupAutoChannels[activeCkey] ?? [])
         .map((id) => {
           const cat = composerCategories.find((c) => c.id === id);
           return cat ? { id: cat.id, label: cat.label } : null;
         })
         .filter((x): x is { id: string; label: string } => Boolean(x));
+      const hintKind =
+        groupMessageKinds[activeCkey] ??
+        (activeGroup.conversationMode === "meeting" ? "meeting" : "free");
+      const hasQuote = Boolean(groupReplyToMsgId[activeCkey]);
       targetHintEl.textContent = formatComposerHintText(
         groupInputEl.value,
         validSelected,
         composerMembers,
-        validAutoLabels
+        validAutoLabels,
+        hintKind,
+        hasQuote
+      );
+      targetHintEl.classList.toggle(
+        "warn",
+        hintKind === "directed" &&
+          validSelected.length === 0 &&
+          validAutoLabels.length === 0 &&
+          !hasQuote &&
+          !extractComposerAtMentions(groupInputEl.value, composerMembers).hasMention
       );
     };
 
@@ -20828,7 +21315,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const inserted = `@${picked.insert} `;
       const nextVal = val.slice(0, activeMentionStart) + inserted + val.slice(cursor);
       groupInputEl.value = nextVal;
-      groupDrafts[activeGid] = nextVal;
+      groupDrafts[activeCkey] = nextVal;
       const nextCursor = activeMentionStart + inserted.length;
       groupInputEl.setSelectionRange(nextCursor, nextCursor);
       hideMentionMenu();
@@ -20909,14 +21396,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       groupInputEl,
       document.querySelector<HTMLElement>("#group-slash-menu"),
       (nextVal) => {
-        groupDrafts[activeGid] = nextVal;
+        groupDrafts[activeCkey] = nextVal;
         autoResizeComposerTextarea(groupInputEl);
       }
     );
 
     autoResizeComposerTextarea(groupInputEl);
     groupInputEl.addEventListener("input", () => {
-      groupDrafts[activeGid] = groupInputEl.value;
+      groupDrafts[activeCkey] = groupInputEl.value;
       autoResizeComposerTextarea(groupInputEl);
       syncInlineMentionAutoExclusion();
       updateComposerHint();
@@ -28231,8 +28718,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!note) return;
       const snippet = `[${t("笔记")}: ${note.title}]\n${note.content}`;
       if (modal.target === "group" && state.activeGroupId) {
-        const cur = groupDrafts[state.activeGroupId] ?? "";
-        groupDrafts[state.activeGroupId] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
+        const noteKey = groupComposerKeyFor(state.activeGroupId);
+        const cur = groupDrafts[noteKey] ?? "";
+        groupDrafts[noteKey] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
       } else if (state.activeAccount) {
         const key = `${state.activeAccount.providerId}:${state.activeAccount.uuid}`;
         const cur = cueDirectDrafts[key] ?? "";
@@ -28388,8 +28876,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const title = modal.titleDraft.trim() || t("笔记");
     const snippet = `[${title}]\n${modal.contentDraft.trim()}`;
     if (viewMode === "groups" && state.activeGroupId) {
-      const cur = groupDrafts[state.activeGroupId] ?? "";
-      groupDrafts[state.activeGroupId] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
+      const noteKey = groupComposerKeyFor(state.activeGroupId);
+      const cur = groupDrafts[noteKey] ?? "";
+      groupDrafts[noteKey] = cur.trim() ? `${cur}\n\n${snippet}` : snippet;
     } else if (state.activeAccount) {
       const key = `${state.activeAccount.providerId}:${state.activeAccount.uuid}`;
       const cur = cueDirectDrafts[key] ?? "";
@@ -29242,6 +29731,7 @@ async function bootstrap(): Promise<void> {
         prevGroup.members.length === nextGroup.members.length &&
         (prevGroup.workflowMode ?? "a2a_relay") === (nextGroup.workflowMode ?? "a2a_relay") &&
         (prevGroup.maxRelayHops ?? 2) === (nextGroup.maxRelayHops ?? 2) &&
+        (prevGroup.activeTopicId ?? null) === (nextGroup.activeTopicId ?? null) &&
         (prevGroup.crossMemberContext !== false) === (nextGroup.crossMemberContext !== false);
       const msgContainer = nextGroup
         ? document.querySelector<HTMLElement>(
@@ -29739,9 +30229,11 @@ async function bootstrap(): Promise<void> {
   await withBootTimeout(syncNativeLanguage(), 2000, "syncNativeLanguage").catch(() => {});
   syncViewModeFromSnapshot(snapshot);
   if (isMobilePlatform(snapshot.platform)) {
+    let maxVvHeight = window.visualViewport?.height ?? window.innerHeight;
     const syncIosViewport = () => {
       const vv = window.visualViewport;
       if (!vv) return;
+      maxVvHeight = Math.max(maxVvHeight, vv.height);
       const activeEl = document.activeElement as HTMLElement | null;
       const hasEditableFocus = Boolean(
         activeEl &&
@@ -29749,9 +30241,14 @@ async function bootstrap(): Promise<void> {
             activeEl.tagName === "TEXTAREA" ||
             activeEl.isContentEditable)
       );
-      const keyboardVisible = hasEditableFocus && vv.height < window.innerHeight - 150;
+      // iOS: keyboard menimpa viewport. Android adjustResize: innerHeight ikut
+      // menyusut, jadi bandingkan juga dengan tinggi terbesar yang pernah terlihat.
+      const keyboardVisible =
+        hasEditableFocus &&
+        (vv.height < window.innerHeight - 120 || vv.height < maxVvHeight - 150);
       if (keyboardVisible) {
         document.documentElement.classList.add("ios-kb-open");
+        document.documentElement.classList.add("kb-open");
         document.documentElement.style.setProperty("--ios-vv-height", `${Math.round(vv.height)}px`);
         document.documentElement.style.setProperty(
           "--ios-vv-top",
@@ -29759,6 +30256,7 @@ async function bootstrap(): Promise<void> {
         );
       } else {
         document.documentElement.classList.remove("ios-kb-open");
+        document.documentElement.classList.remove("kb-open");
         document.documentElement.style.removeProperty("--ios-vv-height");
         document.documentElement.style.removeProperty("--ios-vv-top");
       }
@@ -29777,11 +30275,33 @@ async function bootstrap(): Promise<void> {
       window.setTimeout(handleRotateOrResize, 120);
       window.setTimeout(handleRotateOrResize, 350);
     });
-    document.addEventListener("focusin", () => {
+    document.addEventListener("focusin", (ev) => {
       window.setTimeout(syncIosViewport, 80);
+      const target = ev.target as HTMLElement | null;
+      if (target?.id === "group-chat-input") {
+        // Saat mengetik: panel papan/opsi disembunyikan (CSS .composer-typing)
+        // agar area pesan tetap terlihat di atas keyboard.
+        document.documentElement.classList.add("composer-typing");
+        const msgs = document.querySelector<HTMLElement>(".group-messages");
+        const nearBottom =
+          !msgs || msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 260;
+        if (msgs && nearBottom) {
+          window.setTimeout(() => {
+            msgs.scrollTop = msgs.scrollHeight;
+          }, 360);
+        }
+      }
     });
-    document.addEventListener("focusout", () => {
+    document.addEventListener("focusout", (ev) => {
       window.setTimeout(handleRotateOrResize, 60);
+      const target = ev.target as HTMLElement | null;
+      if (target?.id === "group-chat-input") {
+        window.setTimeout(() => {
+          if (document.activeElement?.id !== "group-chat-input") {
+            document.documentElement.classList.remove("composer-typing");
+          }
+        }, 120);
+      }
     });
   }
   clearUnreadForActiveSelection(snapshot);
