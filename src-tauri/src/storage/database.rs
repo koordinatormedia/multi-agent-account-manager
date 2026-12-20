@@ -21,6 +21,7 @@ type Fingerprint = (usize, [u8; 32]);
 pub enum MessageWrites<'a> {
   All,
   Only(&'a str),
+  OnlyMany(&'a [String]),
   Unchanged,
 }
 
@@ -163,6 +164,7 @@ impl Writer<'_> {
       let unchanged = match self.messages {
         MessageWrites::All => false,
         MessageWrites::Only(id) => message.id != id,
+        MessageWrites::OnlyMany(ids) => !ids.iter().any(|id| id == &message.id),
         MessageWrites::Unchanged => true,
       };
       if unchanged && position >= start {

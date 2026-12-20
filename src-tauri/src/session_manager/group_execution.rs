@@ -364,14 +364,40 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
+      // Coalesce partial basi: provider bisa emit puluhan/detik/anggota;
+      // memproses semuanya berurutan membuat backlog O(n^2) dan hang
+      // berlanjut sesudah jawaban selesai. Ambil terbaru, maks ~8x/detik.
+      let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+      let mut latest: Option<String> = None;
       while let Some(partial) = prog_rx.recv().await {
+        latest = Some(partial);
+        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+          if let Some(txt) = latest.take() {
+            last_emit = std::time::Instant::now();
+            let _ = mgr_prog
+              .update_group_message_state(
+                &app_prog,
+                &gid_prog,
+                &mid_prog,
+                GroupReplyStatus::Streaming,
+                Some(txt),
+                None,
+                false,
+              )
+              .await;
+          }
+        }
+      }
+      if let Some(txt) = latest {
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,
             &gid_prog,
             &mid_prog,
             GroupReplyStatus::Streaming,
-            Some(partial),
+            Some(txt),
             None,
             false,
           )
@@ -1025,6 +1051,19 @@ impl SessionManager {
     Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>,
   > {
     Box::pin(async move {
+    // Batas konkurensi pekerja berlaku semua transport, bukan hanya
+    // webview desktop: fan-out mention protokol/eksternal tanpa batas
+    // menyaturasi CPU/jaringan dan membuat aplikasi hang. Hanya
+    // giliran terluar yang mengambil permit (follow-up rekursif tidak,
+    // agar tidak deadlock menunggu permit-nya sendiri).
+    let _worker_permit = if allow_read_followup {
+      match Arc::clone(&self.group_worker_semaphore).acquire_owned().await {
+        Ok(permit) => Some(permit),
+        Err(_) => return None,
+      }
+    } else {
+      None
+    };
     let stop_ver_at_start = self.group_stop_version(group_id);
     let transport = {
       let mut locked = self.inner.lock().await;
@@ -1153,7 +1192,7 @@ impl SessionManager {
                 .or_insert(0) += 1;
               Self::apply_desktop_layout_locked(app, &locked);
             }
-            let reply = if let Ok(_permit) = Arc::clone(&self.group_worker_semaphore).acquire_owned().await {
+            let reply = {
               self
                 .execute_webview_member_turn(
                   app,
@@ -1168,8 +1207,6 @@ impl SessionManager {
                   hop_depth,
                 )
                 .await
-            } else {
-              None
             };
 
             {
@@ -1285,7 +1322,8 @@ impl SessionManager {
                 true,
               )
               .await;
-          } else if let Some(followup_msg_id) = self
+          } else if allow_read_followup {
+            if let Some(followup_msg_id) = self
             .append_group_desktop_followup_message(
               app,
               group_id,
@@ -1311,11 +1349,12 @@ impl SessionManager {
               None,
               None,
               hop_depth,
-              allow_read_followup,
+              false,
             )
             .await;
             if followup_res.is_some() {
               return followup_res;
+            }
             }
           }
         }
@@ -1403,14 +1442,40 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
+      // Coalesce partial basi: provider bisa emit puluhan/detik/anggota;
+      // memproses semuanya berurutan membuat backlog O(n^2) dan hang
+      // berlanjut sesudah jawaban selesai. Ambil terbaru, maks ~8x/detik.
+      let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+      let mut latest: Option<String> = None;
       while let Some(partial) = prog_rx.recv().await {
+        latest = Some(partial);
+        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+          if let Some(txt) = latest.take() {
+            last_emit = std::time::Instant::now();
+            let _ = mgr_prog
+              .update_group_message_state(
+                &app_prog,
+                &gid_prog,
+                &mid_prog,
+                GroupReplyStatus::Streaming,
+                Some(txt),
+                None,
+                false,
+              )
+              .await;
+          }
+        }
+      }
+      if let Some(txt) = latest {
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,
             &gid_prog,
             &mid_prog,
             GroupReplyStatus::Streaming,
-            Some(partial),
+            Some(txt),
             None,
             false,
           )

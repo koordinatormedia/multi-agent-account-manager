@@ -467,8 +467,12 @@ impl SessionManager {
   pub(super) fn parse_group_free_reply_parts(content: &str) -> Vec<GroupFreeReplyPart> {
     let mut raw_parts: Vec<String> = vec![String::new()];
     for line in content.lines() {
-      if line.trim() == "[[PESAN_BARU]]" {
+      if line.trim() == "[[PESAN_BARU]]" && raw_parts.len() < 2 {
         raw_parts.push(String::new());
+      } else if line.trim() == "[[PESAN_BARU]]" {
+        // Instruksi hanya mengizinkan dua pesan; penanda berlebih
+        // digabung ke bagian terakhir, bukan fan-out kejadian baru.
+        continue;
       } else {
         let current = raw_parts.last_mut().expect("raw_parts tidak pernah kosong");
         if !current.is_empty() {
@@ -2673,6 +2677,7 @@ impl SessionManager {
     hop_depth: u8,
     auto_channel: Option<&ProviderId>,
   ) -> Option<(AccountKey, String)> {
+    let stop_ver_at_start = self.group_stop_version(group_id);
     let prepared = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
@@ -2744,8 +2749,7 @@ impl SessionManager {
         else {
           return None;
         };
-        let stop_ver = self.group_stop_version(group_id);
-        let can_failover = self.group_stop_version(group_id) == stop_ver
+        let can_failover = self.group_stop_version(group_id) == stop_ver_at_start
           && locked.store.group_chats[g_idx]
             .messages
             .iter()
@@ -5430,7 +5434,9 @@ impl SessionManager {
           }
         }
       }
-      locked.persist_or_notify(MessageWrites::All);
+      let mut changed_ids: Vec<String> = vec![msg_id.to_string(), trigger_id.clone()];
+      changed_ids.extend(event_jobs.iter().map(|(_, id, _, _)| id.clone()));
+      locked.persist_or_notify(MessageWrites::OnlyMany(&changed_ids));
       (Self::snapshot_from_locked(&locked), event_jobs)
     };
     self.emit_snapshot(app, &snap);

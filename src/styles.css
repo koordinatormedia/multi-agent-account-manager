@@ -984,9 +984,11 @@ body,
 }
 
 .mini-quota-fill {
+  display: block;
   height: 100%;
   border-radius: 999px;
-  background: var(--primary);
+  background: #07a653;
+  transition: width 0.25s ease;
 }
 
 .mini-quota-fill.low {
@@ -1125,7 +1127,7 @@ body,
 .quota-bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--primary);
+  background: #07a653;
   transition: width 0.25s ease;
 }
 
@@ -16308,3 +16310,9 @@ body.wx-split-dragging {
 .group-round-chip.silent { opacity: 0.8; }
 .group-round-chip.silent .group-round-badge { color: var(--muted); }
 .group-round-sum.silent { opacity: 0.85; }
+
+/* Bar token mengikuti sisa persen: 100% penuh hijau, selain itu proporsional. */
+.wx-quota-bar.full > i,.quota-bar-fill.full,.mini-quota-fill.full,.rp-monitor-bar.full i { background: #07a653 !important; }
+
+/* Pesan di luar layar tidak perlu layout/paint penuh saat grup aktif. */
+.group-msg { content-visibility: auto; contain-intrinsic-size: auto 120px; }

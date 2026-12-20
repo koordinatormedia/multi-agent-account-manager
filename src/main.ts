@@ -4457,7 +4457,7 @@ function buildSidebarQuotaSummary(
       quotaState.label && quotaState.label !== t("用尽") ? quotaState.label : t("已限额");
     return {
       tone: "limited",
-      barPct: 100,
+      barPct: 0,
       wideText: limitedLabel,
       narrowText: t("已限额"),
       resetText,
@@ -4486,7 +4486,7 @@ function buildSidebarQuotaSummary(
       const narrowText = primaryPct !== null ? t(primaryKey, primaryPct) : fallback;
       return {
         tone,
-        barPct: primaryPct,
+        barPct: primaryPct !== null ? 100 - primaryPct : null,
         wideText,
         narrowText,
         resetText,
@@ -4502,7 +4502,7 @@ function buildSidebarQuotaSummary(
           : null;
       return {
         tone: "extra",
-        barPct: extraPct ?? 100,
+        barPct: extraPct !== null ? 100 - extraPct : null,
         wideText: shortExtra,
         narrowText: extraPct !== null ? t("额外 {0}%", extraPct) : t("用额外"),
         resetText: formatCompactSidebarReset(d.extraSubtext ?? d.planSubtext ?? null),
@@ -4527,7 +4527,7 @@ function buildSidebarQuotaSummary(
       const wideText = extraFull ? `${baseText} · ${extraFull}` : baseText;
       return {
         tone,
-        barPct: usedPct,
+        barPct: 100 - usedPct,
         wideText,
         narrowText: `${usedPct}%`,
         resetText,
@@ -4560,7 +4560,7 @@ function buildSidebarQuotaSummary(
   if (!text) return null;
   return {
     tone,
-    barPct: usedBar,
+    barPct: remPct,
     wideText: text,
     narrowText: usedBar !== null ? `${usedBar}%` : text,
     resetText: "",
@@ -4572,7 +4572,7 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
   if (!summary) return "";
   const barHtml =
     summary.barPct !== null
-      ? `<span class="wx-quota-bar ${summary.tone}"><i style="width:${summary.barPct}%"></i></span>`
+      ? `<span class="wx-quota-bar ${summary.tone}${summary.barPct >= 100 ? " full" : ""}"><i style="width:${summary.barPct}%"></i></span>`
       : "";
   const resetHtml = summary.resetText
     ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
@@ -7667,11 +7667,11 @@ function renderQuotaDetailPanel(
       : tBackend(splitQuotaValue(detail.planValue).main);
   const clamped =
     typeof detail.planUsedPercent === "number"
-      ? Math.max(0, Math.min(100, detail.planUsedPercent))
+      ? Math.max(0, Math.min(100, 100 - detail.planUsedPercent))
       : null;
   const barHtml =
     clamped !== null
-      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}" style="width:${clamped}%"></div></div>`
+      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}${clamped >= 100 ? " full" : ""}" style="width:${clamped}%"></div></div>`
       : `<div class="quota-compact-spacer"></div>`;
 
   const rawReset = tBackend(detail.planSubtext ?? "");
@@ -7739,7 +7739,8 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
 function bindChatMessageScrollTracking(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
-    if (!key) return;
+    if (!key || msgEl.dataset.scrollTrackingBound === "1") return;
+    msgEl.dataset.scrollTrackingBound = "1";
     const markUserIntent = () => {
       msgEl.dataset.userInteracted = "1";
     };
@@ -7998,6 +7999,108 @@ function scheduleSnapshotRender(): void {
   };
   if (wait > 0) snapshotRenderTimer = window.setTimeout(run, wait);
   else run();
+}
+
+// Streaming grup: potongan teks datang jauh lebih cepat daripada layar
+// perlu berubah. Gabungkan isi terbaru per pesan dan flush maks ~8x/detik;
+// tanpa ini tiap potongan mem-parse ulang markdown pesan yang membesar
+// plus forced reflow scroll, dan fallback-nya render aplikasi penuh.
+const pendingStreamText = new Map<string, { key: string; id: string; content: string }>();
+let streamFlushTimer = 0;
+function queueStreamText(key: string, id: string, content: string): void {
+  if (!snapshot) return;
+  const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
+  const chat = group ? undefined : snapshot.cueDirectChats?.find(
+    (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
+  );
+  const message = (group ?? chat)?.messages.find((entry) => entry.id === id)
+    ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+  if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
+  if (message.content === content && message.status === "streaming") return;
+  message.status = "streaming";
+  message.content = content;
+  pendingStreamText.set(`${key}\u0000${id}`, { key, id, content });
+  if (streamFlushTimer) return;
+  streamFlushTimer = window.setTimeout(flushStreamText, 120);
+}
+function flushStreamText(): void {
+  streamFlushTimer = 0;
+  if (!snapshot || pendingStreamText.size === 0) return;
+  const items = [...pendingStreamText.values()];
+  pendingStreamText.clear();
+  for (const { key, id, content } of items) {
+    const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
+    if (group ? groupSearchQuery : directSearchQuery) continue;
+    const container = document.querySelector<HTMLElement>(
+      `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
+    );
+    if (!container) continue;
+    const body = container.querySelector<HTMLElement>(
+      `.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`
+    );
+    // Pesan di utas lain / belum ter-render: jangan render penuh per
+    // potongan — snapshot berikutnya yang menampilkannya.
+    if (!body) continue;
+    const atBottom = chatScrollStates[key]?.atBottom ?? true;
+    body.innerHTML = renderMessageTextWithMentions(
+      content,
+      group ? computeGroupMemberAliasesForRender(snapshot, group) : []
+    );
+    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+  }
+}
+
+// Patch in-place grup: snapshot backend datang beruntun saat grup aktif.
+// Tanpa throttle + gerbang tanda tangan, tiap event membangun ulang
+// seluruh daftar pesan; main thread jenuh dan aplikasi terasa hang.
+let groupPatchTimer = 0;
+let lastGroupPatchAt = 0;
+function groupVisualSignature(group: GroupChatRecord): string {
+  let hash = group.messages.length;
+  for (const m of group.messages) {
+    hash = (hash * 31 + m.content.length + (m.media?.length ?? 0) * 7 +
+      (m.reactions?.length ?? 0) * 13 + m.status.length * 17 +
+      (m.error?.length ?? 0)) >>> 0;
+  }
+  return [
+    hash,
+    group.name,
+    group.activeTopicId ?? "",
+    group.conversationMode ?? "",
+    group.taskCards?.length ?? 0,
+    group.decisions?.length ?? 0,
+    group.sharedFiles?.length ?? 0,
+    group.topics?.length ?? 0,
+    group.metrics?.messagesSent ?? 0,
+    group.metrics?.repliesDone ?? 0,
+  ].join("|");
+}
+function scheduleGroupInPlacePatch(): void {
+  if (groupPatchTimer) return;
+  const wait = Math.max(0, 250 - (Date.now() - lastGroupPatchAt));
+  groupPatchTimer = window.setTimeout(() => {
+    groupPatchTimer = 0;
+    lastGroupPatchAt = Date.now();
+    if (!snapshot?.activeGroupId || viewMode !== "groups" || modal.kind !== "none") return;
+    const group = snapshot.groupChats.find((g) => g.id === snapshot!.activeGroupId);
+    if (!group) return;
+    const msgContainer = document.querySelector<HTMLElement>(
+      `.group-messages[data-chat-scroll-key="group:${CSS.escape(group.id)}"]`
+    );
+    if (!msgContainer) return;
+    saveScrollPosition();
+    const memberAliases = computeGroupMemberAliasesForRender(snapshot, group);
+    msgContainer.innerHTML = renderGroupMessagesHtml(snapshot, group, memberAliases);
+    bindGroupMessageRegionEvents(snapshot, msgContainer);
+    const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
+    if (liveSlot) liveSlot.innerHTML = renderGroupLiveStatusSlotHtml(snapshot, group);
+    document.querySelectorAll<HTMLElement>(".wx-toolbar-stop-wrap").forEach((wrap, idx) => {
+      wrap.innerHTML = renderGroupStopButtonHtml(group, idx > 0);
+    });
+    bindGroupLiveStatusEvents();
+    bindChatMessageScrollTracking();
+    restoreScrollPosition();
+  }, wait);
 }
 
 function formatStorageBytes(bytes: number): string {
@@ -12975,7 +13078,7 @@ function renderAccountRowHtml(
           : "account-sub";
       const barHtml =
         typeof acc.quotaPercent === "number"
-          ? `<span class="mini-quota-track"><span class="mini-quota-fill ${isEmpty ? "empty" : isLow ? "low" : ""}" style="width:${Math.max(0, Math.min(100, acc.quotaPercent))}%"></span></span>`
+          ? `<span class="mini-quota-track"><span class="mini-quota-fill ${isEmpty ? "empty" : isLow ? "low" : acc.quotaPercent >= 100 ? "full" : ""}" style="width:${Math.max(0, Math.min(100, acc.quotaPercent))}%"></span></span>`
           : "";
       compactSubHtml = `<div class="${subClass}">${barHtml}<span class="quota-label-text">${escapeHtml(quotaLabel)}</span></div>`;
     }
@@ -13897,7 +14000,7 @@ function renderMonitorContent(state: ManagerSnapshot): string {
                   <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
                   <span class="rp-monitor-remain">${remaining !== null ? escapeHtml(t("剩余 {0}%", Math.round(remaining))) : tHtml("剩余额度未读取")}</span>
                 </div>
-                <div class="rp-monitor-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" ${remaining !== null ? `aria-valuenow="${Math.round(remaining)}"` : ""}>
+                <div class="rp-monitor-bar${remaining !== null && remaining >= 100 ? " full" : ""}" role="progressbar" aria-valuemin="0" aria-valuemax="100" ${remaining !== null ? `aria-valuenow="${Math.round(remaining)}"` : ""}>
                   <i style="width:${remaining !== null ? Math.round(remaining) : 0}%"></i>
                 </div>
                 <div class="rp-monitor-meta">
@@ -16044,6 +16147,11 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
     tokenEntries.push({ token: trimmed, member: m });
   }
   tokenEntries.sort((a, b) => b.token.length - a.token.length);
+  const maxTokenLen = Math.max(
+    0,
+    ...tokenEntries.map((item) => item.token.length),
+    ...ALL_MENTION_KEYWORDS.map((kw) => kw.length)
+  );
   const hits: Array<{ start: number; end: number; isAll: boolean; member?: T }> = [];
   let i = 0;
   while (i < text.length) {
@@ -16051,7 +16159,7 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
       i += 1;
       continue;
     }
-    const rest = text.slice(i + 1);
+    const rest = text.slice(i + 1, i + 83);
     const openChar = rest[0];
     if (openChar === "「" || openChar === "『") {
       const closeChar = openChar === "「" ? "」" : "』";
@@ -16074,11 +16182,11 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
         }
       }
     }
-    const restLower = rest.toLowerCase();
+    const restLower = text.slice(i + 1, i + 1 + maxTokenLen).toLowerCase();
     let matched = false;
     for (const kw of ALL_MENTION_KEYWORDS) {
       if (restLower.startsWith(kw)) {
-        const after = rest[kw.length];
+        const after = text[i + 1 + kw.length];
         if (!isAsciiWordChar(after)) {
           hits.push({ start: i, end: i + 1 + kw.length, isAll: true });
           i += 1 + kw.length;
@@ -16091,7 +16199,7 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
     for (const item of tokenEntries) {
       const alias = item.token;
       if (restLower.startsWith(alias.toLowerCase())) {
-        const after = rest[alias.length];
+        const after = text[i + 1 + alias.length];
         const lastAliasChar = alias[alias.length - 1];
         if (!(isAsciiWordChar(lastAliasChar) && isAsciiWordChar(after))) {
           hits.push({ start: i, end: i + 1 + alias.length, isAll: false, member: item.member });
@@ -16334,7 +16442,32 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
   return out.join("");
 }
 
+const messageHtmlCache = new Map<string, string>();
+let messageHtmlCacheChars = 0;
 function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
+  const cacheKey = memberAliases.length ? `${memberAliases.join("\u0001")}\u0002${content}` : content;
+  const cached = messageHtmlCache.get(cacheKey);
+  if (cached !== undefined) {
+    messageHtmlCache.delete(cacheKey);
+    messageHtmlCache.set(cacheKey, cached);
+    return cached;
+  }
+  const html = renderMessageTextWithMentionsUncached(content, memberAliases);
+  if (content.length <= 20000) {
+    messageHtmlCache.set(cacheKey, html);
+    messageHtmlCacheChars += content.length + html.length;
+    while (messageHtmlCache.size > 300 || messageHtmlCacheChars > 4000000) {
+      const oldest = messageHtmlCache.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      const oldHtml = messageHtmlCache.get(oldest) ?? "";
+      messageHtmlCacheChars -= oldest.length + oldHtml.length;
+      messageHtmlCache.delete(oldest);
+    }
+  }
+  return html;
+}
+
+function renderMessageTextWithMentionsUncached(content: string, memberAliases: string[]): string {
   const normalized = content.replace(/\r\n/g, "\n");
   const fenceRegex = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g;
   let out = "";
@@ -18065,11 +18198,15 @@ function render(): void {
 let suppressMobileRowClickUntilMs = 0;
 
 function bindGroupLiveStatusEvents(): void {
-  const gid = snapshot?.activeGroupId;
-  if (!gid) return;
-  const activeGroup = snapshot?.groupChats.find((g) => g.id === gid);
+  if (!snapshot?.activeGroupId) return;
 
-  document.querySelector<HTMLButtonElement>("#group-task-summary-toggle")?.addEventListener("click", () => {
+  const toggleBtn = document.querySelector<HTMLButtonElement>("#group-task-summary-toggle");
+  if (toggleBtn && toggleBtn.dataset.liveBound !== "1") {
+    toggleBtn.dataset.liveBound = "1";
+    toggleBtn.addEventListener("click", () => {
+    const gid = snapshot?.activeGroupId;
+    if (!gid) return;
+    const activeGroup = snapshot?.groupChats.find((g) => g.id === gid);
     groupTaskSummaryExpanded[gid] = !groupTaskSummaryExpanded[gid];
     if (snapshot && activeGroup) {
       const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
@@ -18080,14 +18217,23 @@ function bindGroupLiveStatusEvents(): void {
       }
     }
     rerenderPreservingScroll();
-  });
+    });
+  }
 
-  document.querySelector<HTMLButtonElement>("#group-summary-open-drawer-btn")?.addEventListener("click", () => {
-    void setDesktopDrawerOpen(!desktopDrawerOpen);
-  });
+  const drawerBtn = document.querySelector<HTMLButtonElement>("#group-summary-open-drawer-btn");
+  if (drawerBtn && drawerBtn.dataset.liveBound !== "1") {
+    drawerBtn.dataset.liveBound = "1";
+    drawerBtn.addEventListener("click", () => {
+      void setDesktopDrawerOpen(!desktopDrawerOpen);
+    });
+  }
 
   document.querySelectorAll<HTMLButtonElement>("[data-summary-card-toggle-id]").forEach((btn) => {
+    if (btn.dataset.liveBound === "1") return;
+    btn.dataset.liveBound = "1";
     btn.addEventListener("click", async () => {
+      const gid = snapshot?.activeGroupId;
+      if (!gid) return;
       const cid = btn.dataset.summaryCardToggleId;
       const nextStatus = btn.dataset.summaryCardNextStatus as GroupTaskCardStatus | undefined;
       if (!cid || !nextStatus) return;
@@ -18101,8 +18247,12 @@ function bindGroupLiveStatusEvents(): void {
   });
 
   document.querySelectorAll<HTMLButtonElement>("#group-stop-relay-btn, [data-stop-group-relay]").forEach((btn) => {
+    if (btn.dataset.liveBound === "1") return;
+    btn.dataset.liveBound = "1";
     btn.addEventListener("click", async () => {
-      if (groupStoppingId === gid) return;
+      const gid = snapshot?.activeGroupId;
+      if (!gid || groupStoppingId === gid) return;
+      const activeGroup = snapshot?.groupChats.find((g) => g.id === gid);
       groupStoppingId = gid;
       if (snapshot && activeGroup) {
         const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
@@ -29682,29 +29832,7 @@ async function bootstrap(): Promise<void> {
   await Promise.allSettled([
     withBootTimeout(
       listen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
-    if (!snapshot) return;
-    const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
-    const chat = group ? undefined : snapshot.cueDirectChats?.find(
-      (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
-    );
-    const message = (group ?? chat)?.messages.find((entry) => entry.id === id)
-      ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
-    if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
-    if (message.status !== "streaming") {
-      message.status = "streaming";
-    }
-    message.content = content;
-    const container = document.querySelector<HTMLElement>(`.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`);
-    if (!container) return;
-    const body = container.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`);
-    if (!body || (group ? groupSearchQuery : directSearchQuery)) {
-      if (imeComposing) pendingRenderAfterComposition = true;
-      else rerenderPreservingScroll();
-      return;
-    }
-    const atBottom = chatScrollStates[key]?.atBottom ?? true;
-    body.innerHTML = renderMessageTextWithMentions(content, group ? computeGroupMemberAliasesForRender(snapshot, group) : []);
-    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+        queueStreamText(key, id, content);
       }, { target: "manager" }),
       3000,
       "listen:manager-stream-text"
@@ -29745,7 +29873,6 @@ async function bootstrap(): Promise<void> {
     }
     if (
       modal.kind === "none" &&
-      document.activeElement?.id === "group-chat-input" &&
       viewMode === "groups" &&
       prevSnapshot &&
       prevSnapshot.activeGroupId &&
@@ -29767,28 +29894,23 @@ async function bootstrap(): Promise<void> {
             `.group-messages[data-chat-scroll-key="group:${CSS.escape(nextGroup.id)}"]`
           )
         : null;
-      if (groupMetaSame && nextGroup && msgContainer) {
-        saveScrollPosition();
+      const composerFocused = document.activeElement?.id === "group-chat-input";
+      const relayActive =
+        (prevGroup && hasActiveGroupRelay(prevGroup)) ||
+        (nextGroup && hasActiveGroupRelay(nextGroup));
+      if (groupMetaSame && nextGroup && msgContainer && (composerFocused || relayActive)) {
         acceptSnapshot(nextSnapshot);
         syncViewModeFromSnapshot(snapshot!);
         if (snapshot!.activeAccount || !snapshot!.switchingAccount) {
           optimisticSwitching = null;
         }
-        const memberAliases = computeGroupMemberAliasesForRender(snapshot!, nextGroup);
-        msgContainer.innerHTML = renderGroupMessagesHtml(snapshot!, nextGroup, memberAliases);
-        bindGroupMessageRegionEvents(snapshot!, msgContainer);
-        const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
-        if (liveSlot) {
-          liveSlot.innerHTML = renderGroupLiveStatusSlotHtml(snapshot!, nextGroup);
+        if (
+          !prevGroup ||
+          groupVisualSignature(prevGroup) !== groupVisualSignature(nextGroup)
+        ) {
+          scheduleGroupInPlacePatch();
         }
-        const stopWrap = document.querySelector<HTMLElement>(".wx-toolbar-stop-wrap");
-        if (stopWrap) {
-          stopWrap.innerHTML = renderGroupStopButtonHtml(nextGroup);
-        }
-        bindGroupLiveStatusEvents();
-        bindChatMessageScrollTracking();
-        restoreScrollPosition();
-        pendingFullRenderAfterBlur = true;
+        if (composerFocused) pendingFullRenderAfterBlur = true;
         return;
       }
     }

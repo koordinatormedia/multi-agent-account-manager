@@ -2814,6 +2814,17 @@
       )]
     );
     assert!(SessionManager::parse_group_free_reply_parts("[[PESAN_BARU]]\n").is_empty());
+    // Penanda berlebih digabung ke bagian terakhir (maks dua pesan),
+    // bukan fan-out kejadian tanpa batas.
+    assert_eq!(
+      SessionManager::parse_group_free_reply_parts(
+        "Satu.\n[[PESAN_BARU]]\nDua.\n[[PESAN_BARU]]\nTiga."
+      ),
+      vec![
+        GroupFreeReplyPart::Text("Satu.".to_string()),
+        GroupFreeReplyPart::Text("Dua.\nTiga.".to_string()),
+      ]
+    );
   }
 
   #[test]

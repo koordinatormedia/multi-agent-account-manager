@@ -2490,11 +2490,44 @@ impl SessionManager {
       settings: locked.store.settings.clone(),
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
-      group_chats: locked.store.group_chats.clone(),
+      group_chats: {
+        // UI tidak pernah membaca prompt/instruksi/lampiran task, tetapi
+        // prompt relay bisa ratusan KB per pesan. Mengirimnya di setiap
+        // snapshot membuat grup aktif hang (clone+JSON+parse beruntun).
+        let mut groups = locked.store.group_chats.clone();
+        for group in &mut groups {
+          for message in &mut group.messages {
+            if let Some(task) = message.task.as_mut() {
+              task.prompt.clear();
+              task.submitted_prompt = None;
+              task.instruction = None;
+              task.fallback_instruction = None;
+              task.attachment = None;
+            }
+          }
+        }
+        groups
+      },
       history_starts: locked.storage.history_starts(),
       active_group_id: locked.active_group_id.clone(),
       external_agents: locked.store.external_agents.clone(),
-      cue_direct_chats: locked.store.cue_direct_chats.clone(),
+      cue_direct_chats: {
+        let mut chats = locked.store.cue_direct_chats.clone();
+        for chat in &mut chats {
+          for message in chat.messages.iter_mut().chain(
+            chat.archived_topics.iter_mut().flat_map(|t| t.messages.iter_mut()),
+          ) {
+            if let Some(task) = message.task.as_mut() {
+              task.prompt.clear();
+              task.submitted_prompt = None;
+              task.instruction = None;
+              task.fallback_instruction = None;
+              task.attachment = None;
+            }
+          }
+        }
+        chats
+      },
       proxy_pools: locked.store.proxy_pools.clone(),
       account_errors,
       cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),
