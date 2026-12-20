@@ -5455,14 +5455,17 @@ impl SessionManager {
             None,
           )
           .await;
-        mgr.finish_group_free_reply(
+        // Box::pin memutus rekursi tipe future: finish_group_free_reply
+        // men-spawn tugas yang meng-await dirinya sendiri, tanpa box
+        // compiler tidak bisa membuktikan future spawn ini Send.
+        Box::pin(mgr.finish_group_free_reply(
           &app_handle,
           &gid,
           &reply_msg_id,
           &uid,
           started,
           stop_ver,
-        )
+        ))
         .await;
       });
     }
