@@ -4172,10 +4172,19 @@ let drawerTaskDeliverableDraft = "";
 let newTopicConfirmGroupId: string | null = null;
 type ChatScrollState = {
   scrollTop: number;
+  // Jarak dari bawah sebelum patch/render. Inilah penentu "di bawah":
+  // scrollTop mentah tidak cukup karena scrollHeight sesudah patch bisa
+  // lebih kecil dari sebenarnya (content-visibility) lalu membesar lagi.
+  distanceFromBottom: number;
   atBottom: boolean;
+  lastMessageId: string | null;
 };
 const chatScrollStates: Record<string, ChatScrollState> = {};
 const forceChatScrollBottomKeys = new Set<string>();
+// Penanda "Pesan baru ↓" per kunci chat (group:... / direct:...). Disimpan
+// di modul agar bertahan melewati patch in-place maupun render penuh.
+const chatNewMessagePillKeys = new Set<string>();
+const CHAT_AT_BOTTOM_THRESHOLD_PX = 96;
 let imeComposing = false;
 let lastCompositionEndMs = 0;
 let pendingRenderAfterComposition = false;
@@ -7705,6 +7714,39 @@ function renderQuotaDetailPanel(
   `;
 }
 
+function chatDistanceFromBottom(msgEl: HTMLElement): number {
+  return Math.max(0, msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight);
+}
+
+function lastChatMessageId(msgEl: HTMLElement): string | null {
+  const items = msgEl.querySelectorAll<HTMLElement>(".group-msg[data-msg-id]");
+  return items.length ? (items[items.length - 1].dataset.msgId ?? null) : null;
+}
+
+// Catat posisi nyata elemen saat ini (sebelum diganti patch/render).
+// Jangan hanya mengandalkan state lama: state lama hanya diperbarui saat
+// scroll manual, jadi sesudah render penuh ia bisa basi.
+function captureChatScrollState(msgEl: HTMLElement): ChatScrollState {
+  const distanceFromBottom = chatDistanceFromBottom(msgEl);
+  return {
+    scrollTop: msgEl.scrollTop,
+    distanceFromBottom,
+    atBottom: distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX,
+    lastMessageId: lastChatMessageId(msgEl),
+  };
+}
+
+function syncChatNewMessagePill(key: string): void {
+  const pill = document.querySelector<HTMLElement>(
+    `[data-chat-new-message-pill="${CSS.escape(key)}"]`
+  );
+  if (pill) pill.hidden = !chatNewMessagePillKeys.has(key);
+}
+
+function renderChatNewMessagePillHtml(key: string): string {
+  return `<div class="chat-new-message-pill-wrap"><button class="chat-new-message-pill" data-chat-new-message-pill="${escapeHtml(key)}" type="button" ${chatNewMessagePillKeys.has(key) ? "" : "hidden"}>Pesan baru ↓</button></div>`;
+}
+
 function setChatScrollTopProgrammatically(
   msgEl: HTMLElement,
   targetTop: number,
@@ -7716,10 +7758,49 @@ function setChatScrollTopProgrammatically(
   msgEl.dataset.progScrollExpected = String(msgEl.scrollTop);
   if (key && msgEl.clientHeight > 0) {
     chatScrollStates[key] = {
-      scrollTop: atBottom ? msgEl.scrollTop : targetTop,
+      scrollTop: msgEl.scrollTop,
+      distanceFromBottom: chatDistanceFromBottom(msgEl),
       atBottom,
+      lastMessageId: chatScrollStates[key]?.lastMessageId ?? lastChatMessageId(msgEl),
     };
+    if (atBottom && chatNewMessagePillKeys.delete(key)) {
+      syncChatNewMessagePill(key);
+    }
   }
+}
+
+// Scroll ke bawah lalu koreksi beberapa frame: sesudah patch, scrollHeight
+// awal sering lebih kecil dari sebenarnya (content-visibility:auto dengan
+// contain-intrinsic-size), jadi satu koreksi rAF tidak cukup. Berhenti bila
+// scrollHeight stabil dan sudah di bawah, maks ~12 frame, dan batal seketika
+// bila pengguna menginteraksi daftar pesan (wheel/sentuh/pointer).
+function scrollChatToBottomWithCorrection(msgEl: HTMLElement): void {
+  setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
+  if (msgEl.clientHeight <= 0) return;
+  const token = String(Number(msgEl.dataset.chatBottomCorrectionToken ?? "0") + 1);
+  msgEl.dataset.chatBottomCorrectionToken = token;
+  let frames = 0;
+  let lastScrollHeight = msgEl.scrollHeight;
+  let stableFrames = 0;
+  const step = (): void => {
+    if (!msgEl.isConnected || msgEl.dataset.chatBottomCorrectionToken !== token) return;
+    if (msgEl.dataset.userInteracted === "1" || pendingScrollMessageId) return;
+    frames += 1;
+    const heightChanged = msgEl.scrollHeight !== lastScrollHeight;
+    lastScrollHeight = msgEl.scrollHeight;
+    if (chatDistanceFromBottom(msgEl) > 2) {
+      setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
+      stableFrames = 0;
+    } else if (!heightChanged) {
+      stableFrames += 1;
+    } else {
+      stableFrames = 0;
+    }
+    if (frames < 12 && stableFrames < 2) {
+      requestAnimationFrame(step);
+    }
+  };
+  requestAnimationFrame(step);
 }
 
 function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
@@ -7729,9 +7810,18 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
   if (!key) return;
   const saved = chatScrollStates[key];
   const forceBottom = forceChatScrollBottomKeys.has(key);
-  if (forceBottom || !saved || saved.atBottom) {
-    setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
-  } else if (msgEl.dataset.userScrolled !== "1") {
+  const userReadingUp =
+    msgEl.dataset.userInteracted === "1" &&
+    chatDistanceFromBottom(msgEl) > CHAT_AT_BOTTOM_THRESHOLD_PX;
+  if (
+    !userReadingUp &&
+    (forceBottom ||
+      !saved ||
+      saved.atBottom ||
+      saved.distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX)
+  ) {
+    scrollChatToBottomWithCorrection(msgEl);
+  } else if (!userReadingUp && saved && msgEl.dataset.userScrolled !== "1") {
     setChatScrollTopProgrammatically(msgEl, saved.scrollTop, false);
   }
 }
@@ -7762,16 +7852,33 @@ function bindChatMessageScrollTracking(): void {
         return;
       }
       msgEl.dataset.userScrolled = "1";
-      const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
-      chatScrollStates[key] = {
-        scrollTop: msgEl.scrollTop,
-        atBottom,
-      };
-      if (!atBottom) {
+      const captured = captureChatScrollState(msgEl);
+      chatScrollStates[key] = captured;
+      if (!captured.atBottom) {
         forceChatScrollBottomKeys.delete(key);
+      } else if (chatNewMessagePillKeys.delete(key)) {
+        // Pengguna scroll sendiri sampai bawah: penanda hilang.
+        syncChatNewMessagePill(key);
       }
     });
   });
+
+  document
+    .querySelectorAll<HTMLElement>("[data-chat-new-message-pill]")
+    .forEach((pill) => {
+      if (pill.dataset.pillBound === "1") return;
+      pill.dataset.pillBound = "1";
+      pill.addEventListener("click", () => {
+        const key = pill.dataset.chatNewMessagePill;
+        if (!key) return;
+        chatNewMessagePillKeys.delete(key);
+        pill.hidden = true;
+        const msgEl = document.querySelector<HTMLElement>(
+          `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
+        );
+        if (msgEl) scrollChatToBottomWithCorrection(msgEl);
+      });
+    });
 
   document.querySelectorAll<HTMLImageElement>(".group-messages img.group-media-img").forEach((img) => {
     const recordDimAndReconcile = () => {
@@ -7807,14 +7914,10 @@ function saveChatMessageScrollPositions(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
     if (!key || msgEl.clientHeight <= 0) return;
-    if (chatScrollStates[key] && msgEl.dataset.userScrolled !== "1") {
-      return;
-    }
-    const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
-    chatScrollStates[key] = {
-      scrollTop: msgEl.scrollTop,
-      atBottom,
-    };
+    // Selalu perbarui dari posisi nyata elemen sebelum diganti patch/render,
+    // termasuk jarak dari bawah dan id pesan terakhir. Melewatkan langkah
+    // ini (state lama dipertahankan) adalah akar scroll tidak ke bawah.
+    chatScrollStates[key] = captureChatScrollState(msgEl);
   });
 }
 
@@ -7824,32 +7927,50 @@ function restoreChatMessageScrollPositions(): void {
     if (!key) return;
     const saved = chatScrollStates[key];
     const forceBottom = forceChatScrollBottomKeys.has(key);
-    if (forceBottom || !saved || saved.atBottom) {
-      setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
+    const newLastMessageId = lastChatMessageId(msgEl);
+    const searching = key.startsWith("group:")
+      ? groupSearchQuery.trim().length > 0
+      : directSearchQuery.trim().length > 0;
+    const hasNewMessage =
+      !searching &&
+      !pendingScrollMessageId &&
+      saved?.lastMessageId != null &&
+      newLastMessageId !== null &&
+      newLastMessageId !== saved.lastMessageId;
+    const wasAtBottom =
+      forceBottom ||
+      !saved ||
+      saved.atBottom ||
+      saved.distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX;
+    if (wasAtBottom) {
+      chatNewMessagePillKeys.delete(key);
+      scrollChatToBottomWithCorrection(msgEl);
       if (forceBottom && msgEl.clientHeight > 0) {
         forceChatScrollBottomKeys.delete(key);
       }
-      if (msgEl.clientHeight > 0) {
-        requestAnimationFrame(() => {
-          if (
-            msgEl.isConnected &&
-            msgEl.dataset.userScrolled !== "1" &&
-            (chatScrollStates[key]?.atBottom ?? true) &&
-            msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight > 2
-          ) {
-            setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
-          }
-        });
-      }
     } else {
+      // Sedang membaca ke atas: pertahankan posisi persis, jangan digeser
+      // pesan baru. Jarak dari bawah yang tercatat hanya menentukan
+      // wasAtBottom di atas; memulihkan dari jarak itu di sini justru
+      // menggeser bacaan sebesar tinggi pesan baru.
       setChatScrollTopProgrammatically(msgEl, saved.scrollTop, false);
+      if (hasNewMessage) {
+        chatNewMessagePillKeys.add(key);
+      }
     }
+    if (chatScrollStates[key] && msgEl.clientHeight > 0) {
+      chatScrollStates[key].lastMessageId = newLastMessageId;
+    }
+    syncChatNewMessagePill(key);
   });
   if (pendingScrollMessageId) {
     const targetId = pendingScrollMessageId;
     const hitEl = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(targetId)}"]`);
     if (hitEl) {
       pendingScrollMessageId = null;
+      // Batalkan koreksi ke bawah agar tidak melawan scroll ke hasil cari.
+      const container = hitEl.closest<HTMLElement>(".group-messages[data-chat-scroll-key]");
+      if (container) container.dataset.chatBottomCorrectionToken = "";
       hitEl.scrollIntoView({ behavior: "smooth", block: "center" });
       hitEl.classList.add("is-search-hit");
       window.setTimeout(() => {
@@ -8041,12 +8162,26 @@ function flushStreamText(): void {
     // Pesan di utas lain / belum ter-render: jangan render penuh per
     // potongan — snapshot berikutnya yang menampilkannya.
     if (!body) continue;
-    const atBottom = chatScrollStates[key]?.atBottom ?? true;
+    // Keputusan dari posisi nyata sebelum isi membesar (jarak dari bawah),
+    // dengan state sebagai cadangan; di bawah -> tetap di bawah selama
+    // streaming, membaca ke atas -> tidak digeser.
+    const savedScroll = chatScrollStates[key];
+    const atBottom =
+      !(
+        container.dataset.userInteracted === "1" &&
+        chatDistanceFromBottom(container) > CHAT_AT_BOTTOM_THRESHOLD_PX
+      ) &&
+      (forceChatScrollBottomKeys.has(key) ||
+      (savedScroll
+        ? savedScroll.atBottom ||
+          savedScroll.distanceFromBottom <= CHAT_AT_BOTTOM_THRESHOLD_PX ||
+          chatDistanceFromBottom(container) <= CHAT_AT_BOTTOM_THRESHOLD_PX
+        : true));
     body.innerHTML = renderMessageTextWithMentions(
       content,
       group ? computeGroupMemberAliasesForRender(snapshot, group) : []
     );
-    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+    if (atBottom) scrollChatToBottomWithCorrection(container);
   }
 }
 
@@ -10293,6 +10428,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ${generalTranslationHtml}
       ${generalDesktopHtml}
       ${integrationsTabHtml}
+      ${isMobile ? renderImChannelsSettingsCard(modal, state) : ""}
       ${networkDebugHtml}
     `;
 
@@ -15139,6 +15275,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
       <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
+      ${renderChatNewMessagePillHtml(`direct:${cfg.providerId}:${cfg.uuid}`)}
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -17517,7 +17654,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   );
   const desktopImBadgesHtml = desktopGroupImChannels
     .map((ch) => {
-      const lbl = ch.kind === "wechat_ilink" ? t("微信 · 已接入") : t("QQ · 已接入");
+      const lbl = ch.kind === "telegram" ? "Telegram · terhubung" : ch.kind === "wechat_ilink" ? t("微信 · 已接入") : t("QQ · 已接入");
       return `<button class="im-group-badge-btn" data-open-im-settings="1" type="button" title="${escapeHtml(ch.name)}">${escapeHtml(lbl)}</button>`;
     })
     .join("");
@@ -17638,6 +17775,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           : ""
       }
       <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
+      ${renderChatNewMessagePillHtml(`group:${activeGroup.id}`)}
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""} ${(groupComposerOptionsExpanded[activeGroup.id] ?? !isMobile) ? "" : "options-collapsed"}">
         <div id="group-live-status-slot">${renderGroupLiveStatusSlotHtml(state, activeGroup)}</div>
         ${isMobile ? `<div class="group-composer-slimbar">
@@ -17814,6 +17952,8 @@ function render(): void {
     "modal-im-wx-url-input",
     "modal-im-qq-appid-input",
     "modal-im-qq-secret-input",
+    "modal-im-telegram-token-input",
+    "modal-im-telegram-chat-id-input",
     "modal-group-name-input",
     "modal-group-context-input",
     "modal-skill-name-input",
@@ -30696,6 +30836,24 @@ function parseWhitelistInput(raw: string): string[] {
   );
 }
 
+function imChannelKindLabel(kind: ImChannelKind): string {
+  if (kind === "telegram") return "Telegram";
+  return kind === "wechat_ilink" ? t("微信 iLink") : t("QQ 机器人");
+}
+
+// Saluran lama dari backend yang belum mengenal Telegram bisa datang tanpa
+// tiga field ini; lengkapi agar editor dan kiriman simpan selalu utuh.
+function normalizeImChannel(ch: ImChannelConfig): ImChannelConfig {
+  return {
+    ...ch,
+    telegramBotToken: ch.telegramBotToken ?? "",
+    telegramChatId: ch.telegramChatId ?? "",
+    telegramLastUpdateId:
+      typeof ch.telegramLastUpdateId === "number" ? ch.telegramLastUpdateId : 0,
+    allowedSenders: [...ch.allowedSenders],
+  };
+}
+
 function createDraftImChannel(kind: ImChannelKind, state: ManagerSnapshot): ImChannelConfig {
   const firstGroup = state.groupChats[0];
   const firstAcc = state.accounts.find((a) => a.authState === "authenticated") ?? state.accounts[0];
@@ -30707,13 +30865,19 @@ function createDraftImChannel(kind: ImChannelKind, state: ManagerSnapshot): ImCh
     : null;
   return {
     id: "",
-    name: kind === "wechat_ilink" ? t("微信 iLink 助手") : t("QQ 机器人"),
+    name:
+      kind === "telegram"
+        ? "Telegram"
+        : kind === "wechat_ilink"
+          ? t("微信 iLink 助手")
+          : t("QQ 机器人"),
     kind,
     enabled: false,
     targetKind: firstGroup ? "group" : "direct",
     targetGroupId: firstGroup?.id ?? null,
     targetAccount: fallbackAcc,
-    replyMode: "summary",
+    // Telegram mencerminkan semua anggota berlabel, bukan ringkasan.
+    replyMode: kind === "telegram" ? "all" : "summary",
     allowAllSenders: false,
     allowedSenders: [],
     wechatBaseUrl: "https://ilinkai.weixin.qq.com",
@@ -30724,6 +30888,9 @@ function createDraftImChannel(kind: ImChannelKind, state: ManagerSnapshot): ImCh
     qqAppId: "",
     qqClientSecret: "",
     qqSandbox: false,
+    telegramBotToken: "",
+    telegramChatId: "",
+    telegramLastUpdateId: 0,
   };
 }
 
@@ -30762,7 +30929,7 @@ function renderImChannelsSettingsCard(
             const st = statusMap.get(ch.id);
             const pillCls = st?.connected ? "ok" : st?.lastError ? "err" : "";
             const pillTxt = st?.stateLabel || (ch.enabled ? t("正在运行") : t("已停用"));
-            const kindLbl = ch.kind === "wechat_ilink" ? t("微信 iLink") : t("QQ 机器人");
+            const kindLbl = imChannelKindLabel(ch.kind);
             let targetDesc = t("绑定：未选择目标");
             if (ch.targetKind === "group" && ch.targetGroupId) {
               const g = state.groupChats.find((x) => x.id === ch.targetGroupId);
@@ -30812,15 +30979,18 @@ function renderImChannelsSettingsCard(
           })
           .join("")}
       </div>`
-    : `<div class="modal-hint">${tHtml("暂未配置外部消息通道。接入后可在微信或 QQ 里直接给叠号群聊或单聊账号发指令并接收回复。")}</div>`;
+    : `<div class="modal-hint">Belum ada saluran pesan luar yang diatur. Setelah terhubung, kamu bisa mengirim perintah dan menerima balasan lewat Telegram, WeChat, atau QQ ke grup atau akun chat langsung di aplikasi ini.</div>`;
 
   const ed = m.imEditing;
   const editorHtml = ed
     ? (() => {
         const isWx = ed.kind === "wechat_ilink";
+        const isTelegram = ed.kind === "telegram";
         const edTitle = ed.id
           ? t("编辑通道：{0}", ed.name)
-          : t("新建通道：{0}", isWx ? t("微信 iLink") : t("QQ 机器人"));
+          : isTelegram
+            ? "Saluran baru: Telegram"
+            : t("新建通道：{0}", imChannelKindLabel(ed.kind));
         const targetSelectHtml =
           ed.targetKind === "group"
             ? `<select id="modal-im-target-select" class="modal-input" ${saving ? "disabled" : ""}>
@@ -30899,6 +31069,23 @@ function renderImChannelsSettingsCard(
           </label>
         `;
 
+        const telegramHtml = `
+          <div class="bridge-grid">
+            <div>
+              <label class="bridge-sub-label" for="modal-im-telegram-token-input">Token bot Telegram</label>
+              <input id="modal-im-telegram-token-input" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Token dari @BotFather" value="${escapeHtml(ed.telegramBotToken ?? "")}" ${saving ? "disabled" : ""} />
+            </div>
+            <div>
+              <label class="bridge-sub-label" for="modal-im-telegram-chat-id-input">Chat ID (boleh kosong)</label>
+              <input id="modal-im-telegram-chat-id-input" class="modal-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Kosongkan untuk deteksi otomatis" value="${escapeHtml(ed.telegramChatId ?? "")}" ${saving ? "disabled" : ""} />
+            </div>
+          </div>
+          <div class="modal-hint">Cara membuat bot: buka @BotFather di Telegram, kirim /newbot, ikuti langkahnya, lalu tempel token bot yang diberikan ke kolom Token bot di atas.</div>
+          <div class="modal-hint">Chat ID boleh dikosongkan: setelah saluran disimpan dan diaktifkan, kirim pesan apa pun ke bot dari Telegram agar Chat ID terdeteksi otomatis.</div>
+          <div class="modal-hint">Untuk grup Telegram: tambahkan bot ke grup, lalu matikan privacy mode di @BotFather (/setprivacy lalu pilih Disable) agar bot bisa membaca pesan grup. Tanpa itu bot hanya menerima pesan yang menyebut namanya.</div>
+          <div class="modal-hint">Whitelist di bawah diisi ID pengguna Telegram (angka). Bila pesan pertama dari pengguna yang belum diizinkan masuk, bot akan membalas berisi ID pengguna tersebut; salin ID itu ke whitelist lalu simpan.</div>
+        `;
+
         return `
           <div class="im-channel-editor">
             <div class="setting-field-head">
@@ -30935,13 +31122,13 @@ function renderImChannelsSettingsCard(
               <span class="setting-label">${tHtml("启用该外部消息通道")}</span>
               <input id="modal-im-enabled-checkbox" class="setting-checkbox" type="checkbox" ${ed.enabled ? "checked" : ""} ${saving ? "disabled" : ""} />
             </label>
-            ${isWx ? wxHtml : qqHtml}
+            ${isTelegram ? telegramHtml : isWx ? wxHtml : qqHtml}
             <label class="setting-row" for="modal-im-allow-all-checkbox">
               <span class="setting-label">${tHtml("放行所有发送者（关闭则仅限白名单，建议仅测试开启）")}</span>
               <input id="modal-im-allow-all-checkbox" class="setting-checkbox" type="checkbox" ${ed.allowAllSenders ? "checked" : ""} ${saving ? "disabled" : ""} />
             </label>
             <div>
-              <label class="bridge-sub-label" for="modal-im-whitelist-input">${tHtml("发送者白名单（每行一个或逗号分隔 openid / wxid）")}</label>
+              <label class="bridge-sub-label" for="modal-im-whitelist-input">${isTelegram ? "Whitelist ID pengguna Telegram (satu per baris atau pisahkan dengan koma)" : tHtml("发送者白名单（每行一个或逗号分隔 openid / wxid）")}</label>
               <textarea id="modal-im-whitelist-input" class="modal-input" rows="2" ${saving ? "disabled" : ""}>${escapeHtml(ed.allowedSenders.join("\n"))}</textarea>
             </div>
             <div class="bridge-actions-row">
@@ -30955,8 +31142,9 @@ function renderImChannelsSettingsCard(
   return `
     <div class="setting-field bridge-settings-card">
       <div class="setting-field-head">
-        <span class="modal-desc">${tHtml("外部消息通道（微信 iLink / QQ 机器人）")}</span>
+        <span class="modal-desc">Saluran pesan luar (Telegram / WeChat iLink / QQ)</span>
         <div class="bridge-actions-row">
+          <button id="modal-im-add-telegram-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>+ Telegram</button>
           <button id="modal-im-add-wx-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 添加微信 iLink")}</button>
           <button id="modal-im-add-qq-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 添加 QQ 机器人")}</button>
         </div>
@@ -31027,6 +31215,9 @@ function bindImChannelEvents(): void {
     render();
   };
 
+  document.querySelector("#modal-im-add-telegram-btn")?.addEventListener("click", () => {
+    openEditorForKind("telegram");
+  });
   document.querySelector("#modal-im-add-wx-btn")?.addEventListener("click", () => {
     openEditorForKind("wechat_ilink");
   });
@@ -31040,7 +31231,7 @@ function bindImChannelEvents(): void {
       const found = (snapshot.settings.imChannels ?? []).find((c) => c.id === btn.dataset.imEditId);
       if (!found) return;
       imQrPollSeq += 1;
-      modal.imEditing = { ...found, allowedSenders: [...found.allowedSenders] };
+      modal.imEditing = normalizeImChannel(found);
       modal.imWechatQr = null;
       modal.imWechatQrStatus = null;
       modal.imWechatQrPolling = false;
@@ -31054,7 +31245,7 @@ function bindImChannelEvents(): void {
       if (modal.kind !== "settings" || !snapshot || modal.imSaving) return;
       const found = (snapshot.settings.imChannels ?? []).find((c) => c.id === btn.dataset.imToggleId);
       if (!found) return;
-      const next = { ...found, enabled: !found.enabled, allowedSenders: [...found.allowedSenders] };
+      const next = { ...normalizeImChannel(found), enabled: !found.enabled };
       void saveImChannelFromSettings(modal, next, t("已保存通道「{0}」", next.name), false);
     });
   });
@@ -31066,7 +31257,7 @@ function bindImChannelEvents(): void {
       const sid = btn.dataset.imAllowSender ?? "";
       if (!found || !sid) return;
       const nextList = Array.from(new Set([...found.allowedSenders, sid]));
-      const next = { ...found, allowedSenders: nextList };
+      const next = { ...normalizeImChannel(found), allowedSenders: nextList };
       void saveImChannelFromSettings(modal, next, t("已将 {0} 加入白名单并保存", sid), false);
     });
   });
@@ -31190,6 +31381,16 @@ function bindImChannelEvents(): void {
       modal.imEditing.qqSandbox = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-im-telegram-token-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings" && modal.imEditing) {
+      modal.imEditing.telegramBotToken = (ev.currentTarget as HTMLInputElement).value;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-im-telegram-chat-id-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings" && modal.imEditing) {
+      modal.imEditing.telegramChatId = (ev.currentTarget as HTMLInputElement).value;
+    }
+  });
 
   document.querySelector("#modal-im-wx-qr-btn")?.addEventListener("click", async () => {
     const cur = modal;
@@ -31263,7 +31464,29 @@ function bindImChannelEvents(): void {
     if (wlEl) {
       modal.imEditing.allowedSenders = parseWhitelistInput(wlEl.value);
     }
+    const telegramTokenEl = document.querySelector<HTMLInputElement>(
+      "#modal-im-telegram-token-input"
+    );
+    if (telegramTokenEl) {
+      modal.imEditing.telegramBotToken = telegramTokenEl.value.trim();
+    }
+    const telegramChatIdEl = document.querySelector<HTMLInputElement>(
+      "#modal-im-telegram-chat-id-input"
+    );
+    if (telegramChatIdEl) {
+      modal.imEditing.telegramChatId = telegramChatIdEl.value.trim();
+    }
+    modal.imEditing.telegramBotToken = (modal.imEditing.telegramBotToken ?? "").trim();
+    modal.imEditing.telegramChatId = (modal.imEditing.telegramChatId ?? "").trim();
+    if (typeof modal.imEditing.telegramLastUpdateId !== "number") {
+      modal.imEditing.telegramLastUpdateId = 0;
+    }
     const ed = { ...modal.imEditing, allowedSenders: [...modal.imEditing.allowedSenders] };
+    if (ed.enabled && ed.kind === "telegram" && !ed.telegramBotToken.trim()) {
+      modal.error = "Isi token bot Telegram dari @BotFather dulu sebelum mengaktifkan saluran ini.";
+      render();
+      return;
+    }
     if (ed.enabled && ed.kind === "wechat_ilink" && !ed.wechatBotToken.trim()) {
       modal.error = t("请先扫描微信二维码完成绑定");
       render();

@@ -66,7 +66,7 @@ export interface BrowserBridgeUpdateResponse {
   status: BrowserBridgeStatus;
 }
 
-export type ImChannelKind = "wechat_ilink" | "qq_bot";
+export type ImChannelKind = "wechat_ilink" | "qq_bot" | "telegram";
 export type ImChannelTargetKind = "group" | "direct";
 export type ImChannelReplyMode = "summary" | "all";
 
@@ -89,6 +89,9 @@ export interface ImChannelConfig {
   qqAppId: string;
   qqClientSecret: string;
   qqSandbox: boolean;
+  telegramBotToken: string;
+  telegramChatId: string;
+  telegramLastUpdateId: number;
 }
 
 export interface ImChannelRuntimeStatus {

@@ -1114,7 +1114,6 @@ pub struct SessionManager {
   browser_bridge: Arc<crate::browser_bridge::BrowserBridgeRuntime>,
   #[cfg(desktop)]
   local_mcp: Arc<crate::mcp_bridge::LocalMcpServerRuntime>,
-  #[cfg(desktop)]
   #[cfg_attr(not(has_local_extensions), allow(dead_code))]
   pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
@@ -1215,7 +1214,6 @@ impl SessionManager {
     #[cfg(desktop)]
     let local_mcp =
       crate::mcp_bridge::LocalMcpServerRuntime::new(loaded.store.settings.local_mcp.clone());
-    #[cfg(desktop)]
     let im_channels = crate::im_channel::ImChannelRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
 
@@ -1267,7 +1265,6 @@ impl SessionManager {
       browser_bridge,
       #[cfg(desktop)]
       local_mcp,
-      #[cfg(desktop)]
       im_channels,
       self_hosted_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
@@ -3024,17 +3021,6 @@ impl SessionManager {
             .await;
         }
       }
-      {
-        let im_cfgs = {
-          let locked = self.inner.lock().await;
-          locked.store.settings.im_channels.clone()
-        };
-        if im_cfgs.iter().any(|c| c.enabled) {
-          self
-            .im_channels
-            .sync_channels(Arc::clone(self), app.clone(), im_cfgs);
-        }
-      }
       self.start_webview_reply_notify_watcher(app.clone());
     }
 
@@ -3073,6 +3059,19 @@ impl SessionManager {
         Ok(())
       });
       let _ = crate::platform::mobile::subscribe_events(app, channel).await;
+    }
+
+    // Kanal IM (termasuk Telegram) jalan di desktop dan mobile.
+    {
+      let im_cfgs = {
+        let locked = self.inner.lock().await;
+        locked.store.settings.im_channels.clone()
+      };
+      if im_cfgs.iter().any(|c| c.enabled) {
+        self
+          .im_channels
+          .sync_channels(Arc::clone(self), app.clone(), im_cfgs);
+      }
     }
 
     self.start_webview_auto_approve_watcher(app.clone());

@@ -2096,10 +2096,36 @@ impl SessionManager {
     topic_id: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     crate::observability::record_feature("chat.group.send");
-    self
+    // Bahan cermin ke kanal IM (Telegram) disiapkan sebelum isi pesan
+    // berpindah ke inner; pengiriman cermin di-spawn sesudah kirim sukses
+    // agar kegagalan Telegram tidak memblokir/menggagalkan kirim grup.
+    let mirror_text = {
+      let mut text = if content.trim().is_empty() {
+        "[Saya]".to_string()
+      } else {
+        format!("[Saya]\n{}", content.trim())
+      };
+      if let Some(atts) = attachments.as_ref() {
+        for att in atts {
+          text.push_str(&format!("\n[lampiran: {}]", att.name));
+        }
+      }
+      text
+    };
+    let mirror_group_id = group_id.clone();
+    let result = self
       .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, template_id, None, message_kind, topic_id)
       .await
-      .map(|(snap, _)| snap)
+      .map(|(snap, _)| snap);
+    if result.is_ok() {
+      let mgr = Arc::clone(self);
+      tauri::async_runtime::spawn(async move {
+        mgr
+          .mirror_group_text_to_im(&mirror_group_id, &mirror_text)
+          .await;
+      });
+    }
+    result
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -3657,7 +3683,7 @@ impl SessionManager {
     pending_approval: Option<Option<DirectApprovalRequest>>,
     persist: bool,
   ) -> bool {
-    let (snap_opt, notify_info) = {
+    let (snap_opt, notify_info, mirror_opt) = {
       let mut locked = self.inner.lock().await;
       let Some(group_index) = locked.store.group_chats.iter().position(|group| group.id == group_id) else {
         return false;
@@ -3668,6 +3694,48 @@ impl SessionManager {
         return false;
       };
       let message = &group.messages[message_index];
+      // Bahan cermin IM ditangkap sebelum borrow mutabel di bawah. Hanya
+      // transisi ke Done untuk pesan anggota berisi yang dicerminkan, dan
+      // putaran yang berasal dari IM dilewati: balasannya sudah dikirim
+      // balik lewat sink dispatch, mencerminkan lagi akan dobel. Penanda
+      // asal IM: pesan user pendahulu terdekat bukan "Saya".
+      let mirror_opt = if message.status != GroupReplyStatus::Done
+        && status == GroupReplyStatus::Done
+        && message.role == "assistant"
+        && locked.store.settings.im_channels.iter().any(|cfg| {
+          cfg.enabled
+            && cfg.target_kind == crate::storage::ImChannelTargetKind::Group
+            && cfg.target_group_id.as_deref() == Some(group_id)
+        })
+      {
+        let from_im = group.messages[..message_index]
+          .iter()
+          .rev()
+          .find(|msg| msg.role == "user")
+          .is_some_and(|msg| msg.sender_name != "Saya");
+        let final_content = content_opt.as_deref().unwrap_or(&message.content);
+        if from_im || (final_content.trim().is_empty() && message.media.is_empty()) {
+          None
+        } else {
+          let mut text = if final_content.trim().is_empty() {
+            format!("[{}]", message.sender_name)
+          } else {
+            format!("[{}]\n{}", message.sender_name, final_content.trim())
+          };
+          for media in &message.media {
+            let name = media
+              .name
+              .as_deref()
+              .map(str::trim)
+              .filter(|n| !n.is_empty())
+              .unwrap_or(&media.kind);
+            text.push_str(&format!("\n[lampiran: {name}]"));
+          }
+          Some((text, locked.store.settings.im_channels.clone()))
+        }
+      } else {
+        None
+      };
       let has_dispatch = status == GroupReplyStatus::Done && message.task.as_ref().is_some_and(|task| {
         matches!(task.kind, GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary)
           && message.hop_depth < task.commander_round_limit.unwrap_or(group.max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS))
@@ -3785,10 +3853,21 @@ impl SessionManager {
           );
         }
       }
-      (Some(Self::snapshot_from_locked(&locked)), notify_info)
+      (Some(Self::snapshot_from_locked(&locked)), notify_info, mirror_opt)
     };
 
     if let Some(snap) = snap_opt {
+      // Cermin IM di-spawn di luar lock; receiver di sini &self (bukan Arc),
+      // jadi yang di-clone runtime kanal + konfigurasi yang sudah ditangkap.
+      if let Some((mirror_text, mirror_configs)) = mirror_opt {
+        let runtime = Arc::clone(&self.im_channels);
+        let mirror_group_id = group_id.to_string();
+        tauri::async_runtime::spawn(async move {
+          runtime
+            .push_to_bound_group_channels(&mirror_configs, &mirror_group_id, &mirror_text)
+            .await;
+        });
+      }
       self.emit_snapshot(app, &snap);
       if let Some((title, body)) = notify_info {
         self

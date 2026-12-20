@@ -334,6 +334,7 @@ fn default_wechat_ilink_base_url() -> String {
 pub enum ImChannelKind {
   WechatIlink,
   QqBot,
+  Telegram,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -388,6 +389,12 @@ pub struct ImChannelConfig {
   pub qq_client_secret: String,
   #[serde(default)]
   pub qq_sandbox: bool,
+  #[serde(default)]
+  pub telegram_bot_token: String,
+  #[serde(default)]
+  pub telegram_chat_id: String,
+  #[serde(default)]
+  pub telegram_last_update_id: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
