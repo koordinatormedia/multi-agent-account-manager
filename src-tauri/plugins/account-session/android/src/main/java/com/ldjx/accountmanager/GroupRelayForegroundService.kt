@@ -30,22 +30,42 @@ class GroupRelayForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        ensureChannel(this)
-        val notification = buildNotification(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        try {
+            ensureChannel(this)
+            val notification = buildNotification(this)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (t: Throwable) {
+            // startForeground bisa ditolak sistem (mis. batas foreground
+            // service Android 14/15, izin, atau tipe tidak cocok).
+            // Kegagalan ini tidak boleh menjatuhkan seluruh aplikasi:
+            // catat ke diagnostics.log lalu berhenti sendiri. Rust akan
+            // mencoba lagi dari snapshot berikutnya bila masih perlu.
+            CrashDiagnostics.logEvent(
+                this,
+                "ERROR",
+                "group-relay-service",
+                "startForeground gagal, service berhenti: " +
+                    CrashDiagnostics.summarize(t),
             )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Throwable) {
+            }
+            stopSelf(startId)
         }
         // Jangan hidup lagi sendiri bila sistem membunuh proses;
         // Rust yang memutuskan start/stop dari snapshot berikutnya.
