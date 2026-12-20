@@ -62,6 +62,7 @@
     "allow-send-cue-direct-message",
     "allow-clear-cue-direct-chat",
     "allow-set-account-lightweight-chat",
+    "allow-set-account-preferences",
     "allow-prewarm-account",
     "allow-batch-set-lightweight-chat",
     "allow-send-direct-message",
