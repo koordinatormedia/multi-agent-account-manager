@@ -174,6 +174,13 @@ let storageBusy = false;
 let driveStatus: { mode: string; connected: boolean; email: string; hasClientId: boolean; uploadedCount: number } | null = null;
 let driveBusy = false;
 let driveMessage = "";
+// Draft input Drive dipertahankan di memori: render penuh (snapshot
+// backend, driveBusy) membangun ulang DOM, jadi tanpa draft nilai yang
+// baru ditempel pengguna hilang dan tombol Hubungkan membaca string
+// kosong. Secret hanya di memori, dibersihkan sesudah terhubung.
+let driveClientIdDraft = "";
+let driveClientSecretDraft = "";
+let driveBackupPassDraft = "";
 async function refreshDriveStatus(): Promise<void> {
   try { driveStatus = await invoke<typeof driveStatus>("drive_status"); } catch { driveStatus = null; }
 }
@@ -10156,12 +10163,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
         <label class="setting-row"><span class="setting-label">Hapus media lokal sesudah unggah<small class="rp-setting-sub">Hanya berlaku mode Google Drive; media bisa diunduh kembali.</small></span><input id="rp-drive-delete-local" class="setting-checkbox" type="checkbox" checked /></label>
         <div class="proxy-input-row">
-          <input id="rp-drive-backup-pass" class="modal-input" type="password" autocomplete="off" placeholder="Kata sandi backup .maam" ${driveBusy?"disabled":""} />
+          <input id="rp-drive-backup-pass" class="modal-input" type="password" autocomplete="off" placeholder="Kata sandi backup .maam" value="${escapeHtml(driveBackupPassDraft)}" ${driveBusy?"disabled":""} />
           <button id="rp-drive-backup-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Backup ke Drive</button>
         </div>` : `
         <div class="modal-hint">Cara menghubungkan: buat OAuth Client ID sendiri (tipe Desktop app) di Google Cloud Console, aktifkan Google Drive API, lalu tempel di bawah. Aplikasi ini tidak membawa Client ID bawaan. Login membuka browser sistem; di HP jangan tutup aplikasi selama login.</div>
-        <input id="rp-drive-client-id" class="modal-input" autocomplete="off" spellcheck="false" placeholder="OAuth Client ID Google" ${driveBusy?"disabled":""} />
-        <input id="rp-drive-client-secret" class="modal-input" type="password" autocomplete="off" placeholder="OAuth Client Secret" ${driveBusy?"disabled":""} />
+        <input id="rp-drive-client-id" class="modal-input" autocomplete="off" spellcheck="false" placeholder="OAuth Client ID Google" value="${escapeHtml(driveClientIdDraft)}" ${driveBusy?"disabled":""} />
+        <input id="rp-drive-client-secret" class="modal-input" type="password" autocomplete="off" placeholder="OAuth Client Secret" value="${escapeHtml(driveClientSecretDraft)}" ${driveBusy?"disabled":""} />
         <div class="preset-chips"><button id="rp-drive-connect-btn" class="btn mini-test-btn primary" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Menunggu login Google…":"Hubungkan Google Drive"}</button></div>`}
         ${driveMessage?`<div class="modal-hint" role="status">${escapeHtml(driveMessage)}</div>`:""}
       </div>`;
@@ -17755,6 +17762,9 @@ function render(): void {
     "sync-file-export-pass",
     "sync-file-import-json",
     "sync-file-import-pass",
+    "rp-drive-client-id",
+    "rp-drive-client-secret",
+    "rp-drive-backup-pass",
     ...collectExtensionPreservedInputIds(),
   ]);
   const accountInputSelection =
@@ -21767,28 +21777,47 @@ ${curDraft}` : raw;
   };
   document.querySelector("#rp-media-local-btn")?.addEventListener("click", () => void driveRun(async () => { await invoke("drive_set_mode", { mode: "local" }); return "Penyimpanan media: Lokal."; }));
   document.querySelector("#rp-media-drive-btn")?.addEventListener("click", () => void driveRun(async () => { await invoke("drive_set_mode", { mode: "drive" }); return "Penyimpanan media: Google Drive. Unggah media supaya tersimpan di Drive."; }));
-  document.querySelector("#rp-drive-connect-btn")?.addEventListener("click", () => void driveRun(async () => {
-    const clientId = document.querySelector<HTMLInputElement>("#rp-drive-client-id")?.value ?? "";
-    const clientSecret = document.querySelector<HTMLInputElement>("#rp-drive-client-secret")?.value ?? "";
-    await invoke("drive_connect", { clientId, clientSecret });
-    return "Google Drive terhubung. Pilih mode Google Drive di atas.";
-  }));
+  document.querySelector<HTMLInputElement>("#rp-drive-client-id")?.addEventListener("input", (e) => { driveClientIdDraft = (e.target as HTMLInputElement).value; });
+  document.querySelector<HTMLInputElement>("#rp-drive-client-secret")?.addEventListener("input", (e) => { driveClientSecretDraft = (e.target as HTMLInputElement).value; });
+  document.querySelector<HTMLInputElement>("#rp-drive-backup-pass")?.addEventListener("input", (e) => { driveBackupPassDraft = (e.target as HTMLInputElement).value; });
+  document.querySelector("#rp-drive-connect-btn")?.addEventListener("click", () => {
+    // Tangkap nilai SEBELUM driveRun: driveRun menyalakan driveBusy dan
+    // me-render ulang, yang membangun ulang input dari draft. Membaca
+    // DOM sesudahnya (perilaku lama) selalu menghasilkan string kosong
+    // sehingga Hubungkan terasa tidak merespon.
+    const clientId = document.querySelector<HTMLInputElement>("#rp-drive-client-id")?.value ?? driveClientIdDraft;
+    const clientSecret = document.querySelector<HTMLInputElement>("#rp-drive-client-secret")?.value ?? driveClientSecretDraft;
+    driveClientIdDraft = clientId;
+    driveClientSecretDraft = clientSecret;
+    void driveRun(async () => {
+      await invoke("drive_connect", { clientId, clientSecret });
+      driveClientIdDraft = "";
+      driveClientSecretDraft = "";
+      return "Google Drive terhubung. Pilih mode Google Drive di atas.";
+    });
+  });
   document.querySelector("#rp-drive-disconnect-btn")?.addEventListener("click", () => void driveRun(async () => { await invoke("drive_disconnect"); return "Akun Google Drive diputus; penyimpanan kembali Lokal. File di Drive tidak dihapus."; }));
-  document.querySelector("#rp-drive-upload-btn")?.addEventListener("click", () => void driveRun(async () => {
+  document.querySelector("#rp-drive-upload-btn")?.addEventListener("click", () => {
     const deleteLocal = document.querySelector<HTMLInputElement>("#rp-drive-delete-local")?.checked ?? false;
+    void driveRun(async () => {
     const res = await invoke<{ uploaded: number; skipped: number; freedBytes: number }>("drive_upload_media", { deleteLocal });
     storageReport = await invoke<typeof storageReport>("storage_report").catch(() => storageReport);
-    return `Selesai: ${res.uploaded} media diunggah, ${res.skipped} sudah ada${res.freedBytes ? `, ${formatStorageBytes(res.freedBytes)} lokal dibebaskan` : ""}.`;
-  }));
+      return `Selesai: ${res.uploaded} media diunggah, ${res.skipped} sudah ada${res.freedBytes ? `, ${formatStorageBytes(res.freedBytes)} lokal dibebaskan` : ""}.`;
+    });
+  });
   document.querySelector("#rp-drive-download-btn")?.addEventListener("click", () => void driveRun(async () => {
     const res = await invoke<{ downloaded: number }>("drive_download_media");
     return `Selesai: ${res.downloaded} media diunduh kembali ke perangkat.`;
   }));
-  document.querySelector("#rp-drive-backup-btn")?.addEventListener("click", () => void driveRun(async () => {
-    const passphrase = document.querySelector<HTMLInputElement>("#rp-drive-backup-pass")?.value ?? "";
-    const res = await invoke<{ name: string }>("drive_upload_backup", { passphrase });
-    return `Backup terenkripsi tersimpan di Drive: ${res.name}. Tanpa kata sandi backup tidak bisa dibuka.`;
-  }));
+  document.querySelector("#rp-drive-backup-btn")?.addEventListener("click", () => {
+    const passphrase = document.querySelector<HTMLInputElement>("#rp-drive-backup-pass")?.value ?? driveBackupPassDraft;
+    driveBackupPassDraft = passphrase;
+    void driveRun(async () => {
+      const res = await invoke<{ name: string }>("drive_upload_backup", { passphrase });
+      driveBackupPassDraft = "";
+      return `Backup terenkripsi tersimpan di Drive: ${res.name}. Tanpa kata sandi backup tidak bisa dibuka.`;
+    });
+  });
 
   const settingsImportFile = document.querySelector<HTMLInputElement>("#rp-settings-import-file");
   document.querySelector("#rp-settings-import-btn")?.addEventListener("click", () => {
