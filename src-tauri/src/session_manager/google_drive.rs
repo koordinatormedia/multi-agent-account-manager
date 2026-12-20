@@ -131,10 +131,19 @@ impl SessionManager {
     use base64::Engine as _;
     use rand::RngCore;
     use sha2::Digest;
-    let client_id = client_id.trim().to_string();
-    let client_secret = client_secret.trim().to_string();
+    // Tempel dari Console bisa membawa spasi/baris baru tersembunyi di
+    // tengah nilai; trim ujung saja tidak cukup dan Google menolaknya
+    // sebagai invalid_client. Buang semua whitespace dari kedua nilai.
+    let client_id: String = client_id.chars().filter(|c| !c.is_whitespace()).collect();
+    let client_secret: String = client_secret.chars().filter(|c| !c.is_whitespace()).collect();
     if client_id.is_empty() {
       return Err("Isi OAuth Client ID dari Google Cloud Console dulu.".to_string());
+    }
+    if !client_id.ends_with(".apps.googleusercontent.com") {
+      let shown: String = client_id.chars().take(12).collect();
+      return Err(format!(
+        "Client ID tidak berformat Google (terbaca diawali \"{shown}…\", harus berakhiran .apps.googleusercontent.com). Salin ulang dari Google Cloud Console > Google Auth Platform > Clients, atau impor file client_secret.json."
+      ));
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
       .await

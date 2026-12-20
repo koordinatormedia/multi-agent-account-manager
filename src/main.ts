@@ -10270,8 +10270,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <button id="rp-drive-backup-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Backup ke Drive</button>
         </div>` : `
         <div class="modal-hint">Cara menghubungkan: buat OAuth Client ID sendiri (tipe Desktop app) di Google Cloud Console, aktifkan Google Drive API, lalu tempel di bawah. Aplikasi ini tidak membawa Client ID bawaan. Login membuka browser sistem; di HP jangan tutup aplikasi selama login.</div>
-        <input id="rp-drive-client-id" class="modal-input" autocomplete="off" spellcheck="false" placeholder="OAuth Client ID Google" value="${escapeHtml(driveClientIdDraft)}" ${driveBusy?"disabled":""} />
-        <input id="rp-drive-client-secret" class="modal-input" type="password" autocomplete="off" placeholder="OAuth Client Secret" value="${escapeHtml(driveClientSecretDraft)}" ${driveBusy?"disabled":""} />
+        <input id="rp-drive-client-id" class="modal-input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="OAuth Client ID Google" value="${escapeHtml(driveClientIdDraft)}" ${driveBusy?"disabled":""} />
+        <input id="rp-drive-client-secret" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="OAuth Client Secret" value="${escapeHtml(driveClientSecretDraft)}" ${driveBusy?"disabled":""} />
+        <div class="preset-chips"><button id="rp-drive-import-json-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Impor file client_secret.json</button><input id="rp-drive-import-json-file" type="file" accept="application/json,.json" hidden /></div>
+        <div class="modal-hint">Cara paling aman: unduh JSON client dari Google Cloud Console (Clients > Remuse-pro > Download JSON), lalu impor di sini. Client ID dan Secret terisi otomatis persis dari Google, tanpa tempel manual.</div>
         <div class="preset-chips"><button id="rp-drive-connect-btn" class="btn mini-test-btn primary" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Menunggu login Google…":"Hubungkan Google Drive"}</button></div>`}
         ${driveMessage?`<div class="modal-hint" role="status">${escapeHtml(driveMessage)}</div>`:""}
       </div>`;
@@ -21930,6 +21932,31 @@ ${curDraft}` : raw;
   document.querySelector<HTMLInputElement>("#rp-drive-client-id")?.addEventListener("input", (e) => { driveClientIdDraft = (e.target as HTMLInputElement).value; });
   document.querySelector<HTMLInputElement>("#rp-drive-client-secret")?.addEventListener("input", (e) => { driveClientSecretDraft = (e.target as HTMLInputElement).value; });
   document.querySelector<HTMLInputElement>("#rp-drive-backup-pass")?.addEventListener("input", (e) => { driveBackupPassDraft = (e.target as HTMLInputElement).value; });
+  document.querySelector("#rp-drive-import-json-btn")?.addEventListener("click", () => {
+    document.querySelector<HTMLInputElement>("#rp-drive-import-json-file")?.click();
+  });
+  document.querySelector<HTMLInputElement>("#rp-drive-import-json-file")?.addEventListener("change", (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    void file.text().then((text) => {
+      try {
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        const node = (parsed.installed ?? parsed.web ?? parsed) as Record<string, unknown>;
+        const cid = String(node.client_id ?? "").replace(/\s+/g, "");
+        const secret = String(node.client_secret ?? "").replace(/\s+/g, "");
+        if (!cid.endsWith(".apps.googleusercontent.com")) {
+          driveMessage = "File JSON itu tidak memuat Client ID Google yang sah. Unduh ulang dari Google Cloud Console > Clients > Remuse-pro > Download JSON.";
+        } else {
+          driveClientIdDraft = cid;
+          driveClientSecretDraft = secret;
+          driveMessage = "Client ID dan Secret terisi dari file JSON. Sekarang tekan Hubungkan Google Drive.";
+        }
+      } catch {
+        driveMessage = "File itu bukan JSON client Google yang bisa dibaca.";
+      }
+      rerenderPreservingScroll();
+    });
+  });
   document.querySelector("#rp-drive-connect-btn")?.addEventListener("click", () => {
     // Tangkap nilai SEBELUM driveRun: driveRun menyalakan driveBusy dan
     // me-render ulang, yang membangun ulang input dari draft. Membaca
