@@ -67,7 +67,7 @@ async fn measure_muse_ping() -> Result<Vec<f64>, String> {
   let client = reqwest::Client::builder()
     .timeout(std::time::Duration::from_secs(8))
     .build()
-    .map_err(|e| e.to_string())?;
+    .map_err(|e: reqwest::Error| e.to_string())?;
   let mut samples = Vec::new();
   let mut last_error = String::new();
   for _ in 0..3 {
