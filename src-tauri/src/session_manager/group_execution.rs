@@ -1,4 +1,5 @@
 use super::*;
+use super::media_cache::TurnAttachments;
 
 impl SessionManager {
   #[allow(clippy::too_many_arguments)]
