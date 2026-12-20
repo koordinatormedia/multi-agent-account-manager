@@ -752,20 +752,30 @@ fn read_attachment_bytes(att: &DirectUploadAttachment) -> Result<Vec<u8>, String
       .unwrap_or(att.data_base64.trim());
     let bytes = base64::engine::general_purpose::STANDARD
       .decode(raw_b64)
-      .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?;
+      .map_err(|e| format!("Lampiran「{}」gagal didekode: {e}", att.name))?;
     if bytes.len() > GEMINI_MAX_UPLOAD_BYTES {
-      return Err(format!("附件「{}」超过 25MB 上传限制", att.name));
+      return Err(format!(
+        "Lampiran「{}」melebihi batas unggah Gemini 25MB, berkas tidak terkirim",
+        att.name
+      ));
     }
     return Ok(bytes);
   }
   if let Some(ref lp) = att.local_path {
-    let bytes = std::fs::read(lp).map_err(|e| format!("读取附件「{}」失败: {e}", att.name))?;
+    let bytes = std::fs::read(lp)
+      .map_err(|e| format!("Lampiran「{}」gagal dibaca dari disk: {e}", att.name))?;
     if bytes.len() > GEMINI_MAX_UPLOAD_BYTES {
-      return Err(format!("附件「{}」超过 25MB 上传限制", att.name));
+      return Err(format!(
+        "Lampiran「{}」melebihi batas unggah Gemini 25MB, berkas tidak terkirim",
+        att.name
+      ));
     }
     return Ok(bytes);
   }
-  Err(format!("附件「{}」缺少二进制内容", att.name))
+  Err(format!(
+    "Lampiran「{}」tidak punya isi berkas (cache hilang?), tidak terkirim ke Gemini",
+    att.name
+  ))
 }
 
 async fn upload_attachment(
@@ -774,6 +784,12 @@ async fn upload_attachment(
   att: &DirectUploadAttachment,
 ) -> Result<(String, String), String> {
   let bytes = read_attachment_bytes(att)?;
+  if bytes.is_empty() {
+    return Err(format!(
+      "Lampiran「{}」berisi 0 byte, tidak diunggah ke Gemini",
+      att.name
+    ));
+  }
   let boundary = format!("----DiehaoGeminiUpload{}", Uuid::new_v4().simple());
   let safe_name = att
     .name
@@ -1039,16 +1055,24 @@ pub async fn send_and_stream_reply(
   let mut text_blocks = Vec::new();
   let mut uploaded_files: Vec<(String, String)> = Vec::new();
   for att in attachments {
-    if let Some(ref ext) = att.extracted_text {
-      let clean = ext.trim();
-      if !clean.is_empty() {
-        text_blocks.push(format!("[附件 {} 内容]\n{}", att.name, clean));
-        continue;
-      }
-    }
+    // Semua lampiran (termasuk dokumen ber-extracted_text) diunggah
+    // sebagai berkas sungguhan lewat multipart; teks ekstrak hanya
+    // pendamping di prompt, bukan pengganti berkas. Kegagalan unggah
+    // terlihat sebagai error, tidak diam-diam turun jadi teks saja.
     match upload_attachment(&client, &session.cookie_header, att).await {
       Ok(pair) => uploaded_files.push(pair),
       Err(err) => return ProtocolOutcome::FallbackWebView(err),
+    }
+    // Pendamping teks: ekstrak ulang penuh dari bytes (bukan pratinjau
+    // 1.500 char). Dilewati bila prompt pemanggil sudah memuat blok
+    // dokumen yang sama agar tidak dobel.
+    if !prompt.contains(&format!("[附件文档内容: {}]", att.name)) {
+      if let Some(text) = crate::doc_extract::extract_attachment_text(att) {
+        let clean = text.trim();
+        if !clean.is_empty() {
+          text_blocks.push(format!("[Isi teks pendamping lampiran {}]\n{}", att.name, clean));
+        }
+      }
     }
   }
 

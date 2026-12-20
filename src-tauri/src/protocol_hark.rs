@@ -1247,6 +1247,45 @@ async fn fetch_main_hark_conversation(
   ProtocolOutcome::Ok(cid.to_string())
 }
 
+/// Bytes lampiran Hark: dari base64 bila ada, selain itu dibaca dari
+/// local_path (lampiran path-only). Tidak pernah mengunggah 0 byte:
+/// berkas kosong/hilang adalah error yang terlihat pemanggil.
+fn read_hark_attachment_bytes(att: &DirectUploadAttachment) -> Result<Vec<u8>, String> {
+  const MAX_HARK_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+  let raw_b64 = att.data_base64.trim();
+  let bytes = if !raw_b64.is_empty() {
+    let payload = raw_b64
+      .split_once(',')
+      .filter(|(head, _)| head.starts_with("data:"))
+      .map(|(_, b)| b)
+      .unwrap_or(raw_b64);
+    base64::engine::general_purpose::STANDARD
+      .decode(payload.trim())
+      .map_err(|e| format!("Lampiran「{}」gagal didekode: {e}", att.name))?
+  } else if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    std::fs::read(lp)
+      .map_err(|e| format!("Lampiran「{}」gagal dibaca dari {lp}: {e}", att.name))?
+  } else {
+    return Err(format!(
+      "Lampiran「{}」tidak punya isi berkas (cache hilang?), tidak terkirim ke Hark",
+      att.name
+    ));
+  };
+  if bytes.is_empty() {
+    return Err(format!(
+      "Lampiran「{}」berisi 0 byte, tidak diunggah ke Hark",
+      att.name
+    ));
+  }
+  if bytes.len() > MAX_HARK_UPLOAD_BYTES {
+    return Err(format!(
+      "Lampiran「{}」melebihi batas unggah Hark 50MB, berkas tidak terkirim",
+      att.name
+    ));
+  }
+  Ok(bytes)
+}
+
 async fn upload_hark_attachments(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -1255,9 +1294,7 @@ async fn upload_hark_attachments(
 ) -> Result<Vec<Value>, String> {
   let mut out = Vec::with_capacity(attachments.len());
   for att in attachments {
-    let raw_bytes = base64::engine::general_purpose::STANDARD
-      .decode(att.data_base64.trim())
-      .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?;
+    let raw_bytes = read_hark_attachment_bytes(att)?;
     let byte_len = raw_bytes.len() as u64;
     let mime = if att.mime_type.trim().is_empty() {
       "application/octet-stream"
@@ -2413,6 +2450,35 @@ pub async fn redeem_hark_desktop_code(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn hark_attachment_bytes_read_from_local_path_and_reject_empty() {
+    let dir = std::env::temp_dir().join(format!("hark-att-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("laporan.txt");
+    std::fs::write(&path, b"isi berkas").expect("write");
+    let att = DirectUploadAttachment {
+      name: "laporan.txt".to_string(),
+      mime_type: "text/plain".to_string(),
+      data_base64: String::new(),
+      size: 10,
+      local_path: Some(path.to_string_lossy().into_owned()),
+      extracted_text: None,
+    };
+    assert_eq!(read_hark_attachment_bytes(&att).expect("bytes"), b"isi berkas");
+    let missing = DirectUploadAttachment {
+      local_path: Some(dir.join("hilang.txt").to_string_lossy().into_owned()),
+      ..att.clone()
+    };
+    assert!(read_hark_attachment_bytes(&missing).is_err());
+    let empty = DirectUploadAttachment {
+      data_base64: String::new(),
+      local_path: None,
+      ..att
+    };
+    assert!(read_hark_attachment_bytes(&empty).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
   #[test]
   fn apply_hark_snapshot_and_patch_extracts_text_and_artifacts() {

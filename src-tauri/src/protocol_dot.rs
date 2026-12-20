@@ -1,4 +1,7 @@
-use crate::protocol_client::{build_protocol_http_client, ProtocolOutcome, ProtocolReply, SubmissionCheckpoint};
+use crate::protocol_client::{
+  build_protocol_http_client, DirectUploadAttachment, ProtocolOutcome, ProtocolReply,
+  SubmissionCheckpoint,
+};
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use base64::Engine as _;
 use rand::RngCore;
@@ -4037,6 +4040,49 @@ async fn send_and_stream_with_session(
   }
 }
 
+/// Hasil penyaluran lampiran ke ChatGPT/Dot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DotAttachmentDelivery {
+  /// Nama berkas yang benar-benar terunggah dan dirujuk di payload.
+  pub delivered: Vec<String>,
+  /// Nama berkas yang TIDAK sampai sebagai berkas (hanya teks/ekstrak).
+  pub not_delivered: Vec<String>,
+}
+
+/// Titik sambung unggah lampiran Dot.
+///
+/// Yang terbukti dari kode repo hanya jalur UNDUH: rujukan berkas
+/// `file-service://`/`sediment://`, `GET /backend-api/files/download/{id}`,
+/// `/backend-api/files/{id}/download`, `/backend-api/estuary/content?id=`,
+/// dan bentuk `attachments: [{id, name, mime_type}]` pada pesan yang
+/// DITERIMA dari ruang pesan. Tidak ada pola endpoint unggah (POST
+/// /backend-api/files, presign estuary, atau multipart ruang pesan)
+/// yang bisa diturunkan dari repo, jadi endpoint tidak dikarang di sini.
+///
+/// Bila pola unggah sudah terbukti live, implementasikan di fungsi ini:
+/// unggah tiap berkas dengan sesi yang sama, lalu kembalikan rujukan
+/// `attachments` untuk disisipkan ke payload
+/// `POST /messaging/rooms/{room_id}/messages` (dan nilai `input.values`
+/// jalur ASB). Selama belum terbukti, semua lampiran dilaporkan jujur
+/// sebagai tidak terkirim sebagai berkas.
+async fn upload_dot_attachments(
+  attachments: &[DirectUploadAttachment],
+) -> Result<Vec<Value>, String> {
+  let _ = attachments;
+  Err(
+    "Unggah berkas ke ChatGPT/Dot belum terbukti polanya di repo; lampiran tidak dikirim sebagai berkas"
+      .to_string(),
+  )
+}
+
+/// Status penyaluran lampiran saat ini, tanpa mengarang keberhasilan.
+pub fn dot_attachment_delivery(attachments: &[DirectUploadAttachment]) -> DotAttachmentDelivery {
+  DotAttachmentDelivery {
+    delivered: Vec::new(),
+    not_delivered: attachments.iter().map(|a| a.name.clone()).collect(),
+  }
+}
+
 pub async fn send_and_stream_reply_with_meta(
   profile_dir: &Path,
   proxy_url: Option<&Url>,
@@ -4047,6 +4093,54 @@ pub async fn send_and_stream_reply_with_meta(
   group_checkpoint: Option<SubmissionCheckpoint<'_, Option<DotFollowupMeta>>>,
   await_dispatch: bool,
 ) -> ProtocolOutcome<DotSendResult> {
+  send_and_stream_reply_with_meta_attachments(
+    profile_dir,
+    proxy_url,
+    cookie_header,
+    prompt,
+    &[],
+    bound_thread_url,
+    progress_tx,
+    group_checkpoint,
+    await_dispatch,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_and_stream_reply_with_meta_attachments(
+  profile_dir: &Path,
+  proxy_url: Option<&Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  group_checkpoint: Option<SubmissionCheckpoint<'_, Option<DotFollowupMeta>>>,
+  await_dispatch: bool,
+) -> ProtocolOutcome<DotSendResult> {
+  // Lampiran dicoba lewat titik sambung unggah; bila belum bisa, prompt
+  // diberi penanda jujur agar model tidak mengaku melihat berkasnya.
+  // Teks ekstrak dokumen (bila ada) sudah disertakan pemanggil di prompt.
+  let owned_prompt;
+  let prompt = if attachments.is_empty() {
+    prompt
+  } else {
+    match upload_dot_attachments(attachments).await {
+      Ok(_refs) => prompt,
+      Err(reason) => {
+        let names = attachments
+          .iter()
+          .map(|a| a.name.as_str())
+          .collect::<Vec<_>>()
+          .join(", ");
+        owned_prompt = format!(
+          "[Penanda sistem: lampiran berikut TIDAK terlampir sebagai berkas di ChatGPT/Dot ({reason}): {names}. Yang sampai hanya teks pesan dan teks ekstrak dokumen yang tertulis di bawah. Jangan mengaku melihat/membuka berkas aslinya.]\n\n{prompt}"
+        );
+        &owned_prompt
+      }
+    }
+  };
   let session = match resolve_session_info(profile_dir, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(s) => s,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
@@ -4222,6 +4316,21 @@ pub async fn send_and_stream_reply(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn dot_attachments_reported_not_delivered_until_upload_proven() {
+    let atts = vec![DirectUploadAttachment {
+      name: "laporan.pdf".to_string(),
+      mime_type: "application/pdf".to_string(),
+      data_base64: "aGVsbG8=".to_string(),
+      size: 5,
+      local_path: None,
+      extracted_text: Some("isi".to_string()),
+    }];
+    let delivery = dot_attachment_delivery(&atts);
+    assert!(delivery.delivered.is_empty());
+    assert_eq!(delivery.not_delivered, vec!["laporan.pdf".to_string()]);
+  }
 
   #[test]
   fn parses_jwt_chatgpt_claims_and_thread_urls() {

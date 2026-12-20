@@ -1,5 +1,13 @@
 use super::*;
 
+// Satu bagian balasan bebas/terarah sesudah [[PESAN_BARU]] dipecah:
+// teks substantif menjadi pesan sendiri, penanda menjadi reaksi saja.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GroupFreeReplyPart {
+  Text(String),
+  Reaction(String),
+}
+
 impl SessionManager {
   pub(crate) fn normalize_group_member_key(raw: &AccountKey) -> Option<AccountKey> {
     if raw.provider_id.is_cue() {
@@ -438,6 +446,261 @@ impl SessionManager {
     } else {
       cleaned
     }
+  }
+
+  // Instruksi kejadian grup bebas/terarah. Bergiliran hanya untuk rapat;
+  // di luar rapat tidak ada giliran yang habis karena diam, dan anggota
+  // hanya dibangunkan oleh kejadian yang relevan untuknya.
+  pub(super) const GROUP_FREE_EVENT_INSTRUCTION: &'static str = "Obrolan grup bebas berbasis kejadian, bukan bergiliran. Jawab substantif hanya bila kamu memang punya tambahan, koreksi, atau sudut pandang baru; jangan mengulang jawaban anggota lain. Sebut @Nama anggota lain hanya bila kamu benar-benar butuh jawabannya, karena sebutan itu membangunkan dia untuk menjawab pesanmu; tanpa sebutan, pembahasan berhenti alami sesudah pesanmu. Kamu boleh mengirim dua pesan berurutan dengan menulis [[PESAN_BARU]] sebagai baris tersendiri di antara keduanya. Bila setuju tanpa tambahan, balas persis [[SETUJU]]; bila topik ini tidak relevan untukmu, balas persis [[LEWATI]]; untuk reaksi singkat saja, balas persis [[REAKSI:👍]] dengan emoji pilihanmu. Ketiganya menjadi reaksi pada pesan pemicu, bukan pesan baru.";
+
+  pub(super) fn group_message_in_thread(message: &GroupChatMessage, topic_id: Option<&str>) -> bool {
+    match topic_id {
+      // Pesan lama tanpa topic hanya milik utas umum, bukan semua utas.
+      Some(topic) => message.topic_id.as_deref() == Some(topic),
+      None => message.topic_id.is_none(),
+    }
+  }
+
+  // Pecah balasan bebas menjadi bagian-bagian kejadian. [[PESAN_BARU]]
+  // harus baris tersendiri; [[SETUJU]]/[[LEWATI]]/[[REAKSI:emoji]] hanya
+  // menjadi reaksi bila seluruh bagian itu persis penanda tersebut.
+  pub(super) fn parse_group_free_reply_parts(content: &str) -> Vec<GroupFreeReplyPart> {
+    let mut raw_parts: Vec<String> = vec![String::new()];
+    for line in content.lines() {
+      if line.trim() == "[[PESAN_BARU]]" {
+        raw_parts.push(String::new());
+      } else {
+        let current = raw_parts.last_mut().expect("raw_parts tidak pernah kosong");
+        if !current.is_empty() {
+          current.push('\n');
+        }
+        current.push_str(line);
+      }
+    }
+    let mut parts = Vec::new();
+    for raw in raw_parts {
+      let trimmed = raw.trim();
+      if trimmed.is_empty() {
+        continue;
+      }
+      if trimmed == "[[SETUJU]]" {
+        parts.push(GroupFreeReplyPart::Reaction("👍".to_string()));
+      } else if trimmed == "[[LEWATI]]" {
+        parts.push(GroupFreeReplyPart::Reaction("⏭️".to_string()));
+      } else if let Some(emoji) = trimmed
+        .strip_prefix("[[REAKSI:")
+        .and_then(|rest| rest.strip_suffix("]]"))
+        .map(str::trim)
+        .filter(|emoji| {
+          !emoji.is_empty()
+            && emoji.chars().count() <= 16
+            && !emoji.chars().any(|c| c.is_alphanumeric() || c.is_whitespace())
+        })
+      {
+        parts.push(GroupFreeReplyPart::Reaction(emoji.to_string()));
+      } else {
+        parts.push(GroupFreeReplyPart::Text(trimmed.to_string()));
+      }
+    }
+    parts
+  }
+
+  fn apply_group_participant_state(
+    participants: &mut Vec<AccountKey>,
+    declined: &mut Vec<AccountKey>,
+    member: &AccountKey,
+    is_participant: bool,
+  ) {
+    if is_participant {
+      declined.retain(|k| k != member);
+      if !participants.contains(member) {
+        participants.push(member.clone());
+      }
+    } else {
+      participants.retain(|k| k != member);
+      if !declined.contains(member) {
+        declined.push(member.clone());
+      }
+    }
+  }
+
+  // Peserta/penolak utas: diturunkan dari riwayat (data lama) lalu
+  // ditimpa daftar tersimpan (data baru). Keadaan terakhir menang:
+  // substantif/setuju/reaksi menjadikan peserta, [[LEWATI]] menjadikan
+  // bukan peserta sampai disebut/dibalas/ditugaskan lagi dan menjawab.
+  pub(super) fn derive_group_thread_participants(
+    messages: &[GroupChatMessage],
+    topic_id: Option<&str>,
+    stored_participants: &[AccountKey],
+    stored_declined: &[AccountKey],
+  ) -> (Vec<AccountKey>, Vec<AccountKey>) {
+    let mut participants: Vec<AccountKey> = Vec::new();
+    let mut declined: Vec<AccountKey> = Vec::new();
+    for message in messages
+      .iter()
+      .filter(|m| Self::group_message_in_thread(m, topic_id))
+    {
+      if message.role == "assistant" && message.status == GroupReplyStatus::Done {
+        if let Some(sender) = &message.sender {
+          let trimmed = message.content.trim();
+          if message.duplicate_of.is_some() || trimmed == "Setuju." {
+            Self::apply_group_participant_state(&mut participants, &mut declined, sender, true);
+          } else if trimmed == "Lewati." {
+            Self::apply_group_participant_state(&mut participants, &mut declined, sender, false);
+          } else if !trimmed.is_empty() && !trimmed.contains("[[") {
+            Self::apply_group_participant_state(&mut participants, &mut declined, sender, true);
+          } else {
+            for part in Self::parse_group_free_reply_parts(&message.content) {
+              match part {
+                GroupFreeReplyPart::Text(_) => Self::apply_group_participant_state(
+                  &mut participants,
+                  &mut declined,
+                  sender,
+                  true,
+                ),
+                GroupFreeReplyPart::Reaction(emoji) => Self::apply_group_participant_state(
+                  &mut participants,
+                  &mut declined,
+                  sender,
+                  emoji != "⏭️",
+                ),
+              }
+            }
+          }
+        }
+      }
+      for reaction in &message.reactions {
+        if let Some(member) = &reaction.member {
+          Self::apply_group_participant_state(
+            &mut participants,
+            &mut declined,
+            member,
+            reaction.emoji != "⏭️",
+          );
+        }
+      }
+    }
+    for member in stored_participants {
+      Self::apply_group_participant_state(&mut participants, &mut declined, member, true);
+    }
+    for member in stored_declined {
+      Self::apply_group_participant_state(&mut participants, &mut declined, member, false);
+    }
+    (participants, declined)
+  }
+
+  // Router kejadian bebas/terarah/pengumuman (murni, tanpa AppHandle).
+  // - Pengumuman: tidak ada yang dibangunkan.
+  // - Terarah: hanya yang disebut/ditarget/dibalas (@all = semua).
+  // - Bebas + sebutan/target/reply: hanya itu.
+  // - Bebas tanpa sebutan: peserta utas + koordinator (yang belum
+  //   [[LEWATI]]); bila belum ada peserta maupun penolak (utas/umum
+  //   baru), semua eligible dibangunkan sekali sebagai undangan ikut.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn route_group_event_targets(
+    kind: GroupMessageKind,
+    eligible: &[AccountKey],
+    explicit: &[AccountKey],
+    mention_all: bool,
+    reply_author: Option<&AccountKey>,
+    participants: &[AccountKey],
+    declined: &[AccountKey],
+    coordinator: Option<&AccountKey>,
+  ) -> Vec<AccountKey> {
+    let mut out: Vec<AccountKey> = Vec::new();
+    let mut push = |key: &AccountKey, out: &mut Vec<AccountKey>| {
+      if eligible.contains(key) && !out.contains(key) {
+        out.push(key.clone());
+      }
+    };
+    match kind {
+      GroupMessageKind::Announcement => Vec::new(),
+      GroupMessageKind::Directed | GroupMessageKind::Free => {
+        if mention_all {
+          return eligible.to_vec();
+        }
+        for key in explicit {
+          push(key, &mut out);
+        }
+        if let Some(author) = reply_author {
+          push(author, &mut out);
+        }
+        if !out.is_empty() || kind == GroupMessageKind::Directed {
+          return out;
+        }
+        if participants.is_empty() && declined.is_empty() {
+          // Undangan ikut sekali untuk utas/umum yang benar-benar baru.
+          return eligible.to_vec();
+        }
+        for key in participants {
+          if !declined.contains(key) {
+            push(key, &mut out);
+          }
+        }
+        if let Some(coord) = coordinator {
+          if !declined.contains(coord) {
+            push(coord, &mut out);
+          }
+        }
+        out
+      }
+      // Rapat memakai rantai bergiliran, bukan router kejadian.
+      GroupMessageKind::Meeting => {
+        for key in explicit {
+          push(key, &mut out);
+        }
+        if let Some(author) = reply_author {
+          push(author, &mut out);
+        }
+        out
+      }
+    }
+  }
+
+  // Kejadian AI: sebutan @anggota lain dalam satu bagian pesan substantif
+  // membangunkan yang disebut (bukan pengirim); @all = semua kecuali
+  // pengirim; tanpa sebutan = berhenti alami.
+  pub(super) fn ai_event_targets_for_part(
+    part_text: &str,
+    eligible_members: &[(AccountKey, String)],
+    sender: &AccountKey,
+  ) -> Vec<AccountKey> {
+    let (mention_all, mentioned) = Self::parse_at_mentions(part_text, eligible_members);
+    let candidates: Vec<AccountKey> = if mention_all {
+      eligible_members.iter().map(|(k, _)| k.clone()).collect()
+    } else {
+      mentioned
+    };
+    let mut out: Vec<AccountKey> = Vec::new();
+    for key in candidates {
+      if &key != sender
+        && eligible_members.iter().any(|(k, _)| k == &key)
+        && !out.contains(&key)
+      {
+        out.push(key);
+      }
+    }
+    out
+  }
+
+  // Idempoten per (pesan pemicu, anggota): placeholder/balasan yang
+  // reply_to pemicu itu, atau reaksi anggota itu pada pemicu (balasan
+  // reaksi saja yang placeholder-nya sudah dihapus), berarti anggota
+  // itu sudah dibangunkan untuk pemicu ini.
+  pub(super) fn group_event_already_woken(
+    messages: &[GroupChatMessage],
+    trigger_id: &str,
+    member: &AccountKey,
+  ) -> bool {
+    messages.iter().any(|m| {
+      (m.role == "assistant"
+        && m.sender.as_ref() == Some(member)
+        && m.reply_to_id.as_deref() == Some(trigger_id))
+        || (m.id == trigger_id
+          && m.reactions
+            .iter()
+            .any(|r| r.member.as_ref() == Some(member)))
+    })
   }
 
   pub(super) fn compute_group_knowledge_fingerprint(group: &GroupChatRecord, member: &AccountKey) -> u64 {
@@ -1395,8 +1658,33 @@ impl SessionManager {
       .position(|g| g.id == group_id)
       .ok_or_else(|| "Grup tidak ditemukan".to_string())?;
     let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
+    // Riwayat kosong berarti utas umum/topik mulai lagi sebagai undangan
+    // ikut baru, bukan hanya peserta lama yang dibangunkan.
+    let prev_general = std::mem::take(&mut locked.store.group_chats[idx].general_participants);
+    let prev_general_declined =
+      std::mem::take(&mut locked.store.group_chats[idx].general_declined_participants);
+    let prev_topic_participants: Vec<(Vec<AccountKey>, Vec<AccountKey>)> = locked.store.group_chats[idx]
+      .topics
+      .iter_mut()
+      .map(|t| {
+        (
+          std::mem::take(&mut t.participants),
+          std::mem::take(&mut t.declined_participants),
+        )
+      })
+      .collect();
     if let Err(err) = locked.persist_metadata() {
       locked.store.group_chats[idx].messages = prev;
+      locked.store.group_chats[idx].general_participants = prev_general;
+      locked.store.group_chats[idx].general_declined_participants = prev_general_declined;
+      for (topic, (participants, declined)) in locked.store.group_chats[idx]
+        .topics
+        .iter_mut()
+        .zip(prev_topic_participants)
+      {
+        topic.participants = participants;
+        topic.declined_participants = declined;
+      }
       return Err(err);
     }
     if let Ok(mut map) = self.group_webview_interactions.lock() {
@@ -1443,6 +1731,19 @@ impl SessionManager {
     let prev_msgs = std::mem::take(&mut locked.store.group_chats[idx].messages);
     let prev_bindings = std::mem::take(&mut locked.store.group_chats[idx].thread_bindings);
     let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
+    let prev_general = std::mem::take(&mut locked.store.group_chats[idx].general_participants);
+    let prev_general_declined =
+      std::mem::take(&mut locked.store.group_chats[idx].general_declined_participants);
+    let prev_topic_participants: Vec<(Vec<AccountKey>, Vec<AccountKey>)> = locked.store.group_chats[idx]
+      .topics
+      .iter_mut()
+      .map(|t| {
+        (
+          std::mem::take(&mut t.participants),
+          std::mem::take(&mut t.declined_participants),
+        )
+      })
+      .collect();
     if !keep_shared_context {
       locked.store.group_chats[idx].shared_context.clear();
     }
@@ -1451,6 +1752,12 @@ impl SessionManager {
       g.messages = prev_msgs;
       g.thread_bindings = prev_bindings;
       g.shared_context = prev_ctx;
+      g.general_participants = prev_general;
+      g.general_declined_participants = prev_general_declined;
+      for (topic, (participants, declined)) in g.topics.iter_mut().zip(prev_topic_participants) {
+        topic.participants = participants;
+        topic.declined_participants = declined;
+      }
       return Err(err);
     }
     if let Ok(mut map) = self.group_webview_interactions.lock() {
@@ -1901,13 +2208,100 @@ impl SessionManager {
         } else {
           (effective_target_members, auto_channels)
         };
-        let has_explicit = {
-          let (mention_all, mentioned) = Self::parse_at_mentions(&trimmed, &eligible_members);
-          mention_all || !mentioned.is_empty()
-            || resolved_targets.as_ref().is_some_and(|t| !t.is_empty())
-            || resolved_auto_channels.as_ref().is_some_and(|c| !c.is_empty())
+        // Reply ke pesan AI adalah penunjuk sah ke penulisnya, sama
+        // seperti @mention/target. Topik efektif ditentukan sebelum
+        // router: pilihan eksplisit, lalu topik aktif, lalu utas pesan
+        // yang dibalas, terakhir utas umum.
+        let valid_reply_to_id = reply_to_id
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .filter(|rid| {
+            locked.store.group_chats[g_idx]
+              .messages
+              .iter()
+              .any(|m| m.id == *rid && !m.content.trim().is_empty())
+          })
+          .map(ToString::to_string);
+        let replied_message = valid_reply_to_id.as_deref().and_then(|rid| {
+          locked.store.group_chats[g_idx]
+            .messages
+            .iter()
+            .find(|m| m.id == rid)
+            .cloned()
+        });
+        let reply_author = replied_message
+          .as_ref()
+          .filter(|m| m.role == "assistant")
+          .and_then(|m| m.sender.clone());
+        let group_record = &locked.store.group_chats[g_idx];
+        let effective_topic_id = topic_id
+          .as_deref().map(str::trim).filter(|t| !t.is_empty())
+          .filter(|t| group_record.topics.iter().any(|x| x.id == *t && !x.archived))
+          .map(ToString::to_string)
+          .or_else(|| {
+            group_record.active_topic_id.clone().filter(|t| {
+              group_record.topics.iter().any(|x| &x.id == t && !x.archived)
+            })
+          })
+          .or_else(|| {
+            replied_message
+              .as_ref()
+              .and_then(|m| m.topic_id.clone())
+              .filter(|t| group_record.topics.iter().any(|x| &x.id == t && !x.archived))
+          });
+        let (thread_participants, thread_declined) = {
+          let (stored_participants, stored_declined): (&[AccountKey], &[AccountKey]) =
+            match effective_topic_id.as_deref() {
+              Some(topic) => match group_record.topics.iter().find(|t| t.id == topic) {
+                Some(topic_record) => (
+                  &topic_record.participants,
+                  &topic_record.declined_participants,
+                ),
+                None => (&[], &[]),
+              },
+              None => (
+                &group_record.general_participants,
+                &group_record.general_declined_participants,
+              ),
+            };
+          Self::derive_group_thread_participants(
+            &group_record.messages,
+            effective_topic_id.as_deref(),
+            stored_participants,
+            stored_declined,
+          )
         };
-        let mut target_accounts = if requested_kind == GroupMessageKind::Announcement && active_template.is_none() {
+        let coordinator = group_record.coordinator.clone();
+
+        let (mention_all, mentioned_keys) =
+          Self::parse_at_mentions(&trimmed, &eligible_members);
+        let has_non_reply_explicit = mention_all
+          || !mentioned_keys.is_empty()
+          || resolved_targets.as_ref().is_some_and(|t| !t.is_empty())
+          || resolved_auto_channels.as_ref().is_some_and(|c| !c.is_empty());
+        let has_explicit = has_non_reply_explicit || reply_author.is_some();
+        let effective_kind = if active_template.is_some() {
+          GroupMessageKind::Meeting
+        } else {
+          requested_kind
+        };
+        if matches!(effective_kind, GroupMessageKind::Free | GroupMessageKind::Directed)
+          && reply_author
+            .as_ref()
+            .is_some_and(|author| !eligible_members.iter().any(|(k, _)| k == author))
+        {
+          return Err(
+            "Anggota yang pesannya dibalas belum login/tidak tersedia, pilih lagi".to_string(),
+          );
+        }
+        if effective_kind == GroupMessageKind::Directed && !has_explicit {
+          return Err(
+            "Pertanyaan terarah perlu @mention, memilih anggota, atau membalas pesan anggota yang ditanya"
+              .to_string(),
+          );
+        }
+        let resolved_accounts = if effective_kind == GroupMessageKind::Announcement {
           Vec::new()
         } else {
           Self::resolve_group_dispatch_targets_locked(
@@ -1920,60 +2314,91 @@ impl SessionManager {
             ts,
           )?
         };
+        // Jenis pesan menentukan siapa dibangunkan:
+        // - Pengumuman: tidak ada.
+        // - Terarah: hanya @mention/target/reply, paralel.
+        // - Bebas: hanya yang disebut/ditarget/dibalas; tanpa sebutan
+        //   peserta utas + koordinator; utas/umum baru mengundang semua
+        //   eligible sekali (opt-in, [[LEWATI]] tidak dibangunkan lagi).
+        // - Rapat/template: bergiliran satu-satu tanpa batas sampai
+        //   pembahasan selesai atau Hentikan ditekan.
+        let target_accounts: Vec<(AccountKey, String, Option<ProviderId>)> =
+          match effective_kind {
+            GroupMessageKind::Announcement => Vec::new(),
+            GroupMessageKind::Meeting => {
+              let mut targets = resolved_accounts;
+              if !has_non_reply_explicit {
+                if let Some(author) = reply_author
+                  .as_ref()
+                  .filter(|author| eligible_members.iter().any(|(k, _)| k == *author))
+                {
+                  let alias = eligible_members
+                    .iter()
+                    .find(|(k, _)| k == author)
+                    .map(|(_, a)| a.clone())
+                    .unwrap_or_default();
+                  targets = vec![(author.clone(), alias, None)];
+                }
+              }
+              targets.truncate(1);
+              targets
+            }
+            GroupMessageKind::Free | GroupMessageKind::Directed => {
+              let eligible_keys: Vec<AccountKey> =
+                eligible_members.iter().map(|(k, _)| k.clone()).collect();
+              let explicit_keys: Vec<AccountKey> = if has_non_reply_explicit {
+                resolved_accounts.iter().map(|(k, _, _)| k.clone()).collect()
+              } else {
+                Vec::new()
+              };
+              let routed_keys = Self::route_group_event_targets(
+                effective_kind,
+                &eligible_keys,
+                &explicit_keys,
+                mention_all,
+                reply_author.as_ref(),
+                &thread_participants,
+                &thread_declined,
+                coordinator.as_ref(),
+              );
+              if effective_kind == GroupMessageKind::Directed && routed_keys.is_empty() {
+                return Err(
+                  "Anggota yang ditanya belum login/tidak tersedia, pilih lagi".to_string(),
+                );
+              }
+              // Pertahankan urutan/channel otomatis hasil resolusi, lalu
+              // tambahkan yang dibangunkan router (reply/peserta/undangan).
+              let mut accounts: Vec<(AccountKey, String, Option<ProviderId>)> =
+                Vec::with_capacity(routed_keys.len());
+              for account in &resolved_accounts {
+                if routed_keys.contains(&account.0)
+                  && !accounts.iter().any(|(k, _, _)| k == &account.0)
+                {
+                  accounts.push(account.clone());
+                }
+              }
+              for key in &routed_keys {
+                if !accounts.iter().any(|(k, _, _)| k == key) {
+                  let alias = eligible_members
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, a)| a.clone())
+                    .unwrap_or_default();
+                  accounts.push((key.clone(), alias, None));
+                }
+              }
+              accounts
+            }
+          };
 
         let user_media = if atts.is_empty() {
           Vec::new()
         } else {
           Self::cache_user_upload_attachments(&locked.app_data_dir, &atts)?
         };
-        // Jenis pesan menentukan siapa menjawab:
-        // - Pengumuman: tidak ada yang wajib menjawab.
-        // - Terarah: hanya @mention/target terpilih, paralel.
-        // - Bebas (bawaan): semua anggota tersedia menjawab paralel,
-        //   atau hanya yang disebut bila ada @mention/target.
-        // - Rapat/template: bergiliran satu-satu tanpa batas sampai
-        //   pembahasan selesai atau Hentikan ditekan.
-        let effective_kind = if active_template.is_some() {
-          GroupMessageKind::Meeting
-        } else {
-          requested_kind
-        };
-        match effective_kind {
-          GroupMessageKind::Announcement => target_accounts.clear(),
-          GroupMessageKind::Directed => {
-            if !has_explicit {
-              return Err("Pertanyaan terarah perlu @mention atau memilih anggota yang ditanya".to_string());
-            }
-          }
-          GroupMessageKind::Free => {
-            if !has_explicit {
-              target_accounts = eligible_members
-                .iter()
-                .map(|(k, a)| (k.clone(), a.clone(), None))
-                .collect();
-            }
-          }
-          GroupMessageKind::Meeting => target_accounts.truncate(1),
-        }
-        let valid_reply_to_id = reply_to_id
-          .as_deref()
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .filter(|rid| {
-            locked.store.group_chats[g_idx]
-              .messages
-              .iter()
-              .any(|m| m.id == *rid && !m.content.trim().is_empty())
-          })
-          .map(ToString::to_string);
         let user_id = Uuid::new_v4().hyphenated().to_string();
         let target_keys: Vec<AccountKey> =
           target_accounts.iter().map(|(k, _, _)| k.clone()).collect();
-        let effective_topic_id = topic_id
-          .as_deref().map(str::trim).filter(|t| !t.is_empty())
-          .filter(|t| locked.store.group_chats[g_idx].topics.iter().any(|x| x.id == *t && !x.archived))
-          .map(ToString::to_string)
-          .or_else(|| locked.store.group_chats[g_idx].active_topic_id.clone());
         // Berkas lampiran menjadi berkas bersama ruang grup (versi naik
         // bila nama sama), bukan alamat workspace pribadi semata.
         for media in &user_media {
@@ -2054,8 +2479,10 @@ impl SessionManager {
           if offset == 0 {
             task_obj.instruction = tpl_step0_hint.clone();
           }
-          if effective_kind != GroupMessageKind::Meeting && task_obj.instruction.is_none() {
-            task_obj.instruction = Some("Obrolan bebas grup: jawab hanya bila ada tambahan, koreksi, atau sudut pandang baru. Bila setuju tanpa tambahan, balas persis [[SETUJU]]; bila tidak relevan untukmu, balas persis [[LEWATI]]. Jangan mengulang jawaban anggota lain.".to_string());
+          if matches!(effective_kind, GroupMessageKind::Free | GroupMessageKind::Directed)
+            && task_obj.instruction.is_none()
+          {
+            task_obj.instruction = Some(Self::GROUP_FREE_EVENT_INSTRUCTION.to_string());
           }
           task_obj.task_card_id = linked_task_card_id.clone();
           locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
@@ -2090,7 +2517,10 @@ impl SessionManager {
           jobs.push((offset, member_key, reply_msg_id, stage_label, auto_ch));
         }
 
+        // Bebas tanpa ada yang dibangunkan (semua peserta memilih diam)
+        // tidak membuat kartu tugas yang menggantung InProgress.
         let created_auto_card = effective_kind != GroupMessageKind::Announcement && group_automation_allowed
+          && total_targets > 0
           && linked_task_card_id.is_none()
           && sender_name_override.as_deref() != Some("进度提醒");
         if created_auto_card {
@@ -2196,6 +2626,11 @@ impl SessionManager {
             ));
           }
         } else {
+          // Bebas/terarah: hanya yang dibangunkan router yang punya
+          // placeholder; yang diam tidak tampil antre. stop_ver
+          // ditangkap saat dispatch agar Hentikan sesudahnya juga
+          // mematikan kejadian lanjutan dari sebutan AI.
+          let stop_ver = self.group_stop_version(&group_id);
           for (_, member_key, msg_id, _stage, auto_ch) in dispatch_jobs {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
@@ -2214,7 +2649,7 @@ impl SessionManager {
                 &app_handle, &gid, &member_key, &msg_id, &uid, &raw_content,
                 instruction.as_deref(), None, None, 0, auto_ch.as_ref(),
               ).await;
-              mgr.finish_group_free_reply(&app_handle, &gid, &msg_id, &uid, started).await;
+              mgr.finish_group_free_reply(&app_handle, &gid, &msg_id, &uid, started, stop_ver).await;
             });
           }
         }
@@ -2556,6 +2991,9 @@ impl SessionManager {
         completed: Vec<(String, String)>,
         remaining_jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
       },
+      Free {
+        user_msg_id: String,
+      },
       Commander,
     }
     let action = {
@@ -2578,6 +3016,17 @@ impl SessionManager {
               prompt: task.prompt.clone(),
               hop_depth: message.hop_depth,
               text: message.content.clone(),
+            });
+          }
+          if task.kind == GroupTaskKind::Reply
+            && matches!(
+              message.kind,
+              GroupMessageKind::Free | GroupMessageKind::Directed
+            )
+            && !Self::is_group_review_stage(message.stage_label.as_deref())
+          {
+            return Some(ResumeWorkflow::Free {
+              user_msg_id: task.user_msg_id.clone(),
             });
           }
           if task.kind == GroupTaskKind::Reply
@@ -2666,6 +3115,12 @@ impl SessionManager {
           completed,
           remaining_jobs,
         ));
+      }
+      Some(ResumeWorkflow::Free { user_msg_id }) => {
+        let stop_ver = self.group_stop_version(group_id);
+        self
+          .finish_group_free_reply(app, group_id, msg_id, &user_msg_id, now_ms(), stop_ver)
+          .await;
       }
       _ => {
         let _ = self.continue_group_commander(app, group_id, msg_id).await;
@@ -2767,7 +3222,7 @@ impl SessionManager {
       if let Some(snapshot) = self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await? {
         return Ok(snapshot);
       }
-      let (snap, member_key, task, hop_depth, auto_ch, run_msg_id) = {
+      let (snap, member_key, task, hop_depth, auto_ch, run_msg_id, finish_free_reply) = {
         let mut locked = self.inner.lock().await;
         if !locked.conflicts.is_empty() {
           return Err("Ada konflik UUID, selesaikan dulu sebelum coba lagi".to_string());
@@ -2910,6 +3365,7 @@ impl SessionManager {
         let prev_error = msg_mut.error.take();
         let prev_approval = msg_mut.pending_approval.take();
         let prev_task = msg_mut.task.replace(Box::new(task.clone()));
+        let prev_wait_ms = msg_mut.wait_ms.take();
         msg_mut.status = GroupReplyStatus::Queued;
         if let Err(err) = locked.persist() {
           let msg_revert = &mut locked.store.group_chats[g_idx].messages[msg_idx];
@@ -2918,6 +3374,7 @@ impl SessionManager {
           msg_revert.error = prev_error;
           msg_revert.pending_approval = prev_approval;
           msg_revert.task = prev_task;
+          msg_revert.wait_ms = prev_wait_ms;
           return Err(err);
         }
         if let Ok(mut map) = self.group_webview_interactions.lock() {
@@ -2926,6 +3383,15 @@ impl SessionManager {
         msg_id
         };
 
+        let finish_free_reply = locked.store.group_chats[g_idx]
+          .messages
+          .iter()
+          .find(|m| m.id == run_msg_id)
+          .is_some_and(|m| {
+            matches!(m.kind, GroupMessageKind::Free | GroupMessageKind::Directed)
+              && m.task.as_ref().is_some_and(|t| t.kind == GroupTaskKind::Reply)
+              && !Self::is_group_review_stage(m.stage_label.as_deref())
+          });
         (
           Self::snapshot_from_locked(&locked),
           member_key,
@@ -2933,6 +3399,7 @@ impl SessionManager {
           hop_depth,
           auto_ch,
           run_msg_id,
+          finish_free_reply,
         )
       };
 
@@ -2956,6 +3423,7 @@ impl SessionManager {
           ).await;
           return;
         }
+        let started = now_ms();
         let reply = mgr
           .run_group_member_turn_with_failover(
             &app_handle,
@@ -2971,6 +3439,18 @@ impl SessionManager {
             auto_ch.as_ref(),
           )
           .await;
+        if finish_free_reply {
+          mgr
+            .finish_group_free_reply(
+              &app_handle,
+              &gid,
+              &mid,
+              &task.user_msg_id,
+              started,
+              stop_ver,
+            )
+            .await;
+        }
         if reply.is_some() && task.kind == GroupTaskKind::CommanderSummary {
           let _ = mgr.continue_group_commander(&app_handle, &gid, &mid).await;
         }
@@ -4017,17 +4497,31 @@ impl SessionManager {
       skill_lines
     };
 
-    // Kiriman grup baru selalu tugas bergiliran (A2aRelay) apa pun
-    // workflow_mode tersimpan lama; cabang Parallel/Review di bawah
-    // hanya untuk pemulihan tugas lama yang bukan bergiliran.
-    let is_a2a_task = group
-      .messages
-      .iter()
-      .find(|m| m.id == msg_id)
+    // Bergiliran hanya tugas A2aRelay sungguhan (rapat/template);
+    // workflow_mode tersimpan lama tidak mengubah tugas Reply bebas/
+    // terarah menjadi bergiliran.
+    let current_message = group.messages.iter().find(|m| m.id == msg_id);
+    let is_a2a_task = current_message
       .and_then(|m| m.task.as_ref())
       .is_some_and(|t| t.kind == GroupTaskKind::A2aRelay);
+    let is_free_event_task = current_message.is_some_and(|m| {
+      matches!(m.kind, GroupMessageKind::Free | GroupMessageKind::Directed)
+        && m.task
+          .as_ref()
+          .is_some_and(|t| t.kind == GroupTaskKind::Reply)
+        && !Self::is_group_review_stage(m.stage_label.as_deref())
+    });
+    let current_topic_id = current_message.and_then(|m| m.topic_id.clone());
+    let trigger_id = current_message.and_then(|m| m.reply_to_id.clone());
+    let filter_thread = is_free_event_task
+      || current_message.is_some_and(|m| m.kind == GroupMessageKind::Meeting);
+    let in_current_thread = |message: &GroupChatMessage| {
+      !filter_thread
+        || Self::group_message_in_thread(message, current_topic_id.as_deref())
+    };
     let is_webview_parallel = !member_key.provider_id.is_external()
       && !is_a2a_task
+      && !is_free_event_task
       && group.workflow_mode == GroupWorkflowMode::Parallel
       && stage_clean.is_none();
     let note_section = if locked.store.settings.ai_note_access_enabled {
@@ -4041,11 +4535,18 @@ impl SessionManager {
       None
     };
 
-    let mut cutoff = group
-      .messages
-      .iter()
-      .position(|m| m.id == msg_id)
-      .unwrap_or(group.messages.len());
+    // Bebas/terarah tidak beku di posisi placeholder: pesan pengguna
+    // terbaru di utas yang sama yang masuk saat antre ikut konteks.
+    // Jalur lain tetap memakai cutoff placeholder seperti sebelumnya.
+    let mut cutoff = if is_free_event_task {
+      group.messages.len()
+    } else {
+      group
+        .messages
+        .iter()
+        .position(|m| m.id == msg_id)
+        .unwrap_or(group.messages.len())
+    };
     if !is_a2a_task && group.workflow_mode == GroupWorkflowMode::Review && stage_clean.is_some() {
       if let Some(user_pos) = group.messages.iter().position(|m| m.id == user_msg_id) {
         cutoff = cutoff.min(user_pos);
@@ -4053,8 +4554,23 @@ impl SessionManager {
     }
 
     let user_msg_opt = group.messages.iter().find(|m| m.id == user_msg_id);
-    let quoted_msg_opt = user_msg_opt
-      .and_then(|um| um.reply_to_id.as_deref())
+    let trigger_msg_opt = trigger_id
+      .as_deref()
+      .and_then(|tid| group.messages.iter().find(|m| m.id == tid));
+    let is_ai_event_trigger = is_free_event_task
+      && trigger_id.as_deref() != Some(user_msg_id)
+      && trigger_msg_opt.is_some_and(|m| m.role == "assistant");
+    // Kejadian AI: teks pemicu adalah pertanyaan saat ini itu sendiri,
+    // jadi tidak diduplikasi sebagai kutipan. Reply pengguna ke pesan
+    // AI tetap mengutip pesan itu utuh.
+    let quoted_id: Option<&str> = if is_ai_event_trigger {
+      trigger_msg_opt
+        .filter(|m| m.content.trim() != raw_user_content.trim())
+        .map(|m| m.id.as_str())
+    } else {
+      user_msg_opt.and_then(|um| um.reply_to_id.as_deref())
+    };
+    let quoted_msg_opt = quoted_id
       .and_then(|rid| group.messages[..cutoff].iter().find(|m| m.id == rid));
     let quoted_block = quoted_msg_opt.and_then(|qm| {
       let text = if qm.role == "user" {
@@ -4122,6 +4638,7 @@ impl SessionManager {
           .find(|m| {
             m.role == "assistant"
               && m.id != msg_id
+              && in_current_thread(m)
               && m.status == GroupReplyStatus::Done
               && m.sender.as_ref().is_some_and(|s| s == mk)
               && !m.content.trim().is_empty()
@@ -4231,6 +4748,7 @@ impl SessionManager {
           .filter(|m| {
             m.id != user_msg_id
               && m.id != msg_id
+              && in_current_thread(m)
               && !mentioned_msg_ids.contains(&m.id)
               && !was_delivered(m)
               && m.role == "assistant"
@@ -4288,16 +4806,24 @@ impl SessionManager {
       return Some((system_section, user_section, full_prompt, fingerprint, context_ids));
     }
 
-    let include_general_history = quoted_block.is_none() && (group.cross_member_context || stage_clean.is_some());
+    // Bebas/terarah: kutipan utuh plus riwayat utas yang sama maks 12,
+    // termasuk pesan pengguna terbaru yang masuk saat placeholder antre.
+    // Kejadian AI juga menyertakan pesan pengguna asal sebagai konteks;
+    // pemicu AI itu sendiri adalah pertanyaan saat ini, bukan riwayat.
+    let include_general_history = (is_free_event_task || quoted_block.is_none())
+      && (group.cross_member_context || stage_clean.is_some() || is_free_event_task);
     let history_lines = if include_general_history {
       group.messages[..cutoff]
         .iter()
         .rev()
         .filter(|m| {
-          m.id != user_msg_id
+          (is_ai_event_trigger || m.id != user_msg_id)
             && m.id != msg_id
+            && in_current_thread(m)
+            && quoted_id != Some(m.id.as_str())
+            && !(is_ai_event_trigger && trigger_id.as_deref() == Some(m.id.as_str()))
             && !mentioned_msg_ids.contains(&m.id)
-            && (stage_clean.is_some() || !was_delivered(m))
+            && (stage_clean.is_some() || is_free_event_task || !was_delivered(m))
             && m.status == GroupReplyStatus::Done
             && !m.content.trim().is_empty()
         })
@@ -4351,11 +4877,11 @@ impl SessionManager {
       .clamp(1, MAX_GROUP_RELAY_HOPS)
       .max(tpl_min_hops)
       .min(MAX_GROUP_RELAY_HOPS);
-    // Tanpa template, interaksi bergiliran tidak dibatasi
-    // max_relay_hops maupun jumlah anggota: instruksi giliran selalu
-    // disertakan. Template relay tetap dibatasi langkahnya sendiri.
-    let is_a2a_active = (is_a2a_task
-      || group.workflow_mode == GroupWorkflowMode::A2aRelay)
+    // Tanpa template, rapat bergiliran tidak dibatasi max_relay_hops
+    // maupun jumlah anggota. Template relay tetap dibatasi langkahnya
+    // sendiri. Tugas Reply bebas/terarah tidak pernah aktif bergiliran,
+    // apa pun workflow_mode tersimpan lama.
+    let is_a2a_active = is_a2a_task
       && (!has_template_card || hop_depth < effective_max_hops);
     let is_commander_stage = !is_a2a_task
       && group.workflow_mode == GroupWorkflowMode::Commander
@@ -4406,7 +4932,11 @@ impl SessionManager {
 
     if !is_commander_stage {
       if let Some(stage_inst) = stage_clean {
-        sys_sections.push(format!("[Syarat tahap]\n{stage_inst}"));
+        // Aturan kejadian bebas ditambahkan sekali di bagian pengguna
+        // beserta daftar @anggota; jangan duplikasi dari instruksi tugas.
+        if !(is_free_event_task && stage_inst == Self::GROUP_FREE_EVENT_INSTRUCTION) {
+          sys_sections.push(format!("[Syarat tahap]\n{stage_inst}"));
+        }
       }
     }
     let include_note_section = !is_commander_stage || !(is_hark || hop_depth == 0);
@@ -4422,26 +4952,23 @@ impl SessionManager {
     let mut user_sections: Vec<String> = Vec::new();
     if let Some(ref qb) = quoted_block {
       user_sections.push(qb.clone());
-    } else {
-      for mb in &mentioned_blocks {
-        user_sections.push(mb.clone());
-      }
-      if !history_lines.is_empty() && (!is_commander_stage || hop_depth == 0) {
-        let history = history_lines
-          .into_iter()
-          .map(|(id, line)| {
-            context_ids.push(id.clone());
-            line
-          })
-          .collect::<Vec<_>>()
-          .join("\n");
-        if is_commander_stage && is_hark {
-          user_sections.push(format!("Konteks utuh diskusi sebelumnya:\n{history}"));
-        } else if is_hark {
-          user_sections.push(format!("Konteks utuh diskusi sebelumnya:\n{history}"));
-        } else {
-          user_sections.push(format!("[Konteks utuh pesan sebelumnya]\n{history}"));
-        }
+    }
+    for mb in &mentioned_blocks {
+      user_sections.push(mb.clone());
+    }
+    if !history_lines.is_empty() && (!is_commander_stage || hop_depth == 0) {
+      let history = history_lines
+        .into_iter()
+        .map(|(id, line)| {
+          context_ids.push(id.clone());
+          line
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+      if is_hark {
+        user_sections.push(format!("Konteks utuh diskusi sebelumnya:\n{history}"));
+      } else {
+        user_sections.push(format!("[Konteks utuh pesan sebelumnya]\n{history}"));
       }
     }
 
@@ -4480,6 +5007,37 @@ impl SessionManager {
       }
     }
 
+    if is_free_event_task {
+      let other_names = group
+        .members
+        .iter()
+        .filter(|m| *m != member_key)
+        .filter_map(|m| {
+          Self::resolve_member_alias_locked(&locked, m).map(|a| {
+            format!(
+              "@「{}」",
+              Self::format_disambiguated_member_mention_token(m, &a, &member_pairs)
+            )
+          })
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+      let mut instruction = Self::GROUP_FREE_EVENT_INSTRUCTION.to_string();
+      if !other_names.is_empty() {
+        instruction.push_str(&format!(
+          " Anggota yang bisa disebut persis dengan format itu: {other_names}. @all membangunkan semua anggota lain, jadi pakai hanya bila memang perlu semua."
+        ));
+      }
+      instruction.push_str(
+        " Jawab dalam bahasa Indonesia kecuali pengguna meminta bahasa lain.",
+      );
+      user_sections.push(if is_hark {
+        instruction
+      } else {
+        format!("[Aturan kejadian grup bebas]\n{instruction}")
+      });
+    }
+
     if is_commander_stage {
       if let Some(stage_inst) = stage_clean {
         user_sections.push(stage_inst.to_string());
@@ -4512,10 +5070,17 @@ impl SessionManager {
           user_sections.push(format!("[Papan grup terpin]\n{}", board.join("\n")));
         }
       }
-      user_sections.push(format!(
-        "[Pertanyaan saat ini]\n{}\n(Jawab langsung pertanyaan saat ini, jangan ulangi judul di atas)",
-        clean_question
-      ));
+      if is_ai_event_trigger {
+        user_sections.push(format!(
+          "[Pesan anggota yang menyebutmu]\n{}\n(Tanggapi pesan itu langsung, jangan ulangi judul di atas)",
+          clean_question
+        ));
+      } else {
+        user_sections.push(format!(
+          "[Pertanyaan saat ini]\n{}\n(Jawab langsung pertanyaan saat ini, jangan ulangi judul di atas)",
+          clean_question
+        ));
+      }
     }
 
       let system_section = sys_sections.join("\n\n");
@@ -4539,51 +5104,368 @@ impl SessionManager {
     if union == 0.0 { 0.0 } else { inter / union }
   }
 
-  pub(super) async fn finish_group_free_reply(
-    &self, app: &AppHandle, group_id: &str, msg_id: &str, user_msg_id: &str, started_ms: u64,
+  fn record_group_thread_participant_state(
+    group: &mut GroupChatRecord,
+    topic_id: Option<&str>,
+    member: &AccountKey,
+    is_participant: bool,
   ) {
-    let snap = {
-      let mut locked = self.inner.lock().await;
-      let Some(g_idx) = locked.store.group_chats.iter().position(|g| g.id == group_id) else { return };
-      let wait = now_ms().saturating_sub(started_ms);
-      let (content, sender, sender_name, status) = match locked.store.group_chats[g_idx].messages.iter().find(|m| m.id == msg_id) {
-        Some(m) => (m.content.clone(), m.sender.clone(), m.sender_name.clone(), m.status),
-        None => return,
-      };
-      if status != GroupReplyStatus::Done { return; }
-      let trimmed = content.trim();
-      let marker = if trimmed == "[[SETUJU]]" { Some("👍") } else if trimmed == "[[LEWATI]]" { Some("⏭️") } else { None };
-      let duplicate_of = if marker.is_none() && trimmed.chars().count() > 80 {
-        locked.store.group_chats[g_idx].messages.iter()
-          .filter(|m| m.id != msg_id && m.role == "assistant" && m.status == GroupReplyStatus::Done
-            && m.task.as_ref().is_some_and(|t| t.user_msg_id == user_msg_id)
-            && !m.content.trim().is_empty())
-          .find(|m| Self::group_reply_similarity(trimmed, &m.content) >= 0.82)
-          .map(|m| m.id.clone())
-      } else { None };
-      if let Some(m) = locked.store.group_chats[g_idx].messages.iter_mut().find(|m| m.id == msg_id) {
-        m.wait_ms = Some(wait);
-        if let Some(emoji) = marker {
-          m.content = if emoji == "👍" { "Setuju.".to_string() } else { "Lewati.".to_string() };
-          m.reactions.push(GroupReaction { emoji: emoji.to_string(), member: sender.clone(), member_name: sender_name.clone(), created_at_ms: now_ms() });
-        } else if let Some(dup_id) = duplicate_of.clone() {
-          m.duplicate_of = Some(dup_id);
-          m.content = "Setuju — sama dengan jawaban sebelumnya, tanpa tambahan.".to_string();
-          m.reactions.push(GroupReaction { emoji: "👍".to_string(), member: sender.clone(), member_name: sender_name.clone(), created_at_ms: now_ms() });
-        }
-        if let Some(sender_key) = sender.clone() {
-          if !m.read_by.contains(&sender_key) { m.read_by.push(sender_key); }
+    match topic_id {
+      Some(topic) => {
+        if let Some(topic_record) = group.topics.iter_mut().find(|t| t.id == topic) {
+          Self::apply_group_participant_state(
+            &mut topic_record.participants,
+            &mut topic_record.declined_participants,
+            member,
+            is_participant,
+          );
         }
       }
-      let metrics = &mut locked.store.group_chats[g_idx].metrics;
-      metrics.replies_done += 1;
-      metrics.total_wait_ms += wait;
-      metrics.wait_samples += 1;
-      if duplicate_of.is_some() { metrics.duplicates_blocked += 1; }
+      None => Self::apply_group_participant_state(
+        &mut group.general_participants,
+        &mut group.general_declined_participants,
+        member,
+        is_participant,
+      ),
+    }
+  }
+
+  fn add_group_trigger_reaction(
+    group: &mut GroupChatRecord,
+    trigger_id: &str,
+    emoji: &str,
+    member: &AccountKey,
+    member_name: &str,
+  ) {
+    if let Some(trigger) = group.messages.iter_mut().find(|m| m.id == trigger_id) {
+      if !trigger
+        .reactions
+        .iter()
+        .any(|r| r.emoji == emoji && r.member.as_ref() == Some(member))
+      {
+        trigger.reactions.push(GroupReaction {
+          emoji: emoji.to_string(),
+          member: Some(member.clone()),
+          member_name: member_name.to_string(),
+          created_at_ms: now_ms(),
+        });
+      }
+    }
+  }
+
+  // Selesai balasan bebas/terarah berbasis kejadian:
+  // - [[SETUJU]]/[[LEWATI]]/[[REAKSI:emoji]] dan duplikat mirip menjadi
+  //   reaksi pada pesan pemicu saja, placeholder dihapus (tidak ada
+  //   gelembung "Setuju."/"Lewati." dan yang diam tidak tampil antre).
+  // - [[PESAN_BARU]] memecah balasan jadi pesan Done berurutan.
+  // - Sebutan @anggota lain dalam bagian substantif membangunkan yang
+  //   disebut dengan reply_to bagian itu, idempoten per (pemicu, anggota).
+  // - Peserta/penolak utas dicatat persisten. Hentikan (stop_ver berubah)
+  //   tetap memproses reaksi/pecahan balasan yang sudah Done, tetapi
+  //   tidak menciptakan kejadian lanjutan apa pun.
+  pub(super) async fn finish_group_free_reply(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    user_msg_id: &str,
+    started_ms: u64,
+    stop_ver: u64,
+  ) {
+    let stopped = self.group_stop_version(group_id) != stop_ver;
+    let (snap, event_jobs) = {
+      let mut locked = self.inner.lock().await;
+      let Some(g_idx) = locked.store.group_chats.iter().position(|g| g.id == group_id) else {
+        return;
+      };
+      let Some(original) = locked.store.group_chats[g_idx]
+        .messages
+        .iter()
+        .find(|m| m.id == msg_id)
+        .cloned()
+      else {
+        return;
+      };
+      if original.status != GroupReplyStatus::Done
+        || !matches!(
+          original.kind,
+          GroupMessageKind::Free | GroupMessageKind::Directed
+        )
+        || original
+          .task
+          .as_ref()
+          .is_some_and(|t| t.kind != GroupTaskKind::Reply)
+        // wait_ms terisi berarti finish sudah pernah memproses balasan
+        // ini (retry membersihkannya lagi): jangan hitung/kejadian ganda.
+        || original.wait_ms.is_some()
+      {
+        return;
+      }
+      let Some(sender) = original.sender.clone() else {
+        return;
+      };
+      let eligible_members = Self::collect_group_eligible_members_locked(&locked, g_idx);
+      let sender_name = eligible_members
+        .iter()
+        .find(|(k, _)| k == &sender)
+        .map(|(_, a)| a.clone())
+        .unwrap_or_else(|| original.sender_name.clone());
+      let trigger_id = original
+        .reply_to_id
+        .clone()
+        .unwrap_or_else(|| user_msg_id.to_string());
+      let topic_id = original.topic_id.clone();
+      let parts = Self::parse_group_free_reply_parts(&original.content);
+      let text_parts: Vec<String> = parts
+        .iter()
+        .filter_map(|part| match part {
+          GroupFreeReplyPart::Text(text) => Some(text.clone()),
+          GroupFreeReplyPart::Reaction(_) => None,
+        })
+        .collect();
+      // Duplikat mirip dengan jawaban lain untuk pemicu yang sama:
+      // reaksi saja, bukan teks pengganti, dan sebutannya tidak
+      // membangunkan siapa pun karena teksnya tidak ditampilkan.
+      let is_duplicate = text_parts.len() == 1
+        && text_parts[0].chars().count() > 80
+        && locked.store.group_chats[g_idx].messages.iter().any(|m| {
+          m.id != msg_id
+            && m.role == "assistant"
+            && m.status == GroupReplyStatus::Done
+            && m.sender.as_ref() != Some(&sender)
+            && (m.reply_to_id.as_deref() == Some(trigger_id.as_str())
+              || m.task
+                .as_ref()
+                .is_some_and(|t| t.user_msg_id == user_msg_id))
+            && !m.content.trim().is_empty()
+            && Self::group_reply_similarity(&text_parts[0], &m.content) >= 0.82
+        });
+
+      let wait = now_ms().saturating_sub(started_ms);
+      let mut event_jobs: Vec<(AccountKey, String, String, u8)> = Vec::new();
+      {
+        let group = &mut locked.store.group_chats[g_idx];
+        group.metrics.replies_done += 1;
+        group.metrics.total_wait_ms += wait;
+        group.metrics.wait_samples += 1;
+        if is_duplicate {
+          group.metrics.duplicates_blocked += 1;
+        }
+
+        if is_duplicate || text_parts.is_empty() {
+          if is_duplicate {
+            Self::add_group_trigger_reaction(group, &trigger_id, "👍", &sender, &sender_name);
+            Self::record_group_thread_participant_state(
+              group,
+              topic_id.as_deref(),
+              &sender,
+              true,
+            );
+          } else if parts.is_empty() {
+            // Balasan kosong: diam, bukan peserta utas ini.
+            Self::record_group_thread_participant_state(
+              group,
+              topic_id.as_deref(),
+              &sender,
+              false,
+            );
+          } else {
+            for part in &parts {
+              if let GroupFreeReplyPart::Reaction(emoji) = part {
+                Self::add_group_trigger_reaction(
+                  group,
+                  &trigger_id,
+                  emoji,
+                  &sender,
+                  &sender_name,
+                );
+                Self::record_group_thread_participant_state(
+                  group,
+                  topic_id.as_deref(),
+                  &sender,
+                  emoji != "⏭️",
+                );
+              }
+            }
+          }
+          group.messages.retain(|m| m.id != msg_id);
+        } else {
+          // Reaksi campuran dan keadaan peserta mengikuti urutan bagian.
+          for part in &parts {
+            match part {
+              GroupFreeReplyPart::Text(_) => Self::record_group_thread_participant_state(
+                group,
+                topic_id.as_deref(),
+                &sender,
+                true,
+              ),
+              GroupFreeReplyPart::Reaction(emoji) => {
+                Self::add_group_trigger_reaction(
+                  group,
+                  &trigger_id,
+                  emoji,
+                  &sender,
+                  &sender_name,
+                );
+                Self::record_group_thread_participant_state(
+                  group,
+                  topic_id.as_deref(),
+                  &sender,
+                  emoji != "⏭️",
+                );
+              }
+            }
+          }
+
+          // Bagian pertama memakai placeholder asal; bagian berikutnya
+          // pesan Done baru tepat sesudahnya, berurutan.
+          let mut part_ids: Vec<String> = Vec::with_capacity(text_parts.len());
+          let mut insert_at = group
+            .messages
+            .iter()
+            .position(|m| m.id == msg_id)
+            .unwrap_or(group.messages.len());
+          for (offset, text) in text_parts.iter().enumerate() {
+            let targets = Self::ai_event_targets_for_part(text, &eligible_members, &sender);
+            if offset == 0 {
+              if let Some(message) = group.messages.iter_mut().find(|m| m.id == msg_id) {
+                message.content = text.clone();
+                message.mentions = targets;
+                message.wait_ms = Some(wait);
+                if !message.read_by.contains(&sender) {
+                  message.read_by.push(sender.clone());
+                }
+              }
+              part_ids.push(msg_id.to_string());
+            } else {
+              let part_id = Uuid::new_v4().hyphenated().to_string();
+              let mut part_message = original.clone();
+              part_message.id = part_id.clone();
+              part_message.content = text.clone();
+              part_message.created_at_ms = original.created_at_ms + offset as u64;
+              part_message.status = GroupReplyStatus::Done;
+              part_message.error = None;
+              part_message.stage_label = None;
+              part_message.auto_routed_channel = None;
+              part_message.media = Vec::new();
+              part_message.pending_approval = None;
+              part_message.remote_id = None;
+              part_message.note_actions = Vec::new();
+              part_message.mentions = targets;
+              part_message.reactions = Vec::new();
+              part_message.read_by = vec![sender.clone()];
+              part_message.duplicate_of = None;
+              part_message.wait_ms = None;
+              if let Some(task) = part_message.task.as_mut() {
+                task.prompt = text.clone();
+                task.instruction = Some(Self::GROUP_FREE_EVENT_INSTRUCTION.to_string());
+              }
+              insert_at += 1;
+              group.messages.insert(insert_at, part_message);
+              part_ids.push(part_id);
+            }
+          }
+
+          if !stopped {
+            for (part_id, text) in part_ids.iter().zip(text_parts.iter()) {
+              let targets = Self::ai_event_targets_for_part(text, &eligible_members, &sender);
+              for target in targets {
+                if Self::group_event_already_woken(&group.messages, part_id, &target) {
+                  continue;
+                }
+                let alias = eligible_members
+                  .iter()
+                  .find(|(k, _)| k == &target)
+                  .map(|(_, a)| a.clone())
+                  .unwrap_or_default();
+                let reply_msg_id = Uuid::new_v4().hyphenated().to_string();
+                let mut task_obj =
+                  GroupReplyTask::new(user_msg_id, text, GroupTaskKind::Reply);
+                task_obj.instruction = Some(Self::GROUP_FREE_EVENT_INSTRUCTION.to_string());
+                task_obj.task_card_id = original
+                  .task
+                  .as_ref()
+                  .and_then(|t| t.task_card_id.clone());
+                group.messages.push(GroupChatMessage {
+                  id: reply_msg_id.clone(),
+                  role: "assistant".to_string(),
+                  sender: Some(target.clone()),
+                  sender_name: alias,
+                  content: String::new(),
+                  created_at_ms: now_ms(),
+                  status: GroupReplyStatus::Queued,
+                  targets: Vec::new(),
+                  error: None,
+                  stage_label: None,
+                  hop_depth: original.hop_depth.saturating_add(1),
+                  auto_routed_channel: None,
+                  media: Vec::new(),
+                  pending_approval: None,
+                  remote_id: None,
+                  note_actions: Vec::new(),
+                  reply_to_id: Some(part_id.clone()),
+                  task: Some(Box::new(task_obj)),
+                  kind: GroupMessageKind::Directed,
+                  topic_id: topic_id.clone(),
+                  mentions: Vec::new(),
+                  reactions: Vec::new(),
+                  read_by: Vec::new(),
+                  duplicate_of: None,
+                  wait_ms: None,
+                  ..Default::default()
+                });
+                event_jobs.push((
+                  target,
+                  reply_msg_id,
+                  text.clone(),
+                  original.hop_depth.saturating_add(1),
+                ));
+              }
+            }
+          }
+        }
+      }
       locked.persist_or_notify(MessageWrites::All);
-      Self::snapshot_from_locked(&locked)
+      (Self::snapshot_from_locked(&locked), event_jobs)
     };
     self.emit_snapshot(app, &snap);
+
+    for (member_key, reply_msg_id, raw_content, hop_depth) in event_jobs {
+      if self.group_stop_version(group_id) != stop_ver {
+        break;
+      }
+      let mgr = Arc::clone(self);
+      let app_handle = app.clone();
+      let gid = group_id.to_string();
+      let uid = user_msg_id.to_string();
+      tauri::async_runtime::spawn(async move {
+        let started = now_ms();
+        let _ = mgr
+          .run_group_member_turn_with_failover(
+            &app_handle,
+            &gid,
+            &member_key,
+            &reply_msg_id,
+            &uid,
+            &raw_content,
+            Some(Self::GROUP_FREE_EVENT_INSTRUCTION),
+            None,
+            None,
+            hop_depth,
+            None,
+          )
+          .await;
+        mgr.finish_group_free_reply(
+          &app_handle,
+          &gid,
+          &reply_msg_id,
+          &uid,
+          started,
+          stop_ver,
+        )
+        .await;
+      });
+    }
   }
 
   pub async fn group_room_action(
@@ -4620,7 +5502,7 @@ impl SessionManager {
         "create_topic" => {
           let title = text("title"); if title.is_empty() { return Err("Judul utas kosong".to_string()); }
           let id = Uuid::new_v4().hyphenated().to_string();
-          group.topics.push(GroupTopic { id: id.clone(), title, created_at_ms: ts, archived: false });
+          group.topics.push(GroupTopic { id: id.clone(), title, created_at_ms: ts, archived: false, ..Default::default() });
           group.active_topic_id = Some(id);
         }
         "select_topic" => {

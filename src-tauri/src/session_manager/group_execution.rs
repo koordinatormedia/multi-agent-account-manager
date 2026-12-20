@@ -143,23 +143,62 @@ impl SessionManager {
       return None;
     };
     let followup_atts = crate::desktop_tools::take_group_followup_attachments(msg_id);
-    let user_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = if !followup_atts.is_empty() {
-      followup_atts
+    let turn_atts = if !followup_atts.is_empty() {
+      TurnAttachments {
+        uploads: followup_atts
+          .into_iter()
+          .map(|att| (att, PathBuf::new()))
+          .collect(),
+        ..Default::default()
+      }
     } else {
       let should_attach_uploads = self
         .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, attachment.is_some())
         .await;
       if should_attach_uploads {
         self
-          .load_user_turn_attachments(group_id, user_msg_id)
+          .load_user_turn_attachments(group_id, user_msg_id, member_key)
           .await
-          .into_iter()
-          .map(|(att, _)| att)
-          .collect()
       } else {
-        Vec::new()
+        TurnAttachments::default()
       }
     };
+    let user_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = turn_atts
+      .uploads
+      .iter()
+      .map(|(att, _)| att.clone())
+      .collect();
+    // Penanda jujur yang ditempel ke pesan hasil: kegagalan muat,
+    // berkas owner yang ditahan, dan penyedia yang tidak menerima
+    // berkas sebagai lampiran (Dot/Cue/Xiaodou hanya menerima teks).
+    let mut attachment_notices: Vec<String> = Vec::new();
+    if let Some(notice) =
+      Self::attachment_notice(&turn_atts.failures, &turn_atts.blocked_owner)
+    {
+      attachment_notices.push(notice);
+    }
+    let provider_receives_files = member_key.provider_id.is_muse()
+      || member_key.provider_id.is_gemini()
+      || member_key.provider_id.is_hark();
+    if !user_uploads.is_empty() && !provider_receives_files {
+      let provider_label = if member_key.provider_id.is_dot() {
+        "ChatGPT/Dot"
+      } else if member_key.provider_id.is_cue() {
+        "Cue"
+      } else if member_key.provider_id.is_xiaodou() {
+        "Xiaodou"
+      } else {
+        "penyedia ini"
+      };
+      attachment_notices.push(format!(
+        "⚠️ Lampiran tidak diterima {provider_label} sebagai berkas ({}); yang terkirim hanya teks/ekstrak dokumen.",
+        user_uploads
+          .iter()
+          .map(|u| u.name.as_str())
+          .collect::<Vec<_>>()
+          .join(", ")
+      ));
+    }
     let doc_block_opt = if !user_uploads.is_empty() {
       crate::doc_extract::format_extracted_documents_block(&user_uploads)
     } else {
@@ -428,11 +467,12 @@ impl SessionManager {
       let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
         Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
       };
-      let result = crate::protocol_dot::send_and_stream_reply_with_meta(
+      let result = crate::protocol_dot::send_and_stream_reply_with_meta_attachments(
         &dot_profile_dir,
         proxy_url.as_ref(),
         &cookie_header,
         &dot_prompt,
+        &user_uploads,
         bound_thread_url.as_deref(),
         Some(prog_tx.clone()),
         Some(&checkpoint),
@@ -554,6 +594,18 @@ impl SessionManager {
             .update_group_message_media(app, group_id, msg_id, cached_media)
             .await;
         }
+        // Unggahan ke anggota berhasil hanya bila penyedia memang
+        // menerima berkas; catat opened_by (sekaligus dedup versi).
+        if provider_receives_files && !turn_atts.shared_file_ids.is_empty() {
+          self
+            .mark_shared_files_opened(app, group_id, member_key, &turn_atts.shared_file_ids)
+            .await;
+        }
+        let clean_text = if attachment_notices.is_empty() {
+          clean_text
+        } else {
+          format!("{}\n\n{}", attachment_notices.join("\n"), clean_text)
+        };
         let updated_done = self
           .update_group_message_state(
             app,
@@ -1312,11 +1364,14 @@ impl SessionManager {
     let should_attach_uploads = self
       .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, false)
       .await;
-    let user_uploads_with_paths = if should_attach_uploads {
-      self.load_user_turn_attachments(group_id, user_msg_id).await
+    let turn_atts = if should_attach_uploads {
+      self
+        .load_user_turn_attachments(group_id, user_msg_id, member_key)
+        .await
     } else {
-      Vec::new()
+      TurnAttachments::default()
     };
+    let user_uploads_with_paths = &turn_atts.uploads;
 
     if !self
       .update_group_message_state(
@@ -1514,6 +1569,17 @@ impl SessionManager {
             .update_group_message_media(app, group_id, msg_id, ext_media)
             .await;
         }
+        // OpenAI API menerima lampiran; CLI lokal menerima jalur berkas.
+        if !turn_atts.shared_file_ids.is_empty() {
+          self
+            .mark_shared_files_opened(app, group_id, member_key, &turn_atts.shared_file_ids)
+            .await;
+        }
+        let clean_text =
+          match Self::attachment_notice(&turn_atts.failures, &turn_atts.blocked_owner) {
+            Some(notice) => format!("{notice}\n\n{clean_text}"),
+            None => clean_text,
+          };
         let updated_done = self
           .update_group_message_state(
             app,
@@ -1594,39 +1660,57 @@ impl SessionManager {
     }
   }
 
+  /// Tempel berkas di WebView; kembalikan nama berkas yang GAGAL
+  /// ditempel/terkonfirmasi (kosong = semua berhasil). Kegagalan
+  /// tidak boleh diabaikan pemanggil.
   #[cfg(desktop)]
   pub(super) async fn try_attach_binary_files_in_webview(
     wv: &tauri::Webview,
     adapter: &SiteAdapterConfig,
     uploads: &[crate::protocol_client::DirectUploadAttachment],
-  ) -> bool {
+  ) -> Vec<String> {
     if uploads.is_empty() {
-      return true;
+      return Vec::new();
     }
     use base64::Engine as _;
+    let mut failed: Vec<String> = Vec::new();
     let mut ready_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = Vec::new();
     for att in uploads {
       if !att.data_base64.trim().is_empty() {
         if att.data_base64.len() <= 70_000_000 {
           ready_uploads.push(att.clone());
+        } else {
+          failed.push(format!("{}: terlalu besar untuk ditempel di WebView", att.name));
         }
         continue;
       }
-      if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(meta) = std::fs::metadata(lp) {
-          if meta.is_file() && meta.len() <= 50 * 1024 * 1024 {
-            if let Ok(bytes) = std::fs::read(lp) {
-              let mut cloned = att.clone();
-              cloned.data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-              cloned.size = bytes.len();
-              ready_uploads.push(cloned);
-            }
+      let loaded = att
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|lp| {
+          let meta = std::fs::metadata(lp).ok()?;
+          if !meta.is_file() || meta.len() > 50 * 1024 * 1024 {
+            return None;
           }
+          std::fs::read(lp).ok()
+        });
+      match loaded {
+        Some(bytes) => {
+          let mut cloned = att.clone();
+          cloned.data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+          cloned.size = bytes.len();
+          ready_uploads.push(cloned);
         }
+        None => failed.push(format!(
+          "{}: berkas lokal hilang/terlalu besar, gagal ditempel di WebView",
+          att.name
+        )),
       }
     }
     if ready_uploads.is_empty() {
-      return false;
+      return failed;
     }
 
     let total_b64: usize = ready_uploads.iter().map(|u| u.data_base64.len()).sum();
@@ -1642,6 +1726,7 @@ impl SessionManager {
           .map(|u| u.name.as_str())
           .unwrap_or("");
         let check_js = build_group_check_attached_js(adapter, last_name);
+        let mut confirmed = false;
         for _ in 0..12 {
           tokio::time::sleep(std::time::Duration::from_millis(450)).await;
           if Self::eval_json_callback(wv, &check_js)
@@ -1649,36 +1734,53 @@ impl SessionManager {
             .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
             .unwrap_or(false)
           {
+            confirmed = true;
             break;
           }
         }
-        return true;
+        if !confirmed {
+          for att in &ready_uploads {
+            failed.push(format!(
+              "{}: tempelan WebView tidak terkonfirmasi tampil",
+              att.name
+            ));
+          }
+        }
+        return failed;
       }
     }
 
-    let mut any_ok = false;
     for att in &ready_uploads {
       let attach_js = build_group_attach_binary_file_js(adapter, att);
       let dispatched = Self::eval_json_callback(wv, &attach_js)
         .await
         .and_then(|v| v.get("dispatched").and_then(|b| b.as_bool()))
         .unwrap_or(false);
-      if dispatched {
-        any_ok = true;
-        let check_js = build_group_check_attached_js(adapter, &att.name);
-        for _ in 0..8 {
-          tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-          if Self::eval_json_callback(wv, &check_js)
-            .await
-            .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
-            .unwrap_or(false)
-          {
-            break;
-          }
+      if !dispatched {
+        failed.push(format!("{}: gagal ditempel di WebView", att.name));
+        continue;
+      }
+      let check_js = build_group_check_attached_js(adapter, &att.name);
+      let mut confirmed = false;
+      for _ in 0..8 {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        if Self::eval_json_callback(wv, &check_js)
+          .await
+          .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
+          .unwrap_or(false)
+        {
+          confirmed = true;
+          break;
         }
       }
+      if !confirmed {
+        failed.push(format!(
+          "{}: tempelan WebView tidak terkonfirmasi tampil",
+          att.name
+        ));
+      }
     }
-    any_ok
+    failed
   }
 
   #[cfg(desktop)]
@@ -1870,9 +1972,21 @@ impl SessionManager {
       };
 
       let mut effective_prompt_text = prompt_text;
+      // Penanda kegagalan lampiran WebView, ditempel ke pesan hasil.
+      let mut attachment_notices: Vec<String> = Vec::new();
+      let mut webview_shared_ids: Vec<String> = Vec::new();
       if let Some(att) = attachment {
         let attached_ok = Self::try_attach_file_in_webview(&wv, &adapter, att).await;
         if !attached_ok {
+          attachment_notices.push(format!(
+            "⚠️ Lampiran {} gagal ditempel di WebView; yang terkirim hanya teks{}",
+            att.filename,
+            if fallback_stage_instruction.is_some() {
+              " (isi bahan disertakan sebagai teks)"
+            } else {
+              ""
+            }
+          ));
           if let Some(fb_stage) = fallback_stage_instruction {
             if let Some((_, _, fb_prompt, fb_fingerprint, fb_context_ids)) = self
               .build_turn_prompt_for_member(
@@ -1897,14 +2011,29 @@ impl SessionManager {
         .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, false)
         .await
       {
-        let uploads: Vec<crate::protocol_client::DirectUploadAttachment> = self
-          .load_user_turn_attachments(group_id, user_msg_id)
-          .await
-          .into_iter()
-          .map(|(att, _)| att)
+        let turn_atts = self
+          .load_user_turn_attachments(group_id, user_msg_id, member_key)
+          .await;
+        if let Some(notice) =
+          Self::attachment_notice(&turn_atts.failures, &turn_atts.blocked_owner)
+        {
+          attachment_notices.push(notice);
+        }
+        let uploads: Vec<crate::protocol_client::DirectUploadAttachment> = turn_atts
+          .uploads
+          .iter()
+          .map(|(att, _)| att.clone())
           .collect();
         if !uploads.is_empty() {
-          let _ = Self::try_attach_binary_files_in_webview(&wv, &adapter, &uploads).await;
+          let failed = Self::try_attach_binary_files_in_webview(&wv, &adapter, &uploads).await;
+          if failed.is_empty() {
+            webview_shared_ids = turn_atts.shared_file_ids.clone();
+          } else {
+              attachment_notices.push(format!(
+              "⚠️ Lampiran tidak terkirim sebagai berkas: {}",
+              failed.join("; ")
+            ));
+          }
         }
       }
 
@@ -2150,6 +2279,16 @@ impl SessionManager {
                 .update_group_message_media(app, group_id, msg_id, cached_media)
                 .await;
             }
+            if !webview_shared_ids.is_empty() {
+              self
+                .mark_shared_files_opened(app, group_id, member_key, &webview_shared_ids)
+                .await;
+            }
+            let clean_text = if attachment_notices.is_empty() {
+              clean_text
+            } else {
+              format!("{}\n\n{}", attachment_notices.join("\n"), clean_text)
+            };
             let updated_done = self
               .update_group_message_state(
                 app,
@@ -3013,12 +3152,31 @@ impl SessionManager {
     // tetap mematikan rantai ini dan tidak ada giliran baru yang spawn.
     let mut turn_number: usize = hop_depth as usize + 1;
     let mut consecutive_failures: usize = 0;
-    // Satu putaran utuh memegang kunci giliran grup: satu akun aktif pada
-    // satu waktu dan putaran pesan berikutnya antre, tidak berebut.
+    // Satu putaran utuh memegang kunci giliran per (grup, topik): rapat
+    // di utas berbeda berjalan paralel, rapat di utas yang sama antre
+    // dan tidak berebut. Utas umum memakai kunci topik kosong.
     let turn_lock = {
       let mut locked = self.inner.lock().await;
+      let topic_id = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| {
+          g.messages
+            .iter()
+            .find(|m| m.id == msg_id)
+            .and_then(|m| m.topic_id.clone())
+            .or_else(|| {
+              g.messages
+                .iter()
+                .find(|m| m.id == user_msg_id)
+                .and_then(|m| m.topic_id.clone())
+            })
+        });
+      let lock_key = format!("{group_id}\u{1f}{}", topic_id.as_deref().unwrap_or(""));
       locked.group_turn_locks.retain(|_, lock| lock.strong_count() > 0);
-      let entry = locked.group_turn_locks.entry(group_id.clone()).or_default();
+      let entry = locked.group_turn_locks.entry(lock_key).or_default();
       entry.upgrade().unwrap_or_else(|| {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         *entry = Arc::downgrade(&lock);
@@ -3229,21 +3387,31 @@ impl SessionManager {
       };
 
       let ts = now_ms();
-      let Some((msg_media, msg_sender_name, linked_card_id, msg_task_kind, msg_status, msg_error)) =
-        locked.store.group_chats[g_idx]
-          .messages
-          .iter()
-          .find(|message| message.id == msg_id)
-          .map(|message| {
-            (
-              message.media.clone(),
-              message.sender_name.clone(),
-              message.task.as_ref().and_then(|t| t.task_card_id.clone()),
-              message.task.as_ref().map(|t| t.kind),
-              message.status,
-              message.error.clone(),
-            )
-          })
+      let Some((
+        msg_media,
+        msg_sender_name,
+        linked_card_id,
+        msg_task_kind,
+        msg_status,
+        msg_error,
+        msg_kind,
+        msg_topic_id,
+      )) = locked.store.group_chats[g_idx]
+        .messages
+        .iter()
+        .find(|message| message.id == msg_id)
+        .map(|message| {
+          (
+            message.media.clone(),
+            message.sender_name.clone(),
+            message.task.as_ref().and_then(|t| t.task_card_id.clone()),
+            message.task.as_ref().map(|t| t.kind),
+            message.status,
+            message.error.clone(),
+            message.kind,
+            message.topic_id.clone(),
+          )
+        })
       else {
         break;
       };
@@ -3731,11 +3899,20 @@ impl SessionManager {
             pending_approval: None,
             remote_id: None,
             note_actions: Vec::new(),
-            reply_to_id: None,
+            // Hop mewarisi kind/topic giliran sebelumnya, membalas
+            // pesan penjawab sebelumnya, dan mencatat sebutan eksplisit
+            // yang memilih target ini (rotasi biasa tanpa sebutan).
+            reply_to_id: Some(msg_id.clone()),
             task: Some(Box::new(next_task)),
-
-                                                          ..Default::default()
-                                                        });
+            kind: msg_kind,
+            topic_id: msg_topic_id.clone(),
+            mentions: if explicit_handoff_used {
+              vec![target_key.clone()]
+            } else {
+              Vec::new()
+            },
+            ..Default::default()
+          });
           spawned.push((target_key, reply_msg_id, relay_prompt.clone(), Some(next_hop)));
         }
 

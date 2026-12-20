@@ -1540,6 +1540,15 @@ pub struct GroupTopic {
   pub created_at_ms: u64,
   #[serde(default)]
   pub archived: bool,
+  // Peserta utas bebas berbasis kejadian: anggota yang sudah menjawab
+  // substantif/setuju/reaksi di utas ini. Yang [[LEWATI]] masuk daftar
+  // declined dan tidak dibangunkan lagi di utas ini kecuali disebut,
+  // dibalas, atau ditugaskan eksplisit. Data lama tanpa field ini
+  // diturunkan dari riwayat pesan oleh router.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub participants: Vec<AccountKey>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub declined_participants: Vec<AccountKey>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1711,6 +1720,11 @@ pub struct GroupChatRecord {
   pub topics: Vec<GroupTopic>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub active_topic_id: Option<String>,
+  // Sama seperti peserta per-utas, tetapi untuk utas umum (tanpa topik).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub general_participants: Vec<AccountKey>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub general_declined_participants: Vec<AccountKey>,
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub agenda: String,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]

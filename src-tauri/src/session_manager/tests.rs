@@ -2677,3 +2677,284 @@
     assert_eq!(preview.chars().count(), 1500);
     let _ = std::fs::remove_dir_all(&tmp);
   }
+
+  use super::group_chat::GroupFreeReplyPart;
+
+  fn group_event_test_key(uuid: &str) -> AccountKey {
+    AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    }
+  }
+
+  #[test]
+  fn group_event_router_announcement_directed_reply_and_free_participants() {
+    let a = group_event_test_key("a");
+    let b = group_event_test_key("b");
+    let c = group_event_test_key("c");
+    let eligible = vec![a.clone(), b.clone(), c.clone()];
+
+    // Pengumuman tidak membangunkan siapa pun, walau ada sebutan/reply.
+    assert!(SessionManager::route_group_event_targets(
+      GroupMessageKind::Announcement,
+      &eligible,
+      &[a.clone()],
+      true,
+      Some(&b),
+      &[a.clone()],
+      &[],
+      Some(&c),
+    )
+    .is_empty());
+
+    // Terarah + reply saja sah: hanya penulis yang dikutip.
+    assert_eq!(
+      SessionManager::route_group_event_targets(
+        GroupMessageKind::Directed,
+        &eligible,
+        &[],
+        false,
+        Some(&b),
+        &[a.clone()],
+        &[],
+        Some(&c),
+      ),
+      vec![b.clone()]
+    );
+
+    // Bebas + sebutan/target/reply: hanya itu, bukan peserta lain.
+    assert_eq!(
+      SessionManager::route_group_event_targets(
+        GroupMessageKind::Free,
+        &eligible,
+        &[a.clone()],
+        false,
+        Some(&b),
+        &[c.clone()],
+        &[],
+        Some(&c),
+      ),
+      vec![a.clone(), b.clone()]
+    );
+
+    // Bebas tanpa sebutan: peserta utas + koordinator; yang [[LEWATI]]
+    // tidak dibangunkan lagi.
+    assert_eq!(
+      SessionManager::route_group_event_targets(
+        GroupMessageKind::Free,
+        &eligible,
+        &[],
+        false,
+        None,
+        &[a.clone(), b.clone()],
+        &[b.clone()],
+        Some(&c),
+      ),
+      vec![a.clone(), c.clone()]
+    );
+
+    // Utas/umum baru: semua eligible diundang sekali sebagai opt-in.
+    assert_eq!(
+      SessionManager::route_group_event_targets(
+        GroupMessageKind::Free,
+        &eligible,
+        &[],
+        false,
+        None,
+        &[],
+        &[],
+        Some(&c),
+      ),
+      eligible
+    );
+
+    // Semua sudah [[LEWATI]] dan koordinator ikut menolak: diam, tidak
+    // ada undangan ulang.
+    assert!(SessionManager::route_group_event_targets(
+      GroupMessageKind::Free,
+      &eligible,
+      &[],
+      false,
+      None,
+      &[],
+      &[a.clone(), b.clone(), c.clone()],
+      Some(&c),
+    )
+    .is_empty());
+  }
+
+  #[test]
+  fn group_free_reply_parts_split_and_reactions() {
+    assert_eq!(
+      SessionManager::parse_group_free_reply_parts(
+        "Pesan pertama.\n[[PESAN_BARU]]\nPesan kedua @Bima, tolong cek."
+      ),
+      vec![
+        GroupFreeReplyPart::Text("Pesan pertama.".to_string()),
+        GroupFreeReplyPart::Text("Pesan kedua @Bima, tolong cek.".to_string()),
+      ]
+    );
+    assert_eq!(
+      SessionManager::parse_group_free_reply_parts("[[SETUJU]]"),
+      vec![GroupFreeReplyPart::Reaction("👍".to_string())]
+    );
+    assert_eq!(
+      SessionManager::parse_group_free_reply_parts("[[LEWATI]]"),
+      vec![GroupFreeReplyPart::Reaction("⏭️".to_string())]
+    );
+    assert_eq!(
+      SessionManager::parse_group_free_reply_parts("[[REAKSI:🔥]]"),
+      vec![GroupFreeReplyPart::Reaction("🔥".to_string())]
+    );
+    // Penanda di tengah kalimat bukan reaksi; pemisah harus baris sendiri.
+    assert_eq!(
+      SessionManager::parse_group_free_reply_parts("Saya [[SETUJU]] dengan itu [[PESAN_BARU]] lanjut"),
+      vec![GroupFreeReplyPart::Text(
+        "Saya [[SETUJU]] dengan itu [[PESAN_BARU]] lanjut".to_string()
+      )]
+    );
+    assert!(SessionManager::parse_group_free_reply_parts("[[PESAN_BARU]]\n").is_empty());
+  }
+
+  #[test]
+  fn group_thread_participants_derive_from_legacy_history_per_thread() {
+    let a = group_event_test_key("a");
+    let b = group_event_test_key("b");
+    let c = group_event_test_key("c");
+    let substantive = |id: &str, sender: &AccountKey, topic: Option<&str>| GroupChatMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      sender: Some(sender.clone()),
+      content: "Jawaban substantif.".to_string(),
+      status: GroupReplyStatus::Done,
+      topic_id: topic.map(ToString::to_string),
+      ..Default::default()
+    };
+    let mut trigger = GroupChatMessage {
+      id: "u1".to_string(),
+      role: "user".to_string(),
+      content: "Halo utas".to_string(),
+      status: GroupReplyStatus::Done,
+      topic_id: Some("t1".to_string()),
+      ..Default::default()
+    };
+    trigger.reactions = vec![
+      GroupReaction {
+        emoji: "⏭️".to_string(),
+        member: Some(b.clone()),
+        member_name: "B".to_string(),
+        created_at_ms: 2,
+      },
+      GroupReaction {
+        emoji: "👍".to_string(),
+        member: Some(c.clone()),
+        member_name: "C".to_string(),
+        created_at_ms: 3,
+      },
+    ];
+    let messages = vec![
+      trigger,
+      substantive("m1", &a, Some("t1")),
+      substantive("m2", &b, Some("t2")),
+      substantive("m3", &b, None),
+    ];
+
+    let (participants, declined) =
+      SessionManager::derive_group_thread_participants(&messages, Some("t1"), &[], &[]);
+    assert_eq!(participants, vec![c.clone(), a.clone()]);
+    assert_eq!(declined, vec![b.clone()]);
+
+    // Pesan lama tanpa topic hanya peserta utas umum.
+    let (general_participants, general_declined) =
+      SessionManager::derive_group_thread_participants(&messages, None, &[], &[]);
+    assert_eq!(general_participants, vec![b.clone()]);
+    assert!(general_declined.is_empty());
+
+    // Daftar tersimpan menimpa turunan riwayat: b disebut lagi dan
+    // menjawab, jadi peserta lagi dan keluar dari daftar penolak.
+    let (participants, declined) = SessionManager::derive_group_thread_participants(
+      &messages,
+      Some("t1"),
+      &[b.clone()],
+      &[],
+    );
+    assert!(participants.contains(&b));
+    assert!(declined.is_empty());
+  }
+
+  #[test]
+  fn group_ai_event_targets_mention_all_self_and_idempotency() {
+    let a = group_event_test_key("a");
+    let b = group_event_test_key("b");
+    let c = group_event_test_key("c");
+    let members = vec![
+      (a.clone(), "Andi".to_string()),
+      (b.clone(), "Bima".to_string()),
+      (c.clone(), "Citra".to_string()),
+    ];
+
+    assert_eq!(
+      SessionManager::ai_event_targets_for_part("@Bima tolong cek bagian ini", &members, &a),
+      vec![b.clone()]
+    );
+    // Menyebut diri sendiri tidak membangunkan diri sendiri.
+    assert!(SessionManager::ai_event_targets_for_part("@Andi catatan untukku", &members, &a)
+      .is_empty());
+    // Tanpa sebutan berhenti alami.
+    assert!(SessionManager::ai_event_targets_for_part("Selesai dari saya.", &members, &a)
+      .is_empty());
+    // @all dari AI = semua kecuali pengirim.
+    assert_eq!(
+      SessionManager::ai_event_targets_for_part("@all mohon tanggapan", &members, &a),
+      vec![b.clone(), c.clone()]
+    );
+
+    let placeholder = GroupChatMessage {
+      id: "p1".to_string(),
+      role: "assistant".to_string(),
+      sender: Some(b.clone()),
+      status: GroupReplyStatus::Queued,
+      reply_to_id: Some("trigger-1".to_string()),
+      ..Default::default()
+    };
+    let mut reacted_trigger = GroupChatMessage {
+      id: "trigger-2".to_string(),
+      role: "assistant".to_string(),
+      sender: Some(a.clone()),
+      content: "@Citra?".to_string(),
+      status: GroupReplyStatus::Done,
+      ..Default::default()
+    };
+    reacted_trigger.reactions.push(GroupReaction {
+      emoji: "👍".to_string(),
+      member: Some(c.clone()),
+      member_name: "Citra".to_string(),
+      created_at_ms: 1,
+    });
+    let messages = vec![placeholder, reacted_trigger];
+    assert!(SessionManager::group_event_already_woken(
+      &messages, "trigger-1", &b
+    ));
+    assert!(SessionManager::group_event_already_woken(
+      &messages, "trigger-2", &c
+    ));
+    assert!(!SessionManager::group_event_already_woken(
+      &messages, "trigger-1", &c
+    ));
+    assert!(!SessionManager::group_event_already_woken(
+      &messages, "trigger-3", &b
+    ));
+  }
+
+  #[test]
+  fn group_participant_fields_default_for_legacy_data() {
+    let topic: GroupTopic =
+      serde_json::from_str(r#"{"id":"t1","title":"Utas lama"}"#).unwrap();
+    assert!(topic.participants.is_empty());
+    assert!(topic.declined_participants.is_empty());
+
+    let group: GroupChatRecord =
+      serde_json::from_str(r#"{"id":"g1","name":"Grup lama"}"#).unwrap();
+    assert!(group.general_participants.is_empty());
+    assert!(group.general_declined_participants.is_empty());
+  }

@@ -619,15 +619,20 @@ fn extract_pdf_fallback_text(bytes: &[u8]) -> Option<String> {
 }
 
 pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
-  if let Some(pre) = att
+  // Teks pratinjau UI (text_preview, dipotong 1.500 char di cache) sering
+  // terbawa sebagai extracted_text. Bila bytes berkas masih bisa dibaca,
+  // ekstrak ulang dari bytes agar dokumen tidak terpotong pratinjau;
+  // extracted_text bawaan hanya cadangan bila bytes tidak terbaca atau
+  // ekstraksi dari bytes gagal (mis. PDF hasil pindai).
+  let pre_extracted = att
     .extracted_text
     .as_deref()
     .map(str::trim)
     .filter(|s| !s.is_empty())
-  {
-    return Some(clip_with_notice(pre, MAX_CHARS_PER_DOC));
-  }
-  let bytes = load_attachment_bytes(att)?;
+    .map(|s| clip_with_notice(s, MAX_CHARS_PER_DOC));
+  let Some(bytes) = load_attachment_bytes(att) else {
+    return pre_extracted;
+  };
   let ext = file_ext_lower(&att.name);
   let mime = att.mime_type.trim().to_ascii_lowercase();
   let raw = if ext == "docx" || mime.contains("wordprocessingml") {
@@ -645,8 +650,11 @@ pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
     decode_plain_text(&bytes)
   } else {
     None
-  }?;
-  Some(clip_with_notice(&raw, MAX_CHARS_PER_DOC))
+  };
+  match raw {
+    Some(raw) => Some(clip_with_notice(&raw, MAX_CHARS_PER_DOC)),
+    None => pre_extracted,
+  }
 }
 
 pub fn format_extracted_documents_block(attachments: &[DirectUploadAttachment]) -> Option<String> {
@@ -800,7 +808,23 @@ mod tests {
   }
 
   #[test]
-  fn prefers_pre_extracted_text_and_clips_long_docs() {
+  fn reextracts_from_bytes_instead_of_truncated_preview() {
+    let full = "isi dokumen lengkap ".repeat(200);
+    let att = DirectUploadAttachment {
+      name: "catatan.txt".to_string(),
+      mime_type: "text/plain".to_string(),
+      data_base64: base64::engine::general_purpose::STANDARD.encode(full.as_bytes()),
+      size: full.len(),
+      local_path: None,
+      // Pratinjau UI 1.500 char yang terbawa dari cache.
+      extracted_text: Some(full.chars().take(1_500).collect()),
+    };
+    let res = extract_attachment_text(&att).expect("extract from bytes");
+    assert!(res.chars().count() > 1_500, "dokumen terpotong pratinjau: {}", res.chars().count());
+  }
+
+  #[test]
+  fn falls_back_to_pre_extracted_text_without_bytes_and_clips_long_docs() {
     let long_txt = "字".repeat(MAX_CHARS_PER_DOC + 50);
     let att = DirectUploadAttachment {
       name: "report.pdf".to_string(),
