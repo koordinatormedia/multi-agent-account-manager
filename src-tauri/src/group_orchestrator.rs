@@ -140,11 +140,11 @@ pub fn build_worker_task_instruction(
   let task_clip: String = subtask.trim().chars().take(60000).collect();
   if is_hark {
     format!(
-      "Kebutuhan keseluruhan:\n{goal_clip}\n\nFokus selesaikan bagian tugas berikut:\n{task_clip}\n\nBeri hasil lengkap dan jelas dalam Bahasa Indonesia."
+      "Kebutuhan keseluruhan:\n{goal_clip}\n\nFokus selesaikan bagian tugas berikut:\n{task_clip}\n\nBeri hasil yang jelas dan secukupnya dalam Bahasa Indonesia."
     )
   } else {
     format!(
-      "Tujuan keseluruhan:\n{goal_clip}\n\nSubtugas khususmu:\n{task_clip}\n\nFokus selesaikan subtugasmu dan beri hasil jelas lengkap dalam Bahasa Indonesia."
+      "Tujuan keseluruhan:\n{goal_clip}\n\nSubtugas khususmu:\n{task_clip}\n\nFokus selesaikan subtugasmu dan beri hasil yang jelas dan secukupnya dalam Bahasa Indonesia."
     )
   }
 }
@@ -183,9 +183,9 @@ pub fn build_commander_synthesis_instruction(
 
   if is_hark {
     let round_hint = if round < max_rounds {
-      "Bila isi di atas cukup, gabungkan langsung menjadi jawaban akhir lengkap (jangan tulis baris pembagian `@A:`); hanya bila ada yang gagal/masih kurang info penting, tambah satu baris `@A: tugas tambahan`."
+      "Bila isi di atas cukup, gabungkan langsung menjadi jawaban akhir yang jelas (jangan tulis baris pembagian `@A:`); hanya bila ada yang gagal/masih kurang info penting, tambah satu baris `@A: tugas tambahan`."
     } else {
-      "Gabungkan kiriman semua rekan di atas menjadi jawaban akhir lengkap (jangan tulis baris `@A:`)."
+      "Gabungkan kiriman semua rekan di atas menjadi jawaban akhir yang jelas (jangan tulis baris `@A:`)."
     };
     return format!(
       "Kebutuhan asal:\n{goal_clip}\n\nKiriman para anggota:\n{joined}\n\n{round_hint} Jawab Bahasa Indonesia."
@@ -199,11 +199,11 @@ pub fn build_commander_synthesis_instruction(
     .unwrap_or("NamaAnggota");
   let round_hint = if round < max_rounds {
     format!(
-      "Ini pemeriksaan hasil putaran {round}/{max_rounds}: bila hasil lengkap, gabungkan jadi jawaban akhir utuh (jangan tulis baris `@{first_example}:`); hanya bila ada yang gagal/kurang info, lanjutkan dengan format `@{first_example}: tugas tambahan`."
+      "Ini pemeriksaan hasil putaran {round}/{max_rounds}: bila hasil lengkap, gabungkan jadi jawaban akhir yang jelas (jangan tulis baris `@{first_example}:`); hanya bila ada yang gagal/kurang info, lanjutkan dengan format `@{first_example}: tugas tambahan`."
     )
   } else {
     format!(
-      "Batas putaran tercapai ({round}/{max_rounds}), gabungkan hasil anggota menjadi kesimpulan akhir lengkap untuk pengguna (jangan tulis baris `@{first_example}:`)."
+      "Batas putaran tercapai ({round}/{max_rounds}), gabungkan hasil anggota menjadi kesimpulan akhir yang jelas untuk pengguna (jangan tulis baris `@{first_example}:`)."
     )
   };
   format!(
@@ -880,5 +880,24 @@ mod tests {
       out,
       "安排如下：\n@brave.heart.jie@gmail.com(Muse): 负责框架\n@小李：负责文档\n请@brave.heart.jie@gmail.com(Muse)注意保留 @API 和 user@A.com 原样。"
     );
+  }
+
+  #[test]
+  fn commander_dispatch_format_kept_and_worker_synthesis_not_demanding_long() {
+    let w1 = mk(ProviderId::muse(), "2");
+    let workers = vec![cw(w1, "A", "Muse1", "Muse", None)];
+    let prompt = build_commander_system_instruction(1, 2, "Buat rencana", &workers, false);
+    assert!(prompt.contains("@Muse1: tugas konkret"));
+    let worker = build_worker_task_instruction("Komandan", "Tujuan", "Subtugas", false);
+    assert!(!worker.contains("lengkap"));
+    let synthesis = build_commander_synthesis_instruction(
+      1,
+      2,
+      "Tujuan",
+      &[("A".to_string(), "Muse1".to_string(), Ok("Hasil".to_string()))],
+      false,
+    );
+    assert!(!synthesis.contains("lengkap"));
+    assert!(synthesis.contains("@Muse1: tugas tambahan"));
   }
 }

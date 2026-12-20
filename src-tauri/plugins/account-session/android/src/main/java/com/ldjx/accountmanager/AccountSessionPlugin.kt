@@ -261,6 +261,9 @@ class DownloadApkArgs {
 @TauriPlugin
 class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     init {
+        // Sedini mungkin: handler crash lokal + catatan alasan keluar
+        // sebelumnya (ApplicationExitInfo). Idempoten, tidak melempar.
+        CrashDiagnostics.install(activity)
         AccountSessionLanguage.init(activity)
     }
 
@@ -284,6 +287,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private val updateInFlight = AtomicBoolean(false)
 
     override fun load(webView: WebView) {
+        // Sudah dipasang di init; panggilan ini no-op bila sudah jalan,
+        // dan menjadi jaring pengaman bila urutan konstruksi berubah.
+        CrashDiagnostics.install(activity)
         resumePendingUpdateIfReady()
         AppLock.installLifecycleGuard(activity.application)
         activity.window?.decorView?.post {
