@@ -1828,12 +1828,13 @@ impl SessionManager {
       }
       if Self::media_download_in_flight(group_id, &source_msg_id) {
         Self::wait_media_download(group_id, &source_msg_id).await;
+        let refresh_idx = pending_idx(&items, &item_sources);
         self
           .refresh_media_items_from_store(
             group_id,
             &source_msg_id,
             &mut items,
-            &pending_idx(&items, &item_sources),
+            &refresh_idx,
           )
           .await;
       }
@@ -2012,11 +2013,11 @@ impl SessionManager {
     failures: &[String],
     blocked_owner: &[String],
   ) -> Option<String> {
-    let dedup = |items: &[String]| -> Vec<&str> {
-      let mut out: Vec<&str> = Vec::new();
+    let dedup = |items: &[String]| -> Vec<String> {
+      let mut out: Vec<String> = Vec::new();
       for item in items {
-        if !out.contains(&item.as_str()) {
-          out.push(item.as_str());
+        if !out.contains(item) {
+          out.push(item.clone());
         }
       }
       out

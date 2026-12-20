@@ -3254,13 +3254,14 @@ impl SessionManager {
         .iter()
         .find(|tb| tb.member == member)
         .map(|tb| tb.thread_url.clone());
+      let task = task.clone();
       let member_lock = Arc::clone(
         locked
           .group_member_locks
           .entry(base_account_key(&member))
           .or_default(),
       );
-      Some((task.clone(), member, group_name, binding_url, member_lock))
+      Some((task, member, group_name, binding_url, member_lock))
     };
     let Some((task, member, group_name, binding_url, member_lock)) = recovery else {
       return Ok(None);
