@@ -5163,15 +5163,20 @@ impl SessionManager {
   // - Peserta/penolak utas dicatat persisten. Hentikan (stop_ver berubah)
   //   tetap memproses reaksi/pecahan balasan yang sudah Done, tetapi
   //   tidak menciptakan kejadian lanjutan apa pun.
-  pub(super) async fn finish_group_free_reply(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    group_id: &str,
-    msg_id: &str,
-    user_msg_id: &str,
+  // Pin<Box<dyn Future + Send>>, bukan async fn (Pin<Box<impl Future>>):
+  // fungsi ini men-spawn tugas yang meng-await dirinya sendiri, dan
+  // future impl yang rekursif tidak bisa dibuktikan Send oleh compiler
+  // di titik spawn. Erasure dyn memutus siklus tipe itu.
+  pub(super) fn finish_group_free_reply<'a>(
+    self: &'a Arc<Self>,
+    app: &'a AppHandle,
+    group_id: &'a str,
+    msg_id: &'a str,
+    user_msg_id: &'a str,
     started_ms: u64,
     stop_ver: u64,
-  ) {
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
     let stopped = self.group_stop_version(group_id) != stop_ver;
     let (snap, event_jobs) = {
       let mut locked = self.inner.lock().await;
@@ -5455,20 +5460,21 @@ impl SessionManager {
             None,
           )
           .await;
-        // Box::pin memutus rekursi tipe future: finish_group_free_reply
-        // men-spawn tugas yang meng-await dirinya sendiri, tanpa box
-        // compiler tidak bisa membuktikan future spawn ini Send.
-        Box::pin(mgr.finish_group_free_reply(
+        // finish_group_free_reply mengembalikan
+        // Pin<Box<dyn Future + Send>>, jadi future spawn ini Send
+        // tanpa Box::pin(impl Future) rekursif.
+        mgr.finish_group_free_reply(
           &app_handle,
           &gid,
           &reply_msg_id,
           &uid,
           started,
           stop_ver,
-        ))
+        )
         .await;
       });
     }
+    })
   }
 
   pub async fn group_room_action(

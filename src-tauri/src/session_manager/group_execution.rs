@@ -1003,21 +1003,28 @@ impl SessionManager {
       .await
   }
 
+  // Pin<Box<dyn Future + Send>>, bukan async fn (Pin<Box<impl Future>>):
+  // fungsi ini meng-await dirinya sendiri (follow-up) dan dijalankan
+  // di dalam tugas spawn; future impl yang rekursif tidak bisa
+  // dibuktikan Send oleh compiler di titik spawn.
   #[allow(clippy::too_many_arguments)]
-  pub(super) async fn run_group_member_turn_inner(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    group_id: &str,
-    member_key: &AccountKey,
-    msg_id: &str,
-    user_msg_id: &str,
-    raw_user_content: &str,
-    stage_instruction: Option<&str>,
-    fallback_stage_instruction: Option<&str>,
-    attachment: Option<&GroupAttachment>,
+  pub(super) fn run_group_member_turn_inner<'a>(
+    self: &'a Arc<Self>,
+    app: &'a AppHandle,
+    group_id: &'a str,
+    member_key: &'a AccountKey,
+    msg_id: &'a str,
+    user_msg_id: &'a str,
+    raw_user_content: &'a str,
+    stage_instruction: Option<&'a str>,
+    fallback_stage_instruction: Option<&'a str>,
+    attachment: Option<&'a GroupAttachment>,
     hop_depth: u8,
     allow_read_followup: bool,
-  ) -> Option<String> {
+  ) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>,
+  > {
+    Box::pin(async move {
     let stop_ver_at_start = self.group_stop_version(group_id);
     let transport = {
       let mut locked = self.inner.lock().await;
@@ -1240,7 +1247,7 @@ impl SessionManager {
             .append_group_note_followup_message(app, group_id, msg_id, member_key, hop_depth)
             .await
           {
-            let followup_res = Box::pin(self.run_group_member_turn_inner(
+            let followup_res = self.run_group_member_turn_inner(
               app,
               group_id,
               member_key,
@@ -1252,7 +1259,7 @@ impl SessionManager {
               None,
               hop_depth,
               false,
-            ))
+            )
             .await;
             if followup_res.is_some() {
               return followup_res;
@@ -1293,7 +1300,7 @@ impl SessionManager {
               followup_msg_id.clone(),
               followup_atts,
             );
-            let followup_res = Box::pin(self.run_group_member_turn_inner(
+            let followup_res = self.run_group_member_turn_inner(
               app,
               group_id,
               member_key,
@@ -1305,7 +1312,7 @@ impl SessionManager {
               None,
               hop_depth,
               allow_read_followup,
-            ))
+            )
             .await;
             if followup_res.is_some() {
               return followup_res;
@@ -1316,6 +1323,7 @@ impl SessionManager {
     }
 
     reply_opt
+    })
   }
 
   #[allow(clippy::too_many_arguments)]

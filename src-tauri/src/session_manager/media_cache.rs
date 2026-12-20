@@ -2311,7 +2311,7 @@ impl SessionManager {
                   let umid_next = user_msg_id.clone();
                   let raw_next = raw_user_content.clone();
                   tauri::async_runtime::spawn(async move {
-                    let _ = Box::pin(mgr_next.run_group_member_turn_inner(
+                    let _ = mgr_next.run_group_member_turn_inner(
                       &app_next,
                       &gid_next,
                       &mkey_next,
@@ -2323,7 +2323,7 @@ impl SessionManager {
                       None,
                       hop_depth,
                       false,
-                    ))
+                    )
                     .await;
                   });
                 }

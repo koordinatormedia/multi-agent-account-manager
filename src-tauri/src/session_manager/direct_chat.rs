@@ -4454,7 +4454,7 @@ impl SessionManager {
                   followup_msg_id.clone(),
                   followup_atts,
                 );
-                let _ = Box::pin(mgr.run_group_member_turn_inner(
+                let _ = mgr.run_group_member_turn_inner(
                   &app_handle,
                   &gid,
                   &member_key,
@@ -4466,7 +4466,7 @@ impl SessionManager {
                   None,
                   msg_hop_depth,
                   false,
-                ))
+                )
                 .await;
                 workflow_resume_mid = followup_msg_id;
               }
