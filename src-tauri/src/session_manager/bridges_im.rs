@@ -117,6 +117,47 @@ fn apply_telegram_cursor_update(
   (changed, learned_chat_id, owner_whitelisted)
 }
 
+/// Hasil ekspor pengaturan awal Muse Online Telegram: nama file + isi JSON
+/// untuk daemon mandiri di VPS. Isinya memuat token bot dan cookie akun,
+/// jadi hanya dikembalikan ke pemanggil dan tidak pernah di-log.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTelegramOnlineConfig {
+  pub filename: String,
+  pub content: String,
+}
+
+/// Petakan metode persetujuan per akun ke nilai `auto_approve` daemon
+/// Muse Online Telegram. `Inherit` diekspor sebagai "safe" (otomatis
+/// jenis aman) sesuai ketentuan pengaturan awal.
+fn telegram_online_auto_approve(mode: AccountApprovalMode) -> &'static str {
+  match mode {
+    AccountApprovalMode::Manual => "manual",
+    AccountApprovalMode::AutoSafe => "safe",
+    AccountApprovalMode::AutoAll => "all",
+    AccountApprovalMode::Inherit => "safe",
+  }
+}
+
+/// ID pemilik daemon dari whitelist pengirim saluran Telegram: hanya yang
+/// numerik positif (ID pengguna Telegram), tanpa duplikat, urutan tetap.
+/// Bila whitelist tidak menghasilkan ID dan Chat ID positif (chat pribadi
+/// pemilik), Chat ID itu yang menjadi pemilik.
+fn telegram_online_owner_ids(allowed_senders: &[String], chat_id: i64) -> Vec<i64> {
+  let mut owners: Vec<i64> = Vec::new();
+  for sender in allowed_senders {
+    if let Ok(id) = sender.trim().parse::<i64>() {
+      if id > 0 && !owners.contains(&id) {
+        owners.push(id);
+      }
+    }
+  }
+  if owners.is_empty() && chat_id > 0 {
+    owners.push(chat_id);
+  }
+  owners
+}
+
 impl SessionManager {
   #[cfg(desktop)]
   pub(crate) async fn list_bridge_accounts(&self) -> Vec<crate::browser_bridge::BridgeAccountItem> {
@@ -514,6 +555,141 @@ impl SessionManager {
       locked.store.settings.im_channels.clone()
     };
     self.im_channels.statuses(&configs)
+  }
+
+  /// Buat isi file pengaturan awal `telegram-online.json` untuk daemon
+  /// Muse Online Telegram yang berjalan mandiri di VPS tanpa aplikasi.
+  /// Mengambil saluran Telegram tersimpan (token, Chat ID, whitelist
+  /// pengirim) dan semua akun Muse beserta cookie header, proxy, dan
+  /// metode persetujuannya. Token dan cookie tidak pernah di-log.
+  pub async fn export_telegram_online_config(
+    &self,
+    app: &AppHandle,
+  ) -> Result<ExportTelegramOnlineConfig, String> {
+    let (channel, accounts) = {
+      let locked = self.inner.lock().await;
+      let telegram_channels: Vec<crate::storage::ImChannelConfig> = locked
+        .store
+        .settings
+        .im_channels
+        .iter()
+        .filter(|c| c.kind == crate::storage::ImChannelKind::Telegram)
+        .cloned()
+        .collect();
+      // Utamakan saluran Telegram yang aktif; bila tidak ada yang aktif,
+      // pakai saluran Telegram pertama yang tersimpan.
+      let channel = telegram_channels
+        .iter()
+        .find(|c| c.enabled)
+        .or_else(|| telegram_channels.first())
+        .cloned();
+      let accounts: Vec<AccountRecord> = locked
+        .store
+        .accounts
+        .iter()
+        .filter(|acc| acc.provider_id.is_muse())
+        .cloned()
+        .collect();
+      (channel, accounts)
+    };
+
+    let channel = channel.ok_or_else(|| {
+      "Belum ada saluran Telegram yang tersimpan. Tambahkan saluran Telegram di Pengaturan ini dulu, lalu coba lagi."
+        .to_string()
+    })?;
+    let bot_token = channel.telegram_bot_token.trim().to_string();
+    if bot_token.is_empty() {
+      return Err(
+        "Token bot Telegram pada saluran tersimpan masih kosong. Isi token bot dari @BotFather dan simpan salurannya dulu, lalu coba lagi."
+          .to_string(),
+      );
+    }
+    let chat_id_raw = channel.telegram_chat_id.trim();
+    if chat_id_raw.is_empty() {
+      return Err(
+        "Chat ID Telegram belum terdeteksi. Aktifkan saluran Telegram, kirim pesan pertama di grup/chat tujuan sampai Chat ID-nya tersimpan, lalu coba lagi."
+          .to_string(),
+      );
+    }
+    let chat_id: i64 = chat_id_raw.parse().map_err(|_| {
+      "Chat ID Telegram tersimpan bukan angka, jadi belum bisa dipakai untuk Muse Online. Deteksi Chat ID numeriknya dulu lewat pesan pertama di grup/chat tujuan, lalu coba lagi."
+        .to_string()
+    })?;
+
+    let owner_ids = telegram_online_owner_ids(&channel.allowed_senders, chat_id);
+    if owner_ids.is_empty() {
+      return Err(
+        "ID pemilik belum diketahui: whitelist pengirim saluran Telegram belum berisi ID pengguna numerik dan Chat ID-nya bukan chat pribadi. Izinkan pengirim (pemilik) di saluran Telegram dulu, lalu coba lagi."
+          .to_string(),
+      );
+    }
+
+    if accounts.is_empty() {
+      return Err(
+        "Tidak ada akun Muse di aplikasi ini. Tambahkan dan login akun Muse dulu, lalu coba lagi."
+          .to_string(),
+      );
+    }
+
+    let mut members = Vec::with_capacity(accounts.len());
+    for (idx, account) in accounts.iter().enumerate() {
+      let name = {
+        let alias = account.alias.trim();
+        if alias.is_empty() {
+          format!("Akun {}", idx + 1)
+        } else {
+          alias.to_string()
+        }
+      };
+      let key = AccountKey {
+        provider_id: account.provider_id.clone(),
+        uuid: account.uuid.clone(),
+      };
+      let cookie_header = self
+        .read_protocol_cookie_header_for_key(app, &key)
+        .await
+        .unwrap_or_default();
+      if cookie_header.trim().is_empty() {
+        return Err(format!(
+          "Cookie akun Muse “{name}” kosong atau belum terbaca. Buka dan login ulang akun itu di aplikasi ini, lalu coba lagi."
+        ));
+      }
+      let proxy_url = account
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+      members.push(serde_json::json!({
+        "name": name,
+        "account_uuid": account.uuid,
+        "cookie_header": cookie_header,
+        "proxy_url": proxy_url,
+        "auto_approve": telegram_online_auto_approve(account.approval_mode),
+      }));
+    }
+
+    let config = serde_json::json!({
+      "bot_token": bot_token,
+      "chat_id": chat_id,
+      "owner_ids": owner_ids,
+      "members": members,
+      "rules": {
+        "brevity": true,
+        "custom_rules": "",
+        "untargeted": "first",
+        "rate_limit_secs": 3,
+        "poll_idle_secs": 25,
+        "poll_busy_secs": 1,
+      },
+    });
+    let content = serde_json::to_string_pretty(&config).map_err(|_| {
+      "Gagal menyusun file pengaturan awal Muse Online Telegram. Coba lagi.".to_string()
+    })?;
+    Ok(ExportTelegramOnlineConfig {
+      filename: "telegram-online.json".to_string(),
+      content,
+    })
   }
 
   pub(crate) async fn get_im_channel_config(
@@ -1359,8 +1535,11 @@ impl SessionManager {
 
 #[cfg(test)]
 mod telegram_channel_state_tests {
-  use super::{apply_telegram_cursor_update, merge_existing_im_channel_state};
-  use crate::storage::ImChannelConfig;
+  use super::{
+    apply_telegram_cursor_update, merge_existing_im_channel_state, telegram_online_auto_approve,
+    telegram_online_owner_ids,
+  };
+  use crate::storage::{AccountApprovalMode, ImChannelConfig};
 
   fn telegram_cfg() -> ImChannelConfig {
     serde_json::from_value(serde_json::json!({
@@ -1443,5 +1622,39 @@ mod telegram_channel_state_tests {
       apply_telegram_cursor_update(&mut channel, 501, None, Some(("-100999", "12345")));
     assert!(!whitelisted);
     assert!(channel.allowed_senders.is_empty());
+  }
+
+  #[test]
+  fn telegram_online_export_mapping_and_owners() {
+    assert_eq!(
+      telegram_online_auto_approve(AccountApprovalMode::Manual),
+      "manual"
+    );
+    assert_eq!(
+      telegram_online_auto_approve(AccountApprovalMode::AutoSafe),
+      "safe"
+    );
+    assert_eq!(
+      telegram_online_auto_approve(AccountApprovalMode::AutoAll),
+      "all"
+    );
+    assert_eq!(
+      telegram_online_auto_approve(AccountApprovalMode::Inherit),
+      "safe"
+    );
+
+    // Whitelist: hanya ID numerik positif, tanpa duplikat.
+    let allowed = vec![
+      "777".to_string(),
+      "bukan-angka".to_string(),
+      "-100111".to_string(),
+      " 777 ".to_string(),
+      "888".to_string(),
+    ];
+    assert_eq!(telegram_online_owner_ids(&allowed, -100111), vec![777, 888]);
+    // Whitelist kosong + Chat ID grup negatif: tidak ada pemilik.
+    assert!(telegram_online_owner_ids(&[], -100111).is_empty());
+    // Whitelist kosong + Chat ID pribadi positif: Chat ID jadi pemilik.
+    assert_eq!(telegram_online_owner_ids(&[], 12345), vec![12345]);
   }
 }

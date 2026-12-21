@@ -67,6 +67,7 @@ mod accounts_proxy;
 pub use accounts_proxy::ExportAccountCookiesText;
 mod auth_providers;
 mod bridges_im;
+pub use bridges_im::ExportTelegramOnlineConfig;
 mod cloud_sync;
 mod direct_chat;
 #[cfg(has_local_extensions)]
