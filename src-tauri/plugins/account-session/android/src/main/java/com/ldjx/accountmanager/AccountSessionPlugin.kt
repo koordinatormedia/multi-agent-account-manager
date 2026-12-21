@@ -768,6 +768,38 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Start/stop foreground service khusus login Google Drive.
+     * Dipanggil Rust sebelum browser sistem dibuka dan sesudah
+     * refresh token tersimpan/gagal, supaya Android tidak membunuh
+     * proses yang menunggu callback loopback.
+     */
+    @Command
+    fun setDriveOAuthBackground(invoke: Invoke) {
+        val args = invoke.parseArgs(SetGroupRelayBackgroundArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                if (args.enabled) {
+                    DriveOAuthForegroundService.start(activity)
+                } else {
+                    DriveOAuthForegroundService.stop(activity)
+                }
+                invoke.resolve(JSObject().apply {
+                    put("running", args.enabled)
+                    put(
+                        "notificationGranted",
+                        GroupRelayForegroundService.notificationGranted(activity),
+                    )
+                })
+            } catch (t: Throwable) {
+                invoke.reject(
+                    t.message
+                        ?: "Gagal menjaga aplikasi tetap hidup selama login Google Drive.",
+                )
+            }
+        }
+    }
+
     @Command
     fun openExternalUrl(invoke: Invoke) {
         val args = invoke.parseArgs(OpenExternalUrlArgs::class.java)

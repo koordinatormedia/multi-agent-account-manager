@@ -2925,6 +2925,12 @@ async fn drive_set_mode(mgr: State<'_, Arc<SessionManager>>, webview: tauri::Web
 }
 
 #[tauri::command]
+async fn drive_save_client_config(mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview, client_id: String, client_secret: String) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" { return Err("Hanya halaman utama yang bisa menyimpan konfigurasi Drive".to_string()); }
+  mgr.drive_save_client_config(client_id, client_secret).await
+}
+
+#[tauri::command]
 async fn drive_connect(app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview, client_id: String, client_secret: String) -> Result<serde_json::Value, String> {
   if webview.label() != "manager" { return Err("Hanya halaman utama yang bisa menghubungkan Drive".to_string()); }
   mgr.drive_connect(&app, client_id, client_secret).await
@@ -3822,6 +3828,7 @@ pub fn run() {
       cleanup_storage,
       drive_status,
       drive_set_mode,
+      drive_save_client_config,
       drive_connect,
       drive_disconnect,
       drive_upload_media,
