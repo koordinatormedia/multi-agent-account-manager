@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-export-telegram-online-config"
+description = "Enables the export_telegram_online_config command without any pre-configured scope."
+commands.allow = ["export_telegram_online_config"]
+
+[[permission]]
+identifier = "deny-export-telegram-online-config"
+description = "Denies the export_telegram_online_config command without any pre-configured scope."
+commands.deny = ["export_telegram_online_config"]
