@@ -73,5 +73,9 @@
             android:name="com.ldjx.accountmanager.GroupRelayForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <service
+            android:name="com.ldjx.accountmanager.DriveOAuthForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>
