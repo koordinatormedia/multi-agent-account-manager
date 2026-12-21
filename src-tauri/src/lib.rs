@@ -30,8 +30,8 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  CachedMediaPayload, ExportAccountCookiesText, ImportSyncBundleResponse, ManagerSnapshot,
-  ScanQrResult, SessionManager, APP_TITLE,
+  CachedMediaPayload, ExportAccountCookiesText, ExportTelegramOnlineConfig,
+  ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
@@ -241,6 +241,21 @@ async fn export_account_cookies_text(
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
   mgr.export_account_cookies_text(&app, &provider_id, &uuid).await
+}
+
+/// Ekspor pengaturan awal Muse Online Telegram { filename, content }
+/// untuk daemon mandiri di VPS. Hanya halaman manager; isi file memuat
+/// token bot dan cookie akun, tidak pernah di-log.
+#[tauri::command]
+async fn export_telegram_online_config(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ExportTelegramOnlineConfig, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
+  }
+  mgr.export_telegram_online_config(&app).await
 }
 
 /// Status PIN aplikasi { hasPin }. Nama utama frontend:
@@ -3736,6 +3751,7 @@ pub fn run() {
       check_accounts_proxy_health,
       copy_account_cookie,
       export_account_cookies_text,
+      export_telegram_online_config,
       app_pin_status,
       set_app_pin,
       clear_app_pin,
