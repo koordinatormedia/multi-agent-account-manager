@@ -287,6 +287,7 @@ import type {
   GroupTaskCardStatus,
   ImChannelConfig,
   ImChannelKind,
+  ExportTelegramOnlineConfigResult,
   ImChannelReplyMode,
   ImChannelRuntimeStatus,
   ImChannelSaveResponse,
@@ -32209,6 +32210,18 @@ function renderImChannelsSettingsCard(
       </div>
       ${listHtml}
       ${editorHtml}
+      <div class="im-channel-editor">
+        <div class="setting-field-head">
+          <strong>Muse Online Telegram (tanpa aplikasi)</strong>
+        </div>
+        <div class="modal-hint">Pengaturan awalnya cukup dilakukan di sini: tombol di bawah membuat file telegram-online.json dari saluran Telegram tersimpan dan akun Muse kamu. File itu lalu dipasang di VPS, dan sesudahnya Muse online lewat Telegram saja — aplikasi ini tidak perlu dibuka.</div>
+        <div class="modal-hint">Aturan mainnya bisa diubah kapan saja secara dinamis dari grup Telegram (perintah /aturan ...) atau dengan mengedit file config di VPS, tanpa membuat file baru dari sini.</div>
+        <div class="modal-hint">Syaratnya: saluran Telegram di atas sudah tersimpan dengan token bot dan Chat ID yang sudah terdeteksi, dan akun Muse sudah login di aplikasi ini.</div>
+        <div class="bridge-actions-row">
+          <button id="modal-im-telegram-online-export-btn" class="btn mini-test-btn primary" type="button" ${saving ? "disabled" : ""}>Unduh file pengaturan awal</button>
+        </div>
+        <div class="modal-hint">Peringatan: file ini berisi kunci akun (token bot dan cookie akun Muse). Jaga seperti kata sandi — jangan dibagikan ke siapa pun selain VPS kamu sendiri.</div>
+      </div>
       ${m.imMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.imMessage)}</div>` : ""}
     </div>
   `;
@@ -32269,6 +32282,42 @@ function bindImChannelEvents(): void {
   document.querySelector("#modal-im-add-telegram-btn")?.addEventListener("click", () => {
     openEditorForKind("telegram");
   });
+
+  document
+    .querySelector<HTMLButtonElement>("#modal-im-telegram-online-export-btn")
+    ?.addEventListener("click", async (event) => {
+      const cur = modal;
+      const button = event.currentTarget as HTMLButtonElement;
+      if (cur.kind !== "settings" || button.disabled) return;
+      button.disabled = true;
+      try {
+        const res = await invoke<ExportTelegramOnlineConfigResult>(
+          "export_telegram_online_config"
+        );
+        const filename =
+          typeof res?.filename === "string" && res.filename.trim()
+            ? res.filename.trim()
+            : "telegram-online.json";
+        downloadTextFile(
+          filename,
+          typeof res?.content === "string" ? res.content : "",
+          "application/json;charset=utf-8"
+        );
+        if (modal === cur) {
+          cur.error = undefined;
+          cur.imMessage = `File pengaturan awal ${filename} diunduh. Pasang file itu di VPS, lalu Muse online lewat Telegram saja. File ini berisi kunci akun — jaga seperti kata sandi.`;
+          render();
+        }
+      } catch (err) {
+        if (modal === cur) {
+          cur.imMessage = null;
+          cur.error = `Membuat file pengaturan awal gagal: ${String(err)}`;
+          render();
+        }
+      } finally {
+        button.disabled = false;
+      }
+    });
   document.querySelector("#modal-im-add-wx-btn")?.addEventListener("click", () => {
     openEditorForKind("wechat_ilink");
   });

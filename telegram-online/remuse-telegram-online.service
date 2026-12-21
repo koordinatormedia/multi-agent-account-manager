@@ -1,0 +1,45 @@
+# Contoh unit systemd untuk daemon telegram-online (Muse di grup Telegram).
+#
+# Cara pakai:
+#   1. Sesuaikan User=, path binary, dan path config di bawah dengan VPS Anda.
+#   2. Pastikan file config hanya bisa dibaca user service: chmod 600 config.json
+#      (config berisi bot_token dan cookie_header = kunci akun Muse, jangan
+#      dibagikan ke siapa pun).
+#   3. sudo cp remuse-telegram-online.service /etc/systemd/system/
+#      sudo systemctl daemon-reload
+#      sudo systemctl enable --now remuse-telegram-online
+#      sudo systemctl status remuse-telegram-online
+#   Log: journalctl -u remuse-telegram-online -f
+
+[Unit]
+Description=Remuse Telegram Online - daemon Muse di grup Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Ganti dengan user khusus di VPS Anda (jangan root kalau tidak perlu).
+User=remuse
+Group=remuse
+# Folder kerja daemon; sesuaikan dengan lokasi instalasi Anda.
+WorkingDirectory=/opt/remuse-telegram-online
+# Lokasi file config asli (BUKAN config.example.json). File ini rahasia:
+# chmod 600 dan dimiliki user service di atas.
+Environment=REMUSE_TG_CONFIG=/etc/remuse-telegram-online/config.json
+# Path binary hasil `cargo build --release` (target/release/telegram-online),
+# disalin ke lokasi instalasi.
+ExecStart=/opt/remuse-telegram-online/telegram-online
+Restart=on-failure
+RestartSec=5
+
+# Pengaman dasar: daemon tidak perlu menulis ke sebagian besar sistem.
+# Kalau state_path di config menunjuk folder lain, tambahkan folder itu
+# ke ReadWritePaths di bawah.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/remuse-telegram-online
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+{
+  "bot_token": "123456789:AAE_ganti_dengan_token_dari_botfather",
+  "chat_id": -1001234567890,
+  "members": [
+    {
+      "account_uuid": "00000000-0000-0000-0000-000000000000",
+      "auto_approve": "safe",
+      "cookie_header": "ganti_dengan_cookie_header_sesi_muse_milik_sendiri",
+      "name": "Muse1",
+      "proxy_url": null
+    },
+    {
+      "account_uuid": "11111111-1111-1111-1111-111111111111",
+      "auto_approve": "manual",
+      "cookie_header": "ganti_dengan_cookie_header_sesi_muse_milik_sendiri",
+      "name": "Muse2",
+      "proxy_url": "http://user:password@host-proxy:port"
+    }
+  ],
+  "owner_ids": [
+    123456789
+  ],
+  "state_path": "/var/lib/remuse-telegram-online/state.json",
+  "rules": {
+    "brevity": true,
+    "custom_rules": "",
+    "untargeted": "first",
+    "rate_limit_secs": 3,
+    "poll_idle_secs": 25,
+    "poll_busy_secs": 1
+  }
+}

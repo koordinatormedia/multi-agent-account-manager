@@ -1069,6 +1069,15 @@ export interface ExportAccountCookiesTextResult {
   content: string;
 }
 
+/** Hasil invoke "export_telegram_online_config" (tanpa argumen). */
+export interface ExportTelegramOnlineConfigResult {
+  /** Selalu "telegram-online.json". */
+  filename: string;
+  /** Isi JSON pengaturan awal daemon Muse Online Telegram di VPS.
+   *  Memuat token bot dan cookie akun — jangan di-log/dibagikan. */
+  content: string;
+}
+
 /**
  * Status PIN aplikasi.
  * invoke("plugin:account-session|app_pin_status") /

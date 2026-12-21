@@ -1,0 +1,33 @@
+[package]
+name = "telegram-online"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Muse online di grup Telegram tanpa aplikasi Remuse-pro (daemon mandiri untuk VPS)"
+
+[[bin]]
+name = "telegram-online"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "time", "net", "io-util", "signal", "fs"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+base64 = "0.22"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "query", "form", "multipart", "gzip", "deflate"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+snow = "0.9"
+rand = "0.8"
+hyper-util = { version = "0.1", features = ["client-proxy-system"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
