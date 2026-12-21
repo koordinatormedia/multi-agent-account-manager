@@ -174,6 +174,7 @@ const APP_COMMANDS: &[&str] = &[
   "cleanup_storage",
   "drive_status",
   "drive_set_mode",
+  "drive_save_client_config",
   "drive_connect",
   "drive_disconnect",
   "drive_upload_media",

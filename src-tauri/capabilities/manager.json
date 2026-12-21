@@ -191,6 +191,7 @@
     "allow-cleanup-storage",
     "allow-drive-status",
     "allow-drive-set-mode",
+    "allow-drive-save-client-config",
     "allow-drive-connect",
     "allow-drive-disconnect",
     "allow-drive-upload-media",
