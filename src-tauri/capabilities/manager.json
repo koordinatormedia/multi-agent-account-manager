@@ -34,6 +34,7 @@
     "allow-set-app-pin",
     "allow-app-pin-status",
     "allow-export-account-cookies-text",
+    "allow-export-telegram-online-config",
     "allow-import-account-cookies",
     "allow-start-cue-browser-login",
     "allow-import-cue-token-or-cookies",

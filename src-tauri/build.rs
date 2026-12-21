@@ -13,6 +13,7 @@ const APP_COMMANDS: &[&str] = &[
   "test_proxy_pool",
   "copy_account_cookie",
   "export_account_cookies_text",
+  "export_telegram_online_config",
   "take_shared_text",
   "clear_app_pin",
   "set_app_pin",
