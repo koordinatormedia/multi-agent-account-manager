@@ -173,7 +173,8 @@ let settingsImportMessage = "";
 let storageReport: { mediaCacheBytes:number; mediaCacheCount:number; unreferencedBytes:number; unreferencedCount:number; logBytes:number; groupMessageCount:number; oldGroupMessageCount:number } | null = null;
 let storageMessage = "";
 let storageBusy = false;
-let driveStatus: { mode: string; connected: boolean; email: string; hasClientId: boolean; uploadedCount: number } | null = null;
+let driveStatus: { mode: string; connected: boolean; email: string; hasClientId: boolean; clientId?: string; hasClientSecret?: boolean; lastConnectError?: string; autoUploadError?: string; configError?: string; uploadedCount: number } | null = null;
+let driveStatusRefreshedFor: object | null = null;
 let driveBusy = false;
 let driveMessage = "";
 // Draft input Drive dipertahankan di memori: render penuh (snapshot
@@ -184,7 +185,15 @@ let driveClientIdDraft = "";
 let driveClientSecretDraft = "";
 let driveBackupPassDraft = "";
 async function refreshDriveStatus(): Promise<void> {
-  try { driveStatus = await invoke<typeof driveStatus>("drive_status"); } catch { driveStatus = null; }
+  try {
+    driveStatus = await invoke<typeof driveStatus>("drive_status");
+    // Client ID tersimpan di backend (hasil impor/login sebelumnya)
+    // ditampilkan lagi sesudah restart. Draft yang sedang diketik
+    // pengguna tidak ditimpa.
+    if (driveStatus?.clientId && !driveClientIdDraft) {
+      driveClientIdDraft = driveStatus.clientId;
+    }
+  } catch { driveStatus = null; }
 }
 
 function trackFeature(feature: string): void {
@@ -11017,25 +11026,25 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <button id="rp-media-local-btn" class="btn mini-test-btn${!driveStatus || driveStatus.mode !== "drive" ? " primary" : ""}" type="button" ${driveBusy?"disabled":""}>Lokal (bawaan)</button>
           <button id="rp-media-drive-btn" class="btn mini-test-btn${driveStatus?.mode === "drive" ? " primary" : ""}" type="button" ${driveBusy?"disabled":""}>Google Drive</button>
         </div>
-        <div class="modal-hint">${driveStatus?.connected ? `Terhubung ke Google Drive${driveStatus.email ? ` (${escapeHtml(driveStatus.email)})` : ""} · folder khusus Remuse-pro · ${driveStatus.uploadedCount} media sudah di Drive. Akun Drive ini melekat ke akun Google yang kamu hubungkan sendiri, bukan ke akun Muse/Gemini/ChatGPT.` : "Belum terhubung. Lokal tetap bawaan: media gambar/video antar akun tersimpan di perangkat. Pilih Google Drive supaya media dan backup tersimpan di Drive-mu dan memori perangkat ringan; membuka media lama butuh internet."}</div>
+        <div class="modal-hint">${driveStatus?.connected ? `Terhubung ke Google Drive${driveStatus.email ? ` (${escapeHtml(driveStatus.email)})` : ""} · folder khusus Remuse-pro · ${driveStatus.uploadedCount} media sudah di Drive.${driveStatus.mode === "drive" ? " Mode Google Drive aktif: media grup baru terunggah otomatis di latar belakang, tanpa perlu menekan tombol. Berkas lokal tetap disimpan untuk tampilan dan penerusan ke anggota; hapus lokal hanya lewat tombol Unggah dengan centang di bawah." : " Pilih Google Drive di atas supaya media grup terunggah otomatis di latar belakang."} Akun Drive ini melekat ke akun Google yang kamu hubungkan sendiri, bukan ke akun Muse/Gemini/ChatGPT.` : "Belum terhubung. Lokal tetap bawaan: media gambar/video antar akun tersimpan di perangkat. Pilih Google Drive supaya media grup terunggah otomatis ke Drive-mu; membuka media lama butuh internet."}</div>
         ${driveStatus?.connected ? `
         <div class="preset-chips">
           <button id="rp-drive-upload-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Memproses…":"Unggah media ke Drive"}</button>
           <button id="rp-drive-download-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Unduh media dari Drive</button>
           <button id="rp-drive-disconnect-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Putus / ganti akun</button>
         </div>
-        <label class="setting-row"><span class="setting-label">Hapus media lokal sesudah unggah<small class="rp-setting-sub">Hanya berlaku mode Google Drive; media bisa diunduh kembali.</small></span><input id="rp-drive-delete-local" class="setting-checkbox" type="checkbox" checked /></label>
+        <label class="setting-row"><span class="setting-label">Hapus media lokal sesudah unggah manual<small class="rp-setting-sub">Hanya saat tombol Unggah media ke Drive ditekan dan mode Google Drive; unggah otomatis tidak menghapus berkas lokal. Media yang dihapus bisa diunduh kembali dengan tombol Unduh.</small></span><input id="rp-drive-delete-local" class="setting-checkbox" type="checkbox" checked /></label>
         <div class="proxy-input-row">
           <input id="rp-drive-backup-pass" class="modal-input" type="password" autocomplete="off" placeholder="Kata sandi backup .maam" value="${escapeHtml(driveBackupPassDraft)}" ${driveBusy?"disabled":""} />
           <button id="rp-drive-backup-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Backup ke Drive</button>
         </div>` : `
-        <div class="modal-hint">Cara menghubungkan: buat OAuth Client ID sendiri (tipe Desktop app) di Google Cloud Console, aktifkan Google Drive API, lalu tempel di bawah. Aplikasi ini tidak membawa Client ID bawaan. Login membuka browser sistem; di HP jangan tutup aplikasi selama login.</div>
+        <div class="modal-hint">Cara menghubungkan: buat OAuth Client ID sendiri (tipe Desktop app) di Google Cloud Console, aktifkan Google Drive API, lalu tempel di bawah. Aplikasi ini tidak membawa Client ID bawaan. Login membuka browser sistem; di HP aplikasi dijaga tetap hidup selama login, jangan tutup paksa aplikasi.</div>
         <input id="rp-drive-client-id" class="modal-input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="OAuth Client ID Google" value="${escapeHtml(driveClientIdDraft)}" ${driveBusy?"disabled":""} />
-        <input id="rp-drive-client-secret" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="OAuth Client Secret" value="${escapeHtml(driveClientSecretDraft)}" ${driveBusy?"disabled":""} />
+        <input id="rp-drive-client-secret" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${driveStatus?.hasClientSecret ? "OAuth Client Secret tersimpan (isi untuk mengganti)" : "OAuth Client Secret"}" value="${escapeHtml(driveClientSecretDraft)}" ${driveBusy?"disabled":""} />
         <div class="preset-chips"><button id="rp-drive-import-json-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Impor file client_secret.json</button><input id="rp-drive-import-json-file" type="file" accept="application/json,.json" hidden /></div>
-        <div class="modal-hint">Cara paling aman: unduh JSON client dari Google Cloud Console (Clients > Remuse-pro > Download JSON), lalu impor di sini. Client ID dan Secret terisi otomatis persis dari Google, tanpa tempel manual.</div>
+        <div class="modal-hint">Cara paling aman: unduh JSON client dari Google Cloud Console (Clients > Remuse-pro > Download JSON), lalu impor di sini. Client ID dan Secret terisi otomatis persis dari Google, tanpa tempel manual, lalu langsung disimpan di aplikasi supaya tidak hilang saat restart.</div>
         <div class="preset-chips"><button id="rp-drive-connect-btn" class="btn mini-test-btn primary" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Menunggu login Google…":"Hubungkan Google Drive"}</button></div>`}
-        ${driveMessage?`<div class="modal-hint" role="status">${escapeHtml(driveMessage)}</div>`:""}
+        ${(driveMessage || driveStatus?.configError || driveStatus?.lastConnectError || driveStatus?.autoUploadError)?`<div class="modal-hint" role="status">${escapeHtml(driveMessage || driveStatus?.configError || driveStatus?.lastConnectError || (driveStatus?.autoUploadError ? `Unggah otomatis terakhir gagal: ${driveStatus.autoUploadError} Akan dicoba lagi saat media grup berikutnya masuk atau aplikasi dibuka lagi.` : ""))}</div>`:""}
       </div>`;
     const pembaruanHtml = `
       <div class="setting-field">
@@ -22865,15 +22874,29 @@ ${curDraft}` : raw;
     storageBusy = false; rerenderPreservingScroll();
   });
 
-  if (!driveStatus) { void refreshDriveStatus().then(() => rerenderPreservingScroll()); }
+  // Segarkan status Drive setiap Pengaturan dibuka (objek modal baru),
+  // bukan hanya saat status pertama kali kosong. Penanda per modal
+  // mencegah render ulang memicu refresh berputar.
+  if (modal.kind === "settings" && driveStatusRefreshedFor !== modal) {
+    const settingsModal = modal;
+    driveStatusRefreshedFor = settingsModal;
+    void refreshDriveStatus().then(() => {
+      if (modal === settingsModal) rerenderPreservingScroll();
+    });
+  }
   const driveRun = async (fn: () => Promise<string>) => {
     driveBusy = true; driveMessage = ""; rerenderPreservingScroll();
-    try { driveMessage = await fn(); await refreshDriveStatus(); }
+    try { driveMessage = await fn(); }
     catch (e) { driveMessage = String(e); }
-    driveBusy = false; rerenderPreservingScroll();
+    finally {
+      // Status disegarkan juga sesudah error: backend bisa saja sudah
+      // menyimpan Client ID/token atau mencatat error login terakhir.
+      await refreshDriveStatus();
+      driveBusy = false; rerenderPreservingScroll();
+    }
   };
   document.querySelector("#rp-media-local-btn")?.addEventListener("click", () => void driveRun(async () => { await invoke("drive_set_mode", { mode: "local" }); return "Penyimpanan media: Lokal."; }));
-  document.querySelector("#rp-media-drive-btn")?.addEventListener("click", () => void driveRun(async () => { await invoke("drive_set_mode", { mode: "drive" }); return "Penyimpanan media: Google Drive. Unggah media supaya tersimpan di Drive."; }));
+  document.querySelector("#rp-media-drive-btn")?.addEventListener("click", () => void driveRun(async () => { await invoke("drive_set_mode", { mode: "drive" }); return "Penyimpanan media: Google Drive. Media grup yang sudah ada dan yang baru masuk terunggah otomatis di latar belakang."; }));
   document.querySelector<HTMLInputElement>("#rp-drive-client-id")?.addEventListener("input", (e) => { driveClientIdDraft = (e.target as HTMLInputElement).value; });
   document.querySelector<HTMLInputElement>("#rp-drive-client-secret")?.addEventListener("input", (e) => { driveClientSecretDraft = (e.target as HTMLInputElement).value; });
   document.querySelector<HTMLInputElement>("#rp-drive-backup-pass")?.addEventListener("input", (e) => { driveBackupPassDraft = (e.target as HTMLInputElement).value; });
@@ -22883,9 +22906,9 @@ ${curDraft}` : raw;
   document.querySelector<HTMLInputElement>("#rp-drive-import-json-file")?.addEventListener("change", (e) => {
     const file = (e.target as HTMLInputElement).files?.[0];
     if (!file) return;
-    void file.text().then((text) => {
+    void (async () => {
       try {
-        const parsed = JSON.parse(text) as Record<string, unknown>;
+        const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
         const node = (parsed.installed ?? parsed.web ?? parsed) as Record<string, unknown>;
         const cid = String(node.client_id ?? "").replace(/\s+/g, "");
         const secret = String(node.client_secret ?? "").replace(/\s+/g, "");
@@ -22894,13 +22917,25 @@ ${curDraft}` : raw;
         } else {
           driveClientIdDraft = cid;
           driveClientSecretDraft = secret;
-          driveMessage = "Client ID dan Secret terisi dari file JSON. Sekarang tekan Hubungkan Google Drive.";
+          // Simpan ke backend segera: impor yang hanya mengisi draft
+          // hilang saat aplikasi restart/hang sebelum login selesai.
+          driveBusy = true;
+          rerenderPreservingScroll();
+          try {
+            await invoke("drive_save_client_config", { clientId: cid, clientSecret: secret });
+            await refreshDriveStatus();
+            driveMessage = "Client ID dan Secret dari file JSON sudah tersimpan di aplikasi. Sekarang tekan Hubungkan Google Drive.";
+          } catch (e) {
+            driveMessage = `Client ID terisi dari file JSON, tetapi belum bisa disimpan: ${String(e)}`;
+          } finally {
+            driveBusy = false;
+          }
         }
       } catch {
         driveMessage = "File itu bukan JSON client Google yang bisa dibaca.";
       }
       rerenderPreservingScroll();
-    });
+    })();
   });
   document.querySelector("#rp-drive-connect-btn")?.addEventListener("click", () => {
     // Tangkap nilai SEBELUM driveRun: driveRun menyalakan driveBusy dan
@@ -22913,7 +22948,9 @@ ${curDraft}` : raw;
     driveClientSecretDraft = clientSecret;
     void driveRun(async () => {
       await invoke("drive_connect", { clientId, clientSecret });
-      driveClientIdDraft = "";
+      // Client ID tetap ditampilkan karena tersimpan di backend;
+      // secret draft dibersihkan dari memori frontend.
+      driveClientIdDraft = clientId;
       driveClientSecretDraft = "";
       return "Google Drive terhubung. Pilih mode Google Drive di atas.";
     });

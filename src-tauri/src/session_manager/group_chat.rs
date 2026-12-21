@@ -2652,6 +2652,11 @@ impl SessionManager {
       };
 
       self.emit_snapshot(app, &snap);
+      // Lampiran pengguna yang baru masuk cache grup ikut terunggah
+      // otomatis ke Drive saat mode Drive (tanpa menghapus lokal).
+      if !atts.is_empty() {
+        self.spawn_drive_auto_upload_media();
+      }
       #[cfg(desktop)]
       crate::desktop_tools::reset_chat_desktop_session(&format!("group:{group_id}"));
 

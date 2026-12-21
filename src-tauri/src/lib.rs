@@ -3710,6 +3710,10 @@ pub fn run() {
         });
       }
       session_mgr.start_observability_loop();
+      // Mode Drive: sapu media grup yang belum sempat terunggah
+      // (aplikasi mati/offline saat media masuk) begitu aplikasi
+      // dibuka lagi. Di luar mode Drive ini tidak melakukan apa-apa.
+      session_mgr.spawn_drive_auto_upload_media();
       tauri::async_runtime::spawn(async move {
         mgr_for_boot.run_startup_tasks(&app_for_boot).await;
       });

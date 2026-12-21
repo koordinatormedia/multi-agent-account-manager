@@ -3642,5 +3642,18 @@ impl SessionManager {
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
+    // Media grup yang baru ter-cache lokal (hasil AI, unduh latar
+    // belakang, unduh lazy penerusan) langsung disapu ke Google
+    // Drive bila mode penyimpanan Drive. Di luar mode Drive pemicu
+    // ini diam saja; berkas lokal tidak dihapus.
+    if media.iter().any(|item| {
+      item
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|lp| !lp.is_empty())
+    }) {
+      self.spawn_drive_auto_upload_media();
+    }
   }
 }
