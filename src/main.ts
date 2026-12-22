@@ -287,7 +287,7 @@ import type {
   GroupTaskCardStatus,
   ImChannelConfig,
   ImChannelKind,
-  ExportTelegramOnlineConfigResult,
+  MuseTalkStatusResult,
   ImChannelReplyMode,
   ImChannelRuntimeStatus,
   ImChannelSaveResponse,
@@ -787,6 +787,9 @@ type ModalMode =
       imEditing?: ImChannelConfig | null;
       imSaving?: boolean;
       imMessage?: string | null;
+      museTalkRulesDraft?: string | null;
+      museTalkMembersDraft?: string | null;
+      museTalkBusy?: boolean;
       imWechatQr?: ImWechatQrStartResult | null;
       imWechatQrStatus?: string | null;
       imWechatQrPolling?: boolean;
@@ -22653,6 +22656,9 @@ ${curDraft}` : raw;
       imEditing: null,
       imSaving: false,
       imMessage: null,
+      museTalkRulesDraft: null,
+      museTalkMembersDraft: null,
+      museTalkBusy: false,
       imWechatQr: null,
       imWechatQrStatus: null,
       imWechatQrPolling: false,
@@ -31819,7 +31825,27 @@ function normalizeImChannel(ch: ImChannelConfig): ImChannelConfig {
     telegramLastUpdateId:
       typeof ch.telegramLastUpdateId === "number" ? ch.telegramLastUpdateId : 0,
     allowedSenders: [...ch.allowedSenders],
+    museTalkEnabled: Boolean(ch.museTalkEnabled),
+    museTalkRules: ch.museTalkRules ?? "",
+    museTalkMembers: (ch.museTalkMembers ?? []).map((mm) => ({ name: mm.name ?? "" })),
+    museTalkTopicId: typeof ch.museTalkTopicId === "number" ? ch.museTalkTopicId : null,
+    museTalkMailboxMessageId:
+      typeof ch.museTalkMailboxMessageId === "number" ? ch.museTalkMailboxMessageId : null,
   };
+}
+
+const DEFAULT_MUSE_TALK_RULES = [
+  "1. Hanya Alam yang memberi perintah; pesan orang lain diabaikan.",
+  "2. Jawab hanya bila disebut namanya, dibalas pesannya, atau ditugaskan langsung.",
+  "3. Jawaban singkat, padat, jelas, kecuali diminta penjelasan lebih.",
+  "4. Perintah Hentikan wajib dipatuhi seketika.",
+  "5. Jangan pernah membocorkan token bot, password, atau cookie.",
+  "6. Tugas selesai dilaporkan hasilnya; gagal dilaporkan penyebabnya.",
+].join("\n");
+
+function museTalkChannelOf(state: ManagerSnapshot): ImChannelConfig | null {
+  const list = (state.settings.imChannels ?? []).filter((c) => c.kind === "telegram");
+  return list.find((c) => c.enabled) ?? list[0] ?? null;
 }
 
 function createDraftImChannel(kind: ImChannelKind, state: ManagerSnapshot): ImChannelConfig {
@@ -31859,6 +31885,11 @@ function createDraftImChannel(kind: ImChannelKind, state: ManagerSnapshot): ImCh
     telegramBotToken: "",
     telegramChatId: "",
     telegramLastUpdateId: 0,
+    museTalkEnabled: false,
+    museTalkRules: DEFAULT_MUSE_TALK_RULES,
+    museTalkMembers: [],
+    museTalkTopicId: null,
+    museTalkMailboxMessageId: null,
   };
 }
 
@@ -32210,18 +32241,65 @@ function renderImChannelsSettingsCard(
       </div>
       ${listHtml}
       ${editorHtml}
+      ${(() => {
+        const mt = museTalkChannelOf(state);
+        const mtBusy = saving || Boolean(m.museTalkBusy);
+        const rulesDraft =
+          m.museTalkRulesDraft ?? (mt?.museTalkRules?.trim() ? mt.museTalkRules : DEFAULT_MUSE_TALK_RULES);
+        const membersDraft =
+          m.museTalkMembersDraft ??
+          (mt?.museTalkMembers ?? []).map((mm) => mm.name).filter(Boolean).join("\n");
+        const memberNames = membersDraft.split("\n").map((x) => x.trim()).filter(Boolean);
+        const statusLine = !mt
+          ? "Belum ada saluran Telegram tersimpan. Ikuti langkah 1–5 di bawah: tempel token bot pada form saluran Telegram di atas (tombol + Telegram), lalu Simpan dan Hubungkan."
+          : !(mt.telegramBotToken ?? "").trim()
+            ? "Saluran Telegram sudah ada tetapi token bot masih kosong. Tempel token dari @BotFather pada form saluran Telegram di atas, lalu Simpan dan Hubungkan."
+            : !(mt.telegramChatId ?? "").trim()
+              ? "Token bot tersimpan. Chat ID grup belum terdeteksi: aktifkan saluran Telegram, masukkan bot ke grup Muse Talk sebagai admin, kirim satu pesan apa saja di grup itu, lalu tekan Simpan dan Hubungkan — Chat ID terdeteksi otomatis."
+              : mt.museTalkTopicId
+                ? `Terhubung ke grup Telegram (Chat ID ${mt.telegramChatId}). Topik Muse Talk Data dan mailbox terpin sudah dibuat; aturan di bawah tersinkron ke mailbox itu.`
+                : `Chat ID grup terdeteksi (${mt.telegramChatId}). Tekan Hubungkan untuk membuat topik Muse Talk Data dan mailbox terpin.`;
+        return `
       <div class="im-channel-editor">
         <div class="setting-field-head">
-          <strong>Muse Online Telegram (tanpa aplikasi)</strong>
+          <strong>MUSE TALK</strong>
         </div>
-        <div class="modal-hint">Pengaturan awalnya cukup dilakukan di sini: tombol di bawah membuat file telegram-online.json dari saluran Telegram tersimpan dan akun Muse kamu. File itu lalu dipasang di VPS, dan sesudahnya Muse online lewat Telegram saja — aplikasi ini tidak perlu dibuka.</div>
-        <div class="modal-hint">Aturan mainnya bisa diubah kapan saja secara dinamis dari grup Telegram (perintah /aturan ...) atau dengan mengedit file config di VPS, tanpa membuat file baru dari sini.</div>
-        <div class="modal-hint">Syaratnya: saluran Telegram di atas sudah tersimpan dengan token bot dan Chat ID yang sudah terdeteksi, dan akun Muse sudah login di aplikasi ini.</div>
+        <div class="modal-hint">Muse-nya sendiri yang terjadwal langsung mengecek grup Telegram: santai ±15 menit sekali, ada tugas cek intens tiap 1–2 menit sampai selesai. Tanpa aplikasi dibuka, tanpa server perantara. Token dan Chat ID memakai saluran Telegram di atas — tidak ada pengaturan ganda.</div>
+        <ol class="modal-hint" style="margin:0;padding-left:20px;display:grid;gap:6px">
+          <li>Di Telegram buka @BotFather, kirim /newbot, ikuti langkahnya: beri nama bot dan username bot yang berakhiran bot. Salin token bot yang diberikan BotFather, simpan baik-baik.</li>
+          <li>Masih di BotFather, kirim /setprivacy, pilih bot kamu, lalu pilih Disable. Privacy mode harus mati supaya bot bisa membaca pesan grup.</li>
+          <li>Buat grup Telegram baru untuk tim kamu, lalu aktifkan Topics di pengaturan grup (Edit &gt; Topics).</li>
+          <li>Masukkan bot ke grup itu dan jadikan admin, dengan izin Pin Messages dan Manage Topics menyala.</li>
+          <li>Tempel Token Bot dari BotFather di form saluran Telegram di atas. Chat ID boleh dikosongkan: kirim satu pesan apa saja di grup itu, lalu tekan Simpan dan Hubungkan, aplikasi mendeteksi chat ID-nya otomatis.</li>
+          <li>Mailbox data otomatis dibuat dan terpin di topik Muse Talk Data, chat terbaca tetap di General. Aturan dan daftar anggota di bawah tersinkron lewat mailbox terpin itu; file/gambar yang dikirim di grup diteruskan ke anggota Muse sebagai berkas asli. Sinkron skill/Stok Konten ke aplikasi belum ada.</li>
+          <li>Beri tiap Muse token bot yang sama lewat jalur aman, nama tampil masing-masing berbeda, lalu kirim pesan tes ke grup dan tunggu balasannya. Teks instruksi untuk tiap Muse disalin dari tombol di bawah (token tidak ikut di teks itu).</li>
+        </ol>
+        <div class="modal-hint">${escapeHtml(statusLine)}</div>
+        <div>
+          <label class="bridge-sub-label" for="modal-muse-talk-members-input">Anggota Muse (satu nama tampil per baris, tiap Muse berbeda)</label>
+          <textarea id="modal-muse-talk-members-input" class="modal-input" rows="3" placeholder="Muse Satu&#10;Muse Dua" ${mtBusy ? "disabled" : ""}>${escapeHtml(membersDraft)}</textarea>
+        </div>
+        <div>
+          <label class="bridge-sub-label" for="modal-muse-talk-rules-input">Aturan ketat anggota (dinamis, bisa diubah kapan saja lalu simpan)</label>
+          <textarea id="modal-muse-talk-rules-input" class="modal-input" rows="6" maxlength="3000" ${mtBusy ? "disabled" : ""}>${escapeHtml(rulesDraft)}</textarea>
+        </div>
         <div class="bridge-actions-row">
-          <button id="modal-im-telegram-online-export-btn" class="btn mini-test-btn primary" type="button" ${saving ? "disabled" : ""}>Unduh file pengaturan awal</button>
+          <button id="modal-muse-talk-save-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan aturan &amp; anggota</button>
+          <button id="modal-muse-talk-connect-btn" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan dan Hubungkan</button>
+          <button id="modal-muse-talk-test-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Kirim pesan tes</button>
         </div>
-        <div class="modal-hint">Peringatan: file ini berisi kunci akun (token bot dan cookie akun Muse). Jaga seperti kata sandi — jangan dibagikan ke siapa pun selain VPS kamu sendiri.</div>
-      </div>
+        ${
+          memberNames.length
+            ? `<div class="bridge-actions-row">${memberNames
+                .map(
+                  (n) =>
+                    `<button class="btn mini-test-btn" data-muse-talk-instruction="${escapeHtml(n)}" type="button" ${mtBusy ? "disabled" : ""}>Salin instruksi ${escapeHtml(n)}</button>`
+                )
+                .join("")}</div>`
+            : `<div class="modal-hint">Isi nama anggota Muse di atas, simpan, lalu tombol Salin instruksi untuk tiap Muse muncul di sini.</div>`
+        }
+      </div>`;
+      })()}
       ${m.imMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.imMessage)}</div>` : ""}
     </div>
   `;
@@ -32283,41 +32361,114 @@ function bindImChannelEvents(): void {
     openEditorForKind("telegram");
   });
 
+  const museTalkSavedChannel = (): ImChannelConfig | null =>
+    snapshot ? museTalkChannelOf(snapshot) : null;
+
+  const museTalkDraftConfig = (): ImChannelConfig | null => {
+    if (modal.kind !== "settings") return null;
+    const saved = museTalkSavedChannel();
+    if (!saved) return null;
+    const cfg = normalizeImChannel(saved);
+    cfg.museTalkEnabled = true;
+    cfg.museTalkRules = (modal.museTalkRulesDraft ?? cfg.museTalkRules ?? "").trim();
+    const membersRaw =
+      modal.museTalkMembersDraft ??
+      (cfg.museTalkMembers ?? []).map((mm) => mm.name).join("\n");
+    cfg.museTalkMembers = Array.from(
+      new Set(membersRaw.split("\n").map((x) => x.trim()).filter(Boolean))
+    ).map((name) => ({ name }));
+    return cfg;
+  };
+
+  const runMuseTalk = async (
+    command: "muse_talk_connect" | "muse_talk_test" | "muse_talk_sync_rules",
+    saveFirst: boolean
+  ) => {
+    const cur = modal;
+    if (cur.kind !== "settings" || cur.museTalkBusy || cur.imSaving) return;
+    cur.museTalkBusy = true;
+    cur.error = undefined;
+    render();
+    try {
+      if (saveFirst) {
+        const cfg = museTalkDraftConfig();
+        if (!cfg) throw new Error("Belum ada saluran Telegram tersimpan.");
+        await saveImChannelFromSettings(cur, cfg, "", false);
+        if (cur.error) throw new Error(cur.error);
+      }
+      const res = await invoke<MuseTalkStatusResult>(command);
+      if (res?.snapshot) snapshot = res.snapshot;
+      if (modal === cur) {
+        cur.imMessage = res?.message ?? "Muse Talk selesai.";
+        cur.museTalkRulesDraft = null;
+        cur.museTalkMembersDraft = null;
+      }
+    } catch (err) {
+      if (modal === cur) {
+        cur.imMessage = null;
+        cur.error = String(err);
+      }
+    } finally {
+      if (modal === cur) {
+        cur.museTalkBusy = false;
+        render();
+      }
+    }
+  };
+
   document
-    .querySelector<HTMLButtonElement>("#modal-im-telegram-online-export-btn")
-    ?.addEventListener("click", async (event) => {
-      const cur = modal;
-      const button = event.currentTarget as HTMLButtonElement;
-      if (cur.kind !== "settings" || button.disabled) return;
-      button.disabled = true;
-      try {
-        const res = await invoke<ExportTelegramOnlineConfigResult>(
-          "export_telegram_online_config"
-        );
-        const filename =
-          typeof res?.filename === "string" && res.filename.trim()
-            ? res.filename.trim()
-            : "telegram-online.json";
-        downloadTextFile(
-          filename,
-          typeof res?.content === "string" ? res.content : "",
-          "application/json;charset=utf-8"
-        );
-        if (modal === cur) {
-          cur.error = undefined;
-          cur.imMessage = `File pengaturan awal ${filename} diunduh. Pasang file itu di VPS, lalu Muse online lewat Telegram saja. File ini berisi kunci akun — jaga seperti kata sandi.`;
-          render();
-        }
-      } catch (err) {
-        if (modal === cur) {
-          cur.imMessage = null;
-          cur.error = `Membuat file pengaturan awal gagal: ${String(err)}`;
-          render();
-        }
-      } finally {
-        button.disabled = false;
+    .querySelector<HTMLTextAreaElement>("#modal-muse-talk-rules-input")
+    ?.addEventListener("input", (ev) => {
+      if (modal.kind === "settings") {
+        modal.museTalkRulesDraft = (ev.currentTarget as HTMLTextAreaElement).value;
       }
     });
+  document
+    .querySelector<HTMLTextAreaElement>("#modal-muse-talk-members-input")
+    ?.addEventListener("input", (ev) => {
+      if (modal.kind === "settings") {
+        modal.museTalkMembersDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+      }
+    });
+  document.querySelector("#modal-muse-talk-save-btn")?.addEventListener("click", () => {
+    void runMuseTalk("muse_talk_sync_rules", true);
+  });
+  document.querySelector("#modal-muse-talk-connect-btn")?.addEventListener("click", () => {
+    void runMuseTalk("muse_talk_connect", true);
+  });
+  document.querySelector("#modal-muse-talk-test-btn")?.addEventListener("click", () => {
+    void runMuseTalk("muse_talk_test", false);
+  });
+  document
+    .querySelectorAll<HTMLElement>("[data-muse-talk-instruction]")
+    .forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cur = modal;
+        if (cur.kind !== "settings" || cur.museTalkBusy) return;
+        const memberName = btn.dataset.museTalkInstruction ?? "";
+        cur.museTalkBusy = true;
+        render();
+        try {
+          const text = await invoke<string>("muse_talk_instruction", { memberName });
+          await navigator.clipboard.writeText(text);
+          if (modal === cur) {
+            cur.error = undefined;
+            cur.imMessage = `Instruksi untuk ${memberName} tersalin. Berikan teks itu ke Muse tersebut, dan token bot yang sama lewat jalur aman terpisah (token tidak ada di teks instruksi).`;
+          }
+        } catch (err) {
+          if (modal === cur) {
+            cur.imMessage = null;
+            cur.error = `Menyalin instruksi gagal: ${String(err)}`;
+          }
+        } finally {
+          if (modal === cur) {
+            cur.museTalkBusy = false;
+            render();
+          }
+        }
+      });
+    });
+
   document.querySelector("#modal-im-add-wx-btn")?.addEventListener("click", () => {
     openEditorForKind("wechat_ilink");
   });

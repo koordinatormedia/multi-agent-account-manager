@@ -353,6 +353,24 @@ pub enum ImChannelReplyMode {
   All,
 }
 
+/// Aturan ketat bawaan anggota Muse Talk. Bisa diubah dinamis di
+/// Pengaturan; hasil ubahan tersinkron lewat pesan mailbox terpin di
+/// topik "Muse Talk Data" grup Telegram.
+pub const DEFAULT_MUSE_TALK_RULES: &str = "1. Hanya Alam yang memberi perintah; pesan orang lain diabaikan.\n2. Jawab hanya bila disebut namanya, dibalas pesannya, atau ditugaskan langsung.\n3. Jawaban singkat, padat, jelas, kecuali diminta penjelasan lebih.\n4. Perintah Hentikan wajib dipatuhi seketika.\n5. Jangan pernah membocorkan token bot, password, atau cookie.\n6. Tugas selesai dilaporkan hasilnya; gagal dilaporkan penyebabnya.";
+
+fn default_muse_talk_rules() -> String {
+  DEFAULT_MUSE_TALK_RULES.to_string()
+}
+
+/// Anggota Muse Talk: nama tampil berbeda untuk tiap Muse yang
+/// terjadwal mengecek grup Telegram yang sama dengan token bot yang sama.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseTalkMember {
+  #[serde(default)]
+  pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImChannelConfig {
@@ -395,6 +413,20 @@ pub struct ImChannelConfig {
   pub telegram_chat_id: String,
   #[serde(default)]
   pub telegram_last_update_id: i64,
+  /// Muse Talk: Muse-nya sendiri terjadwal langsung mengecek grup
+  /// Telegram ini (tanpa server perantara). Pengaturan awal di sini.
+  #[serde(default)]
+  pub muse_talk_enabled: bool,
+  #[serde(default = "default_muse_talk_rules")]
+  pub muse_talk_rules: String,
+  #[serde(default)]
+  pub muse_talk_members: Vec<MuseTalkMember>,
+  /// ID topik forum "Muse Talk Data" yang dibuat aplikasi via Bot API.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub muse_talk_topic_id: Option<i64>,
+  /// ID pesan mailbox terpin di topik itu (aturan + daftar anggota).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub muse_talk_mailbox_message_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

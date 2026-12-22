@@ -92,6 +92,13 @@ export interface ImChannelConfig {
   telegramBotToken: string;
   telegramChatId: string;
   telegramLastUpdateId: number;
+  // Muse Talk (opsional dari backend lama): Muse terjadwal langsung
+  // mengecek grup Telegram saluran ini, tanpa server perantara.
+  museTalkEnabled?: boolean;
+  museTalkRules?: string;
+  museTalkMembers?: { name: string }[];
+  museTalkTopicId?: number | null;
+  museTalkMailboxMessageId?: number | null;
 }
 
 export interface ImChannelRuntimeStatus {
@@ -1069,13 +1076,15 @@ export interface ExportAccountCookiesTextResult {
   content: string;
 }
 
-/** Hasil invoke "export_telegram_online_config" (tanpa argumen). */
-export interface ExportTelegramOnlineConfigResult {
-  /** Selalu "telegram-online.json". */
-  filename: string;
-  /** Isi JSON pengaturan awal daemon Muse Online Telegram di VPS.
-   *  Memuat token bot dan cookie akun — jangan di-log/dibagikan. */
-  content: string;
+/** Hasil invoke muse_talk_connect / muse_talk_test / muse_talk_sync_rules.
+ *  Tidak pernah memuat token bot. */
+export interface MuseTalkStatusResult {
+  botUsername: string | null;
+  chatLabel: string | null;
+  topicId: number | null;
+  mailboxMessageId: number | null;
+  message: string;
+  snapshot: ManagerSnapshot;
 }
 
 /**
