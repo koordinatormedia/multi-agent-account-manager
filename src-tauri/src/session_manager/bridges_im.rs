@@ -117,45 +117,112 @@ fn apply_telegram_cursor_update(
   (changed, learned_chat_id, owner_whitelisted)
 }
 
-/// Hasil ekspor pengaturan awal Muse Online Telegram: nama file + isi JSON
-/// untuk daemon mandiri di VPS. Isinya memuat token bot dan cookie akun,
-/// jadi hanya dikembalikan ke pemanggil dan tidak pernah di-log.
+/// Status Muse Talk sesudah Hubungkan/Tes/Sinkron aturan. Tidak pernah
+/// memuat token bot.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ExportTelegramOnlineConfig {
-  pub filename: String,
-  pub content: String,
+pub struct MuseTalkStatus {
+  pub bot_username: Option<String>,
+  pub chat_label: Option<String>,
+  pub topic_id: Option<i64>,
+  pub mailbox_message_id: Option<i64>,
+  pub message: String,
+  pub snapshot: ManagerSnapshot,
 }
 
-/// Petakan metode persetujuan per akun ke nilai `auto_approve` daemon
-/// Muse Online Telegram. `Inherit` diekspor sebagai "safe" (otomatis
-/// jenis aman) sesuai ketentuan pengaturan awal.
-fn telegram_online_auto_approve(mode: AccountApprovalMode) -> &'static str {
-  match mode {
-    AccountApprovalMode::Manual => "manual",
-    AccountApprovalMode::AutoSafe => "safe",
-    AccountApprovalMode::AutoAll => "all",
-    AccountApprovalMode::Inherit => "safe",
-  }
+pub const MUSE_TALK_TOPIC_NAME: &str = "Muse Talk Data";
+pub const MUSE_TALK_MAILBOX_MARKER: &str = "MUSE-TALK-MAILBOX v1";
+
+/// Isi pesan mailbox terpin di topik Muse Talk Data: aturan anggota yang
+/// dinamis + daftar anggota, dalam JSON agar tiap Muse bisa membacanya
+/// saat mengecek Telegram. Token bot TIDAK pernah masuk mailbox.
+fn muse_talk_mailbox_text(channel: &crate::storage::ImChannelConfig) -> String {
+  let members: Vec<&str> = channel
+    .muse_talk_members
+    .iter()
+    .map(|m| m.name.trim())
+    .filter(|n| !n.is_empty())
+    .collect();
+  let payload = serde_json::json!({
+    "marker": MUSE_TALK_MAILBOX_MARKER,
+    "chatId": channel.telegram_chat_id.trim(),
+    "topicId": channel.muse_talk_topic_id,
+    "members": members,
+    "rules": channel.muse_talk_rules.trim(),
+    "checkIdleMinutes": 15,
+    "checkBusyMinutes": "1-2",
+  });
+  format!(
+    "{MUSE_TALK_MAILBOX_MARKER}\nMailbox data Muse Talk. Aturan dan daftar anggota di bawah ini yang berlaku; chat terbaca tetap di General.\n{}",
+    serde_json::to_string_pretty(&payload).unwrap_or_default()
+  )
 }
 
-/// ID pemilik daemon dari whitelist pengirim saluran Telegram: hanya yang
-/// numerik positif (ID pengguna Telegram), tanpa duplikat, urutan tetap.
-/// Bila whitelist tidak menghasilkan ID dan Chat ID positif (chat pribadi
-/// pemilik), Chat ID itu yang menjadi pemilik.
-fn telegram_online_owner_ids(allowed_senders: &[String], chat_id: i64) -> Vec<i64> {
-  let mut owners: Vec<i64> = Vec::new();
-  for sender in allowed_senders {
-    if let Ok(id) = sender.trim().parse::<i64>() {
-      if id > 0 && !owners.contains(&id) {
-        owners.push(id);
-      }
+/// Teks instruksi siap diberikan ke satu Muse agar Muse-nya sendiri
+/// terjadwal langsung mengecek grup Telegram. Token bot sengaja TIDAK
+/// ditulis di teks ini: Alam memberikannya lewat jalur aman terpisah.
+fn muse_talk_instruction_text(
+  channel: &crate::storage::ImChannelConfig,
+  member_name: &str,
+) -> String {
+  let name = {
+    let n = member_name.trim();
+    if n.is_empty() { "Muse" } else { n }
+  };
+  let chat_id = channel.telegram_chat_id.trim();
+  let chat_line = if chat_id.is_empty() {
+    "Chat ID grup: belum terdeteksi di aplikasi — minta Alam mengirim satu pesan di grup Muse Talk lalu menekan Simpan dan Hubungkan di Remuse-pro sampai Chat ID terdeteksi otomatis.".to_string()
+  } else {
+    format!("Chat ID grup: {chat_id}")
+  };
+  let topic_line = match channel.muse_talk_topic_id {
+    Some(id) => format!(
+      "Topik mailbox: \"{MUSE_TALK_TOPIC_NAME}\" (message_thread_id {id}); pesan terpin di topik itu berisi aturan dan daftar anggota terbaru — baca setiap kali mengecek, aturan di mailbox yang berlaku bila berubah."
+    ),
+    None => format!(
+      "Topik mailbox: \"{MUSE_TALK_TOPIC_NAME}\" — dibuat aplikasi saat Alam menekan Hubungkan; pesan terpin di topik itu berisi aturan dan daftar anggota terbaru."
+    ),
+  };
+  format!(
+    "Kamu adalah anggota Muse Talk bernama \"{name}\".\n\
+     Token bot Telegram diberikan Alam lewat jalur aman terpisah (token yang sama untuk semua anggota Muse Talk). Simpan token itu di penyimpanan amanmu; jangan pernah menampilkannya di chat, log, atau pesan Telegram.\n\
+     {chat_line}\n\
+     {topic_line}\n\
+     Chat terbaca tetap di General (tanpa message_thread_id); topik Muse Talk Data hanya untuk mailbox data.\n\
+     \n\
+     Jadwal cek (kamu sendiri yang terjadwal, tanpa aplikasi Remuse-pro dibuka, tanpa server perantara):\n\
+     - Santai: cek Telegram berkala ±15 menit sekali (getUpdates dengan offset terakhir yang kamu simpan; jangan memutar ulang update lama).\n\
+     - Ada tugas untukmu: cek intens tiap 1–2 menit sampai tugas selesai dan dilaporkan, lalu kembali ke cek santai 15 menit.\n\
+     - Balas di General dengan awalan [{name}] agar anggota lain bisa dibedakan.\n\
+     \n\
+     Aturan ketat anggota:\n\
+     {rules}\n\
+     \n\
+     Lampiran: file/gambar yang dikirim Alam di grup adalah berkas asli untukmu; hasil kerjamu kirim kembali sebagai berkas/pesan di General. Jangan mengaku selesai tanpa bukti hasil.",
+    rules = channel.muse_talk_rules.trim()
+  )
+}
+
+/// Bersihkan daftar anggota Muse Talk: nama tidak kosong, maks 40
+/// karakter, tanpa duplikat (tidak peka huruf besar/kecil), maks 20.
+fn sanitize_muse_talk_members(
+  members: Vec<crate::storage::MuseTalkMember>,
+) -> Vec<crate::storage::MuseTalkMember> {
+  let mut out: Vec<crate::storage::MuseTalkMember> = Vec::new();
+  for m in members {
+    let name: String = m.name.trim().chars().take(40).collect();
+    if name.is_empty() {
+      continue;
+    }
+    if out.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+      continue;
+    }
+    out.push(crate::storage::MuseTalkMember { name });
+    if out.len() >= 20 {
+      break;
     }
   }
-  if owners.is_empty() && chat_id > 0 {
-    owners.push(chat_id);
-  }
-  owners
+  out
 }
 
 impl SessionManager {
@@ -557,139 +624,397 @@ impl SessionManager {
     self.im_channels.statuses(&configs)
   }
 
-  /// Buat isi file pengaturan awal `telegram-online.json` untuk daemon
-  /// Muse Online Telegram yang berjalan mandiri di VPS tanpa aplikasi.
-  /// Mengambil saluran Telegram tersimpan (token, Chat ID, whitelist
-  /// pengirim) dan semua akun Muse beserta cookie header, proxy, dan
-  /// metode persetujuannya. Token dan cookie tidak pernah di-log.
-  pub async fn export_telegram_online_config(
+  /// Saluran Telegram tersimpan untuk Muse Talk: yang aktif diutamakan,
+  /// bila tidak ada yang aktif pakai saluran Telegram pertama. Token dan
+  /// Chat ID memakai saluran yang sama — tidak ada pengaturan ganda.
+  async fn muse_talk_channel(&self) -> Result<crate::storage::ImChannelConfig, String> {
+    let locked = self.inner.lock().await;
+    let channels: Vec<crate::storage::ImChannelConfig> = locked
+      .store
+      .settings
+      .im_channels
+      .iter()
+      .filter(|c| c.kind == crate::storage::ImChannelKind::Telegram)
+      .cloned()
+      .collect();
+    channels
+      .iter()
+      .find(|c| c.enabled)
+      .or_else(|| channels.first())
+      .cloned()
+      .ok_or_else(|| {
+        "Belum ada saluran Telegram yang tersimpan. Ikuti panduan Muse Talk: buat bot di @BotFather, tempel tokennya di form saluran Telegram di atas, lalu Simpan dan Hubungkan."
+          .to_string()
+      })
+  }
+
+  fn muse_talk_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+      .timeout(std::time::Duration::from_secs(20))
+      .build()
+      .map_err(|_| "Gagal menyiapkan koneksi ke Telegram. Coba lagi.".to_string())
+  }
+
+  /// Simpan kembali field Muse Talk (topik/mailbox) ke saluran tersimpan
+  /// dan kembalikan snapshot terbaru untuk UI.
+  async fn muse_talk_persist_ids(
     &self,
     app: &AppHandle,
-  ) -> Result<ExportTelegramOnlineConfig, String> {
-    let (channel, accounts) = {
-      let locked = self.inner.lock().await;
-      let telegram_channels: Vec<crate::storage::ImChannelConfig> = locked
+    channel_id: &str,
+    topic_id: Option<i64>,
+    mailbox_message_id: Option<i64>,
+  ) -> Result<ManagerSnapshot, String> {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(ch) = locked
         .store
         .settings
         .im_channels
-        .iter()
-        .filter(|c| c.kind == crate::storage::ImChannelKind::Telegram)
-        .cloned()
-        .collect();
-      // Utamakan saluran Telegram yang aktif; bila tidak ada yang aktif,
-      // pakai saluran Telegram pertama yang tersimpan.
-      let channel = telegram_channels
-        .iter()
-        .find(|c| c.enabled)
-        .or_else(|| telegram_channels.first())
-        .cloned();
-      let accounts: Vec<AccountRecord> = locked
-        .store
-        .accounts
-        .iter()
-        .filter(|acc| acc.provider_id.is_muse())
-        .cloned()
-        .collect();
-      (channel, accounts)
+        .iter_mut()
+        .find(|c| c.id == channel_id)
+      {
+        ch.muse_talk_topic_id = topic_id;
+        ch.muse_talk_mailbox_message_id = mailbox_message_id;
+        ch.muse_talk_enabled = true;
+      }
+      locked.persist_metadata()?;
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
     };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
 
-    let channel = channel.ok_or_else(|| {
-      "Belum ada saluran Telegram yang tersimpan. Tambahkan saluran Telegram di Pengaturan ini dulu, lalu coba lagi."
-        .to_string()
-    })?;
+  /// Hubungkan Muse Talk: verifikasi token bot (getMe), pastikan grup
+  /// Topics aktif dan bot admin (Pin Messages + Manage Topics), buat
+  /// topik "Muse Talk Data" bila belum ada, kirim/perbarui pesan mailbox
+  /// terpin berisi aturan + anggota. Chat ID kosong = menunggu deteksi
+  /// otomatis dari pesan pertama di grup (saluran harus aktif).
+  pub async fn muse_talk_connect(
+    &self,
+    app: &AppHandle,
+  ) -> Result<MuseTalkStatus, String> {
+    let channel = self.muse_talk_channel().await?;
     let bot_token = channel.telegram_bot_token.trim().to_string();
     if bot_token.is_empty() {
       return Err(
-        "Token bot Telegram pada saluran tersimpan masih kosong. Isi token bot dari @BotFather dan simpan salurannya dulu, lalu coba lagi."
+        "Token bot Telegram masih kosong. Buat bot lewat @BotFather (/newbot), tempel tokennya di form saluran Telegram di atas, lalu Simpan dan Hubungkan."
           .to_string(),
       );
     }
-    let chat_id_raw = channel.telegram_chat_id.trim();
-    if chat_id_raw.is_empty() {
-      return Err(
-        "Chat ID Telegram belum terdeteksi. Aktifkan saluran Telegram, kirim pesan pertama di grup/chat tujuan sampai Chat ID-nya tersimpan, lalu coba lagi."
-          .to_string(),
-      );
+    let client = Self::muse_talk_http_client()?;
+    let me = crate::im_channel::telegram_bot_api(
+      &client,
+      &bot_token,
+      "getMe",
+      serde_json::json!({}),
+    )
+    .await
+    .map_err(|e| format!("Token bot tidak terverifikasi: {e}"))?;
+    let bot_username = me
+      .get("username")
+      .and_then(|v| v.as_str())
+      .map(|u| format!("@{}", u.trim_start_matches('@')));
+    let bot_id = me.get("id").and_then(|v| v.as_i64());
+
+    let chat_id = channel.telegram_chat_id.trim().to_string();
+    if chat_id.is_empty() {
+      let snap = {
+        let locked = self.inner.lock().await;
+        Self::snapshot_from_locked(&locked)
+      };
+      return Ok(MuseTalkStatus {
+        bot_username,
+        chat_label: None,
+        topic_id: channel.muse_talk_topic_id,
+        mailbox_message_id: channel.muse_talk_mailbox_message_id,
+        message: "Token bot terverifikasi. Chat ID grup belum terdeteksi: aktifkan saluran Telegram ini, masukkan bot ke grup Muse Talk sebagai admin, kirim satu pesan apa saja di grup itu, lalu tekan Simpan dan Hubungkan lagi — Chat ID terdeteksi otomatis dari pesan itu.".to_string(),
+        snapshot: snap,
+      });
     }
-    let chat_id: i64 = chat_id_raw.parse().map_err(|_| {
-      "Chat ID Telegram tersimpan bukan angka, jadi belum bisa dipakai untuk Muse Online. Deteksi Chat ID numeriknya dulu lewat pesan pertama di grup/chat tujuan, lalu coba lagi."
-        .to_string()
+
+    let chat = crate::im_channel::telegram_bot_api(
+      &client,
+      &bot_token,
+      "getChat",
+      serde_json::json!({ "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id) }),
+    )
+    .await
+    .map_err(|e| {
+      format!("Grup Telegram tidak terbaca: {e}. Pastikan bot sudah dimasukkan ke grup Muse Talk.")
     })?;
-
-    let owner_ids = telegram_online_owner_ids(&channel.allowed_senders, chat_id);
-    if owner_ids.is_empty() {
-      return Err(
-        "ID pemilik belum diketahui: whitelist pengirim saluran Telegram belum berisi ID pengguna numerik dan Chat ID-nya bukan chat pribadi. Izinkan pengirim (pemilik) di saluran Telegram dulu, lalu coba lagi."
-          .to_string(),
-      );
+    let chat_title = chat
+      .get("title")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|t| !t.is_empty())
+      .unwrap_or("grup Telegram")
+      .to_string();
+    let is_forum = chat
+      .get("is_forum")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    if !is_forum {
+      return Err(format!(
+        "Grup \"{chat_title}\" belum mengaktifkan Topics. Di Telegram buka Edit grup > Topics, aktifkan, lalu tekan Hubungkan lagi."
+      ));
     }
 
-    if accounts.is_empty() {
-      return Err(
-        "Tidak ada akun Muse di aplikasi ini. Tambahkan dan login akun Muse dulu, lalu coba lagi."
-          .to_string(),
-      );
-    }
-
-    let mut members = Vec::with_capacity(accounts.len());
-    for (idx, account) in accounts.iter().enumerate() {
-      let name = {
-        let alias = account.alias.trim();
-        if alias.is_empty() {
-          format!("Akun {}", idx + 1)
-        } else {
-          alias.to_string()
-        }
-      };
-      let key = AccountKey {
-        provider_id: account.provider_id.clone(),
-        uuid: account.uuid.clone(),
-      };
-      let cookie_header = self
-        .read_protocol_cookie_header_for_key(app, &key)
-        .await
-        .unwrap_or_default();
-      if cookie_header.trim().is_empty() {
+    // Bot harus admin dengan Pin Messages + Manage Topics.
+    if let Some(bot_id) = bot_id {
+      let member = crate::im_channel::telegram_bot_api(
+        &client,
+        &bot_token,
+        "getChatMember",
+        serde_json::json!({
+          "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id),
+          "user_id": bot_id,
+        }),
+      )
+      .await
+      .map_err(|e| format!("Status admin bot tidak terbaca: {e}"))?;
+      let status = member
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+      let can_pin = member
+        .get("can_pin_messages")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let can_topics = member
+        .get("can_manage_topics")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      if status != "administrator" && status != "creator" {
         return Err(format!(
-          "Cookie akun Muse “{name}” kosong atau belum terbaca. Buka dan login ulang akun itu di aplikasi ini, lalu coba lagi."
+          "Bot belum jadi admin di grup \"{chat_title}\". Jadikan bot admin dengan izin Pin Messages dan Manage Topics menyala, lalu tekan Hubungkan lagi."
         ));
       }
-      let proxy_url = account
-        .proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-      members.push(serde_json::json!({
-        "name": name,
-        "account_uuid": account.uuid,
-        "cookie_header": cookie_header,
-        "proxy_url": proxy_url,
-        "auto_approve": telegram_online_auto_approve(account.approval_mode),
-      }));
+      if status == "administrator" && (!can_pin || !can_topics) {
+        return Err(format!(
+          "Izin admin bot di grup \"{chat_title}\" belum lengkap: Pin Messages {} dan Manage Topics {} harus menyala. Perbaiki izin admin bot, lalu tekan Hubungkan lagi.",
+          if can_pin { "sudah" } else { "belum" },
+          if can_topics { "sudah" } else { "belum" },
+        ));
+      }
     }
 
-    let config = serde_json::json!({
-      "bot_token": bot_token,
-      "chat_id": chat_id,
-      "owner_ids": owner_ids,
-      "members": members,
-      "rules": {
-        "brevity": true,
-        "custom_rules": "",
-        "untargeted": "first",
-        "rate_limit_secs": 3,
-        "poll_idle_secs": 25,
-        "poll_busy_secs": 1,
-      },
-    });
-    let content = serde_json::to_string_pretty(&config).map_err(|_| {
-      "Gagal menyusun file pengaturan awal Muse Online Telegram. Coba lagi.".to_string()
-    })?;
-    Ok(ExportTelegramOnlineConfig {
-      filename: "telegram-online.json".to_string(),
-      content,
+    // Topik mailbox: pakai yang tersimpan, buat baru bila belum ada.
+    let mut topic_id = channel.muse_talk_topic_id;
+    if topic_id.is_none() {
+      let topic = crate::im_channel::telegram_bot_api(
+        &client,
+        &bot_token,
+        "createForumTopic",
+        serde_json::json!({
+          "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id),
+          "name": MUSE_TALK_TOPIC_NAME,
+        }),
+      )
+      .await
+      .map_err(|e| format!("Gagal membuat topik {MUSE_TALK_TOPIC_NAME}: {e}"))?;
+      topic_id = topic.get("message_thread_id").and_then(|v| v.as_i64());
+      if topic_id.is_none() {
+        return Err(
+          "Telegram tidak mengembalikan ID topik Muse Talk Data. Coba Hubungkan lagi."
+            .to_string(),
+        );
+      }
+    }
+
+    // Mailbox terpin: perbarui pesan lama bila ada, kirim baru bila belum.
+    let mut updated = channel.clone();
+    updated.muse_talk_topic_id = topic_id;
+    let mailbox_text = muse_talk_mailbox_text(&updated);
+    if mailbox_text.chars().count() > 4000 {
+      return Err(
+        "Aturan Muse Talk terlalu panjang untuk satu pesan mailbox Telegram (maks ±4000 karakter termasuk daftar anggota). Pendekkan aturan, lalu coba lagi."
+          .to_string(),
+      );
+    }
+    let mut mailbox_message_id = channel.muse_talk_mailbox_message_id;
+    let mut mailbox_done = false;
+    if let Some(mid) = mailbox_message_id {
+      let edited = crate::im_channel::telegram_bot_api(
+        &client,
+        &bot_token,
+        "editMessageText",
+        serde_json::json!({
+          "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id),
+          "message_id": mid,
+          "text": mailbox_text,
+        }),
+      )
+      .await;
+      match edited {
+        Ok(_) => mailbox_done = true,
+        Err(e) if e.contains("message is not modified") => mailbox_done = true,
+        Err(_) => mailbox_message_id = None,
+      }
+    }
+    if !mailbox_done {
+      let sent = crate::im_channel::telegram_bot_api(
+        &client,
+        &bot_token,
+        "sendMessage",
+        serde_json::json!({
+          "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id),
+          "message_thread_id": topic_id,
+          "text": mailbox_text,
+        }),
+      )
+      .await
+      .map_err(|e| format!("Gagal mengirim mailbox ke topik {MUSE_TALK_TOPIC_NAME}: {e}"))?;
+      mailbox_message_id = sent.get("message_id").and_then(|v| v.as_i64());
+      if let Some(mid) = mailbox_message_id {
+        crate::im_channel::telegram_bot_api(
+          &client,
+          &bot_token,
+          "pinChatMessage",
+          serde_json::json!({
+            "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id),
+            "message_id": mid,
+            "disable_notification": true,
+          }),
+        )
+        .await
+        .map_err(|e| {
+          format!(
+            "Mailbox terkirim ke topik {MUSE_TALK_TOPIC_NAME} tetapi gagal dipin: {e}. Pastikan izin Pin Messages bot menyala."
+          )
+        })?;
+      }
+    }
+
+    let snapshot = self
+      .muse_talk_persist_ids(app, &channel.id, topic_id, mailbox_message_id)
+      .await?;
+    Ok(MuseTalkStatus {
+      bot_username,
+      chat_label: Some(chat_title.clone()),
+      topic_id,
+      mailbox_message_id,
+      message: format!(
+        "Muse Talk terhubung ke grup \"{chat_title}\": topik {MUSE_TALK_TOPIC_NAME} siap dan mailbox aturan+anggota terpin di sana. Chat terbaca tetap di General. Beri tiap Muse token bot yang sama lewat jalur aman beserta teks instruksi dari tombol Salin instruksi, lalu kirim pesan tes di grup dan tunggu balasannya."
+      ),
+      snapshot,
     })
+  }
+
+  /// Kirim pesan tes Muse Talk ke General grup Telegram tersimpan.
+  pub async fn muse_talk_test(&self, app: &AppHandle) -> Result<MuseTalkStatus, String> {
+    let channel = self.muse_talk_channel().await?;
+    let bot_token = channel.telegram_bot_token.trim().to_string();
+    if bot_token.is_empty() {
+      return Err("Token bot Telegram masih kosong. Isi token dari @BotFather di form saluran Telegram, simpan, lalu tes lagi.".to_string());
+    }
+    let chat_id = channel.telegram_chat_id.trim().to_string();
+    if chat_id.is_empty() {
+      return Err("Chat ID grup belum terdeteksi. Kirim satu pesan di grup Muse Talk, lalu Simpan dan Hubungkan sampai Chat ID terdeteksi otomatis.".to_string());
+    }
+    let client = Self::muse_talk_http_client()?;
+    crate::im_channel::telegram_bot_api(
+      &client,
+      &bot_token,
+      "sendMessage",
+      serde_json::json!({
+        "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id),
+        "text": "Tes Muse Talk dari Remuse-pro. Anggota Muse yang terjadwal mengecek grup ini akan membalas pesan tugas di General.",
+      }),
+    )
+    .await
+    .map_err(|e| format!("Pesan tes gagal terkirim: {e}"))?;
+    let snap = {
+      let locked = self.inner.lock().await;
+      Self::snapshot_from_locked(&locked)
+    };
+    let _ = app;
+    Ok(MuseTalkStatus {
+      bot_username: None,
+      chat_label: None,
+      topic_id: channel.muse_talk_topic_id,
+      mailbox_message_id: channel.muse_talk_mailbox_message_id,
+      message: "Pesan tes terkirim ke General grup Muse Talk. Kirim pesan tugas di grup dan tunggu balasan Muse yang terjadwal mengeceknya.".to_string(),
+      snapshot: snap,
+    })
+  }
+
+  /// Sinkronkan aturan+anggota terbaru ke mailbox terpin (edit pesan yang
+  /// sama; bila pesan lama hilang, Hubungkan membuat yang baru).
+  pub async fn muse_talk_sync_rules(
+    &self,
+    app: &AppHandle,
+  ) -> Result<MuseTalkStatus, String> {
+    let channel = self.muse_talk_channel().await?;
+    if channel.muse_talk_topic_id.is_none() || channel.muse_talk_mailbox_message_id.is_none() {
+      return self.muse_talk_connect(app).await;
+    }
+    let bot_token = channel.telegram_bot_token.trim().to_string();
+    if bot_token.is_empty() {
+      return Err("Token bot Telegram masih kosong, aturan belum bisa disinkronkan.".to_string());
+    }
+    let mailbox_text = muse_talk_mailbox_text(&channel);
+    if mailbox_text.chars().count() > 4000 {
+      return Err(
+        "Aturan Muse Talk terlalu panjang untuk satu pesan mailbox Telegram (maks ±4000 karakter termasuk daftar anggota). Pendekkan aturan, lalu coba lagi."
+          .to_string(),
+      );
+    }
+    let client = Self::muse_talk_http_client()?;
+    let edited = crate::im_channel::telegram_bot_api(
+      &client,
+      &bot_token,
+      "editMessageText",
+      serde_json::json!({
+        "chat_id": crate::im_channel::telegram_chat_id_json(channel.telegram_chat_id.trim()),
+        "message_id": channel.muse_talk_mailbox_message_id,
+        "text": mailbox_text,
+      }),
+    )
+    .await;
+    match edited {
+      Ok(_) => {}
+      Err(e) if e.contains("message is not modified") => {}
+      Err(_) => {
+        // Pesan mailbox lama hilang/tidak bisa diedit: buat ulang lewat
+        // jalur Hubungkan (topik tetap, pesan baru terpin).
+        let mut cleared = channel.clone();
+        cleared.muse_talk_mailbox_message_id = None;
+        {
+          let mut locked = self.inner.lock().await;
+          if let Some(ch) = locked
+            .store
+            .settings
+            .im_channels
+            .iter_mut()
+            .find(|c| c.id == cleared.id)
+          {
+            ch.muse_talk_mailbox_message_id = None;
+          }
+          locked.persist_metadata()?;
+          self.mark_store_dirty();
+        }
+        return self.muse_talk_connect(app).await;
+      }
+    }
+    let snap = {
+      let locked = self.inner.lock().await;
+      Self::snapshot_from_locked(&locked)
+    };
+    Ok(MuseTalkStatus {
+      bot_username: None,
+      chat_label: None,
+      topic_id: channel.muse_talk_topic_id,
+      mailbox_message_id: channel.muse_talk_mailbox_message_id,
+      message: "Aturan dan daftar anggota Muse Talk tersinkron ke mailbox terpin di topik Muse Talk Data. Tiap Muse membaca aturan terbaru itu saat mengecek Telegram.".to_string(),
+      snapshot: snap,
+    })
+  }
+
+  /// Teks instruksi untuk satu anggota Muse (tanpa token bot).
+  pub async fn muse_talk_instruction(&self, member_name: &str) -> Result<String, String> {
+    let channel = self.muse_talk_channel().await?;
+    Ok(muse_talk_instruction_text(&channel, member_name))
   }
 
   pub(crate) async fn get_im_channel_config(
@@ -1228,6 +1553,17 @@ impl SessionManager {
     channel.qq_client_secret = channel.qq_client_secret.trim().to_string();
     channel.telegram_bot_token = channel.telegram_bot_token.trim().to_string();
     channel.telegram_chat_id = channel.telegram_chat_id.trim().to_string();
+    channel.muse_talk_rules = channel.muse_talk_rules.trim().to_string();
+    if channel.muse_talk_rules.is_empty() {
+      channel.muse_talk_rules = crate::storage::DEFAULT_MUSE_TALK_RULES.to_string();
+    }
+    if channel.muse_talk_rules.chars().count() > 3000 {
+      return Err(
+        "Aturan Muse Talk terlalu panjang (maks 3000 karakter agar muat di mailbox Telegram). Pendekkan aturan, lalu simpan lagi."
+          .to_string(),
+      );
+    }
+    channel.muse_talk_members = sanitize_muse_talk_members(channel.muse_talk_members);
     channel.allowed_senders = channel
       .allowed_senders
       .into_iter()
@@ -1286,6 +1622,24 @@ impl SessionManager {
         // Chat ID Telegram kosong dihormati apa adanya (belajar ulang dari
         // grup/chat tujuan baru); lihat merge_existing_im_channel_state.
         merge_existing_im_channel_state(&mut channel, &existing);
+        // Topik/mailbox Muse Talk hanya berlaku untuk bot+grup yang sama:
+        // token diganti, Chat ID dikosongkan, atau Chat ID berubah berarti
+        // topik lama tidak berlaku lagi dan dibuat ulang saat Hubungkan.
+        let token_changed = !existing.telegram_bot_token.trim().is_empty()
+          && existing.telegram_bot_token.trim() != channel.telegram_bot_token.trim();
+        let chat_changed = existing.telegram_chat_id.trim() != channel.telegram_chat_id.trim();
+        if token_changed || chat_changed {
+          channel.muse_talk_topic_id = None;
+          channel.muse_talk_mailbox_message_id = None;
+        } else {
+          // Pertahankan ID tersimpan bila frontend belum mengirimnya.
+          if channel.muse_talk_topic_id.is_none() {
+            channel.muse_talk_topic_id = existing.muse_talk_topic_id;
+          }
+          if channel.muse_talk_mailbox_message_id.is_none() {
+            channel.muse_talk_mailbox_message_id = existing.muse_talk_mailbox_message_id;
+          }
+        }
       }
       if let Some(pos) = locked
         .store
@@ -1536,10 +1890,10 @@ impl SessionManager {
 #[cfg(test)]
 mod telegram_channel_state_tests {
   use super::{
-    apply_telegram_cursor_update, merge_existing_im_channel_state, telegram_online_auto_approve,
-    telegram_online_owner_ids,
+    apply_telegram_cursor_update, merge_existing_im_channel_state, muse_talk_instruction_text,
+    muse_talk_mailbox_text, sanitize_muse_talk_members,
   };
-  use crate::storage::{AccountApprovalMode, ImChannelConfig};
+  use crate::storage::{ImChannelConfig, MuseTalkMember};
 
   fn telegram_cfg() -> ImChannelConfig {
     serde_json::from_value(serde_json::json!({
@@ -1625,36 +1979,39 @@ mod telegram_channel_state_tests {
   }
 
   #[test]
-  fn telegram_online_export_mapping_and_owners() {
-    assert_eq!(
-      telegram_online_auto_approve(AccountApprovalMode::Manual),
-      "manual"
-    );
-    assert_eq!(
-      telegram_online_auto_approve(AccountApprovalMode::AutoSafe),
-      "safe"
-    );
-    assert_eq!(
-      telegram_online_auto_approve(AccountApprovalMode::AutoAll),
-      "all"
-    );
-    assert_eq!(
-      telegram_online_auto_approve(AccountApprovalMode::Inherit),
-      "safe"
-    );
-
-    // Whitelist: hanya ID numerik positif, tanpa duplikat.
-    let allowed = vec![
-      "777".to_string(),
-      "bukan-angka".to_string(),
-      "-100111".to_string(),
-      " 777 ".to_string(),
-      "888".to_string(),
+  fn muse_talk_mailbox_and_instruction_carry_rules_without_token() {
+    let mut channel = telegram_cfg();
+    channel.muse_talk_topic_id = Some(42);
+    channel.muse_talk_members = vec![
+      MuseTalkMember { name: "Muse Satu".to_string() },
+      MuseTalkMember { name: "Muse Dua".to_string() },
     ];
-    assert_eq!(telegram_online_owner_ids(&allowed, -100111), vec![777, 888]);
-    // Whitelist kosong + Chat ID grup negatif: tidak ada pemilik.
-    assert!(telegram_online_owner_ids(&[], -100111).is_empty());
-    // Whitelist kosong + Chat ID pribadi positif: Chat ID jadi pemilik.
-    assert_eq!(telegram_online_owner_ids(&[], 12345), vec![12345]);
+    let mailbox = muse_talk_mailbox_text(&channel);
+    assert!(mailbox.contains("MUSE-TALK-MAILBOX v1"));
+    assert!(mailbox.contains("Muse Satu"));
+    assert!(mailbox.contains("Hanya Alam yang memberi perintah"));
+    // Token bot tidak pernah masuk mailbox maupun instruksi.
+    assert!(!mailbox.contains("123456:token"));
+
+    let instruction = muse_talk_instruction_text(&channel, "Muse Satu");
+    assert!(instruction.contains("Muse Satu"));
+    assert!(instruction.contains("15 menit"));
+    assert!(instruction.contains("1–2 menit"));
+    assert!(instruction.contains("Hentikan"));
+    assert!(instruction.contains("-100111"));
+    assert!(!instruction.contains("123456:token"));
+  }
+
+  #[test]
+  fn muse_talk_members_are_deduped_and_capped() {
+    let members = sanitize_muse_talk_members(vec![
+      MuseTalkMember { name: " Muse ".to_string() },
+      MuseTalkMember { name: "muse".to_string() },
+      MuseTalkMember { name: "".to_string() },
+      MuseTalkMember { name: "Muse Dua".to_string() },
+    ]);
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].name, "Muse");
+    assert_eq!(members[1].name, "Muse Dua");
   }
 }
