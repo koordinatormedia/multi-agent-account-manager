@@ -649,7 +649,13 @@ impl SessionManager {
   }
 
   fn muse_talk_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    // WAJIB builder TLS aplikasi (preconfigured webpki-roots + ring),
+    // sama seperti semua jalur Telegram lain. builder reqwest
+    // polos memakai rustls-platform-verifier, yang di Android panic
+    // ("Expect rustls-platform-verifier to be initialized") karena
+    // aplikasi tidak pernah menginisialisasinya — aplikasi langsung
+    // keluar saat Simpan/Tes pesan diklik (v1.0.11).
+    crate::platform::new_reqwest_client_builder()
       .timeout(std::time::Duration::from_secs(20))
       .build()
       .map_err(|_| "Gagal menyiapkan koneksi ke Telegram. Coba lagi.".to_string())
@@ -2013,5 +2019,22 @@ mod telegram_channel_state_tests {
     assert_eq!(members.len(), 2);
     assert_eq!(members[0].name, "Muse");
     assert_eq!(members[1].name, "Muse Dua");
+  }
+
+  #[test]
+  fn muse_talk_and_drive_clients_use_preconfigured_tls_builder() {
+    // Regresi v1.0.11: builder reqwest polos memakai
+    // rustls-platform-verifier yang panic di Android (tidak pernah
+    // diinisialisasi aplikasi) — aplikasi langsung keluar saat
+    // Simpan/Tes pesan Muse Talk diklik, dan mati di tengah login
+    // Drive di HP. Kedua jalur wajib builder TLS aplikasi.
+    let bridges = include_str!("bridges_im.rs");
+    let drive = include_str!("google_drive.rs");
+    assert!(!bridges.contains(concat!("reqwest::Client::", "builder()")));
+    assert!(!drive.contains(concat!("reqwest::Client::", "builder()")));
+    assert!(bridges.contains("new_reqwest_client_builder()"));
+    assert!(drive.contains("new_reqwest_client_builder()"));
+    // Client Muse Talk benar-benar bisa dibangun.
+    assert!(super::SessionManager::muse_talk_http_client().is_ok());
   }
 }

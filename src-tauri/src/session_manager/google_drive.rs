@@ -268,7 +268,11 @@ impl SessionManager {
   }
 
   fn drive_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    // WAJIB builder TLS aplikasi (preconfigured webpki-roots + ring).
+    // builder reqwest polos memakai rustls-platform-verifier,
+    // yang di Android panic karena tidak pernah diinisialisasi aplikasi
+    // — aplikasi mati di tengah login Drive di HP.
+    crate::platform::new_reqwest_client_builder()
       .timeout(std::time::Duration::from_secs(120))
       .build()
       .map_err(|e| e.to_string())
