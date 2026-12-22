@@ -3396,6 +3396,30 @@ async fn telegram_api_call(
   })
 }
 
+/// Panggilan Bot API Telegram untuk Muse Talk (getMe/getChat/
+/// createForumTopic/sendMessage/pinChatMessage/editMessageText).
+/// Error tidak pernah memuat token bot.
+pub async fn telegram_bot_api(
+  client: &reqwest::Client,
+  bot_token: &str,
+  method: &str,
+  payload: Value,
+) -> Result<Value, String> {
+  telegram_api_call(client, bot_token, method, payload)
+    .await
+    .map_err(|f| {
+      if f.code > 0 {
+        format!("Telegram menolak {method} ({}): {}", f.code, clip_err_body(&f.message))
+      } else {
+        f.message
+      }
+    })
+}
+
+pub fn telegram_chat_id_json(chat_id: &str) -> Value {
+  telegram_chat_id_value(chat_id)
+}
+
 /// Validasi tujuan Telegram lewat `getChat` di latar belakang dan catat
 /// nama/jenis tujuan (atau errornya) ke detail status saluran. Tidak
 /// memblokir polling/pesan masuk; kegagalan tidak menghentikan worker
@@ -3877,6 +3901,11 @@ mod tests {
       telegram_bot_token: "123456:token-rahasia".to_string(),
       telegram_chat_id: String::new(),
       telegram_last_update_id: 0,
+      muse_talk_enabled: false,
+      muse_talk_rules: crate::storage::DEFAULT_MUSE_TALK_RULES.to_string(),
+      muse_talk_members: Vec::new(),
+      muse_talk_topic_id: None,
+      muse_talk_mailbox_message_id: None,
     }
   }
 

@@ -30,7 +30,7 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  CachedMediaPayload, ExportAccountCookiesText, ExportTelegramOnlineConfig,
+  CachedMediaPayload, ExportAccountCookiesText, MuseTalkStatus,
   ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
@@ -243,19 +243,59 @@ async fn export_account_cookies_text(
   mgr.export_account_cookies_text(&app, &provider_id, &uuid).await
 }
 
-/// Ekspor pengaturan awal Muse Online Telegram { filename, content }
-/// untuk daemon mandiri di VPS. Hanya halaman manager; isi file memuat
-/// token bot dan cookie akun, tidak pernah di-log.
+/// Muse Talk: hubungkan bot+grup Telegram tersimpan, buat topik
+/// "Muse Talk Data" dan mailbox terpin. Hanya halaman manager; token
+/// bot tidak pernah dikembalikan/ditampilkan.
 #[tauri::command]
-async fn export_telegram_online_config(
+async fn muse_talk_connect(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
-) -> Result<ExportTelegramOnlineConfig, String> {
+) -> Result<MuseTalkStatus, String> {
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  mgr.export_telegram_online_config(&app).await
+  mgr.muse_talk_connect(&app).await
+}
+
+/// Muse Talk: kirim pesan tes ke General grup Telegram tersimpan.
+#[tauri::command]
+async fn muse_talk_test(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<MuseTalkStatus, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
+  }
+  mgr.muse_talk_test(&app).await
+}
+
+/// Muse Talk: sinkronkan aturan+anggota ke mailbox terpin.
+#[tauri::command]
+async fn muse_talk_sync_rules(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<MuseTalkStatus, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
+  }
+  mgr.muse_talk_sync_rules(&app).await
+}
+
+/// Muse Talk: teks instruksi untuk satu anggota Muse (tanpa token bot;
+/// token diberikan Alam lewat jalur aman terpisah).
+#[tauri::command]
+async fn muse_talk_instruction(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  member_name: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
+  }
+  mgr.muse_talk_instruction(&member_name).await
 }
 
 /// Status PIN aplikasi { hasPin }. Nama utama frontend:
@@ -3751,7 +3791,10 @@ pub fn run() {
       check_accounts_proxy_health,
       copy_account_cookie,
       export_account_cookies_text,
-      export_telegram_online_config,
+      muse_talk_connect,
+      muse_talk_test,
+      muse_talk_sync_rules,
+      muse_talk_instruction,
       app_pin_status,
       set_app_pin,
       clear_app_pin,
