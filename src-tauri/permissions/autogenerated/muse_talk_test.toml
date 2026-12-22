@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-muse-talk-test"
+description = "Enables the muse_talk_test command without any pre-configured scope."
+commands.allow = ["muse_talk_test"]
+
+[[permission]]
+identifier = "deny-muse-talk-test"
+description = "Denies the muse_talk_test command without any pre-configured scope."
+commands.deny = ["muse_talk_test"]
