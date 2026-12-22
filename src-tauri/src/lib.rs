@@ -30,7 +30,7 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  CachedMediaPayload, ExportAccountCookiesText, MuseTalkStatus,
+  CachedMediaPayload, ExportAccountCookiesText, MuseTalkCreateBotResult, MuseTalkStatus,
   ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
@@ -296,6 +296,36 @@ async fn muse_talk_instruction(
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
   mgr.muse_talk_instruction(&member_name).await
+}
+
+/// Muse Talk: mulai pembuatan bot anggota otomatis (Managed Bots).
+/// Mengembalikan tautan konfirmasi Telegram; token bot anggota diambil
+/// aplikasi sendiri sesudah Alam mengonfirmasi, tidak pernah ditampilkan.
+#[tauri::command]
+async fn muse_talk_create_member_bot(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  member_name: String,
+) -> Result<MuseTalkCreateBotResult, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
+  }
+  mgr.muse_talk_create_member_bot(&app, &member_name).await
+}
+
+/// Muse Talk: verifikasi bot koordinator + semua bot anggota dan
+/// catat statusnya di kartu anggota. Tanpa token dikembalikan.
+#[tauri::command]
+async fn muse_talk_verify_members(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<MuseTalkStatus, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
+  }
+  mgr.muse_talk_verify_members(&app).await
 }
 
 /// Status PIN aplikasi { hasPin }. Nama utama frontend:
@@ -3795,6 +3825,8 @@ pub fn run() {
       muse_talk_test,
       muse_talk_sync_rules,
       muse_talk_instruction,
+      muse_talk_create_member_bot,
+      muse_talk_verify_members,
       app_pin_status,
       set_app_pin,
       clear_app_pin,

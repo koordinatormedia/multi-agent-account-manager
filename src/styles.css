@@ -11815,6 +11815,14 @@ body.wx-col-resizing * {
   gap: 8px;
 }
 
+.muse-talk-member-card {
+  border-color: var(--border, rgba(127, 127, 127, 0.35));
+}
+
+.muse-talk-member-card details summary {
+  cursor: pointer;
+}
+
 .im-qr-box {
   display: flex;
   align-items: center;

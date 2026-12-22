@@ -96,9 +96,24 @@ export interface ImChannelConfig {
   // mengecek grup Telegram saluran ini, tanpa server perantara.
   museTalkEnabled?: boolean;
   museTalkRules?: string;
-  museTalkMembers?: { name: string }[];
+  museTalkMembers?: MuseTalkMember[];
   museTalkTopicId?: number | null;
   museTalkMailboxMessageId?: number | null;
+  museTalkCoordinatorUsername?: string;
+  museTalkCoordinatorBotId?: number | null;
+}
+
+/** Anggota Muse Talk dengan bot Telegramnya sendiri (v1.0.12). */
+export interface MuseTalkMember {
+  name: string;
+  botToken?: string;
+  botId?: number | null;
+  botUsername?: string;
+  settingsApplied?: boolean;
+  isAdmin?: boolean;
+  lastError?: string;
+  pendingUsername?: string;
+  pendingSinceMs?: number;
 }
 
 export interface ImChannelRuntimeStatus {
@@ -1083,6 +1098,14 @@ export interface MuseTalkStatusResult {
   chatLabel: string | null;
   topicId: number | null;
   mailboxMessageId: number | null;
+  message: string;
+  snapshot: ManagerSnapshot;
+}
+
+/** Hasil invoke muse_talk_create_member_bot. Tidak memuat token. */
+export interface MuseTalkCreateBotResult {
+  url: string;
+  suggestedUsername: string;
   message: string;
   snapshot: ManagerSnapshot;
 }

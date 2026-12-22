@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-muse-talk-verify-members"
+description = "Enables the muse_talk_verify_members command without any pre-configured scope."
+commands.allow = ["muse_talk_verify_members"]
+
+[[permission]]
+identifier = "deny-muse-talk-verify-members"
+description = "Denies the muse_talk_verify_members command without any pre-configured scope."
+commands.deny = ["muse_talk_verify_members"]
