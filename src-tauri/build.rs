@@ -19,6 +19,7 @@ const APP_COMMANDS: &[&str] = &[
     "muse_talk_instruction",
     "muse_talk_create_member_bot",
     "muse_talk_verify_members",
+    "muse_talk_sync_members",
     "take_shared_text",
     "clear_app_pin",
     "set_app_pin",
