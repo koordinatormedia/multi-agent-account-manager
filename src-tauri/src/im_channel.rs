@@ -1290,6 +1290,44 @@ impl OutboundSink {
     }
 }
 
+
+/// Token bot Telegram pasangan akun pengirim (sinkron langsung):
+/// akun terikat ke bot anggota memakai token bot anggota itu, akun
+/// koordinator memakai token bot koordinator saluran. None = akun
+/// belum terikat / bot pasangan belum ada, cermin jatuh ke bot
+/// koordinator berlabel nama seperti sebelumnya. Token hanya dipakai
+/// untuk Bot API, tidak pernah ditampilkan atau dicatat.
+pub fn telegram_bound_bot_token(
+    cfg: &ImChannelConfig,
+    sender: Option<&AccountKey>,
+) -> Option<String> {
+    let sender = &crate::storage::base_account_key(sender?);
+    if cfg.muse_talk_coordinator_account.as_ref() == Some(sender) {
+        let token = cfg.telegram_bot_token.trim();
+        return (!token.is_empty()).then(|| token.to_string());
+    }
+    cfg.muse_talk_members
+        .iter()
+        .find(|m| m.account_key.as_ref() == Some(sender))
+        .map(|m| m.bot_token.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// Buang label "[Nama]" di baris pertama teks cermin bila pesan
+/// dikirim bot pasangan anggota sendiri: identitas bot di Telegram
+/// sudah menunjukkan pengirimnya, label ganda tidak perlu.
+pub fn strip_mirror_sender_label(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((label, remainder)) = rest.split_once(']') {
+            if !label.trim().is_empty() && !label.contains('\n') {
+                return remainder.trim_start_matches('\n').to_string();
+            }
+        }
+    }
+    text.to_string()
+}
+
 pub fn build_wechat_send_payload(to_user_id: &str, context_token: &str, text: &str) -> Value {
     let client_id = format!("dh-{}", Uuid::new_v4().simple());
     json!({
@@ -1742,6 +1780,19 @@ pub fn parse_telegram_updates(
                 .unwrap_or(false)
             {
                 return None;
+            }
+            // Anti-loop sinkron langsung: pesan bot koordinator/anggota
+            // sendiri tidak pernah diteruskan balik ke grup aplikasi,
+            // walau penanda is_bot tidak terbaca.
+            if let Some(from_id) = from.get("id").and_then(|v| v.as_i64()) {
+                if cfg.muse_talk_coordinator_bot_id == Some(from_id)
+                    || cfg
+                        .muse_talk_members
+                        .iter()
+                        .any(|m| m.bot_id == Some(from_id))
+                {
+                    return None;
+                }
             }
             let sender_id = from.get("id")?.as_i64()?.to_string();
             if chat_id.is_empty() {
@@ -2261,6 +2312,7 @@ impl ImChannelRuntime {
         group_id: &str,
         text: &str,
         media: &[MirrorMedia],
+        sender: Option<&AccountKey>,
     ) {
         // Setiap target membawa id kanal + Chat ID tujuannya agar hasil cermin
         // Telegram (termasuk gagal persiapan) bisa dicatat ke status saluran
@@ -2271,6 +2323,7 @@ impl ImChannelRuntime {
             telegram_chat_id: String,
             sink: Option<OutboundSink>,
             setup_error: Option<String>,
+            text: String,
         }
         let targets: Vec<MirrorTarget> = {
             let Ok(map) = self.last_sinks.lock() else {
@@ -2289,7 +2342,16 @@ impl ImChannelRuntime {
           // dari pesan masuk terakhir (context token / msg id).
           if cfg.kind == ImChannelKind::Telegram {
             let chat_id = cfg.telegram_chat_id.trim().to_string();
-            let bot_token = cfg.telegram_bot_token.trim().to_string();
+            // Sinkron langsung: jawaban akun yang terikat ke bot
+            // anggota dikirim memakai bot pasangannya sendiri tanpa
+            // label nama; selain itu bot koordinator berlabel.
+            let bound_token = telegram_bound_bot_token(cfg, sender);
+            let target_text = if bound_token.is_some() {
+              strip_mirror_sender_label(text)
+            } else {
+              text.to_string()
+            };
+            let bot_token = bound_token.unwrap_or_else(|| cfg.telegram_bot_token.trim().to_string());
             // Chat ID yang sengaja dikosongkan tidak boleh jatuh ke sink
             // pesan masuk terakhir: itu tujuan grup lama.
             let (sink, setup_error) = if bot_token.is_empty() {
@@ -2332,6 +2394,7 @@ impl ImChannelRuntime {
               telegram_chat_id: chat_id,
               sink,
               setup_error,
+              text: target_text,
             };
           }
           MirrorTarget {
@@ -2340,13 +2403,14 @@ impl ImChannelRuntime {
             telegram_chat_id: String::new(),
             sink: map.get(&cfg.id).cloned(),
             setup_error: None,
+            text: text.to_string(),
           }
         })
         .collect()
         };
         for target in targets {
             let result = match (target.sink, target.setup_error) {
-                (Some(sink), _) => sink.send_mirror(text, media).await,
+                (Some(sink), _) => sink.send_mirror(&target.text, media).await,
                 (None, Some(err)) => Err(err),
                 // Kanal non-Telegram tanpa sink pesan masuk memang belum bisa
                 // dicerminkan; perilaku lama dipertahankan.
@@ -2755,7 +2819,31 @@ async fn handle_inbound_message(
             };
             let target_members = match mgr.list_im_group_members(gid).await {
                 Ok((_, _, members)) => {
-                    let (mention_all, picked) = resolve_im_group_mentions(&msg.text, &members);
+                    let (mention_all, mut picked) =
+                        resolve_im_group_mentions(&msg.text, &members);
+                    // Sinkron langsung: @username bot anggota mengarah
+                    // ke akun pasangan bot itu di aplikasi.
+                    for member in &cfg.muse_talk_members {
+                        let username =
+                            member.bot_username.trim().trim_start_matches('@');
+                        if username.is_empty() {
+                            continue;
+                        }
+                        let needle = format!("@{username}");
+                        let mentioned = msg
+                            .text
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '@' || c == '_'))
+                            .any(|tok| tok.eq_ignore_ascii_case(&needle));
+                        if mentioned {
+                            if let Some(key) = &member.account_key {
+                                if members.iter().any(|(_, k, ..)| k == key)
+                                    && !picked.contains(key)
+                                {
+                                    picked.push(key.clone());
+                                }
+                            }
+                        }
+                    }
                     if mention_all || picked.is_empty() {
                         None
                     } else {
@@ -2809,10 +2897,14 @@ async fn handle_inbound_message(
                 st.handled_count = st.handled_count.saturating_add(1);
                 st.last_error = None;
             });
-            if let Err(err) = sink.send_text(&reply).await {
-                runtime.update_status_for_gen(gen_id, &channel_id, |st| {
-                    st.last_error = Some(clip_err_body(&err));
-                });
+            // Balasan kosong = jawaban sudah dikirim bot pasangan
+            // anggota masing-masing; jangan kirim agregat kosong.
+            if !reply.trim().is_empty() {
+                if let Err(err) = sink.send_text(&reply).await {
+                    runtime.update_status_for_gen(gen_id, &channel_id, |st| {
+                        st.last_error = Some(clip_err_body(&err));
+                    });
+                }
             }
         }
         Err(err) => {
@@ -4015,6 +4107,7 @@ mod tests {
             muse_talk_mailbox_message_id: None,
             muse_talk_coordinator_username: String::new(),
             muse_talk_coordinator_bot_id: None,
+            muse_talk_coordinator_account: None,
         }
     }
 
@@ -4347,6 +4440,75 @@ mod tests {
         );
         assert_eq!(parsed[4].update_id, 105);
         assert_eq!(parsed[4].chat_id, "12345");
+    }
+
+
+    #[test]
+    fn telegram_bound_bot_token_and_label_strip() {
+        let mut cfg = sample_cfg(ImChannelKind::Telegram);
+        cfg.telegram_bot_token = "111:koordinator".to_string();
+        let member_key = AccountKey {
+            provider_id: crate::providers::ProviderId::muse(),
+            uuid: "u1".to_string(),
+        };
+        let coord_key = AccountKey {
+            provider_id: crate::providers::ProviderId::muse(),
+            uuid: "u2".to_string(),
+        };
+        cfg.muse_talk_coordinator_account = Some(coord_key.clone());
+        cfg.muse_talk_members = vec![crate::storage::MuseTalkMember {
+            name: "Anggota 1".to_string(),
+            bot_token: "222:anggota".to_string(),
+            bot_id: Some(222),
+            bot_username: "Anggota1Bot".to_string(),
+            account_key: Some(member_key.clone()),
+            ..Default::default()
+        }];
+        assert_eq!(
+            telegram_bound_bot_token(&cfg, Some(&member_key)).as_deref(),
+            Some("222:anggota")
+        );
+        assert_eq!(
+            telegram_bound_bot_token(&cfg, Some(&coord_key)).as_deref(),
+            Some("111:koordinator")
+        );
+        let other = AccountKey {
+            provider_id: crate::providers::ProviderId::muse(),
+            uuid: "u9".to_string(),
+        };
+        assert!(telegram_bound_bot_token(&cfg, Some(&other)).is_none());
+        assert!(telegram_bound_bot_token(&cfg, None).is_none());
+        assert_eq!(strip_mirror_sender_label("[Anggota 1]\nhalo"), "halo");
+        assert_eq!(strip_mirror_sender_label("[Anggota 1]"), "");
+        assert_eq!(strip_mirror_sender_label("halo [bukan label]"), "halo [bukan label]");
+    }
+
+    #[test]
+    fn telegram_own_member_bot_messages_are_ignored() {
+        let mut cfg = sample_cfg(ImChannelKind::Telegram);
+        cfg.muse_talk_coordinator_bot_id = Some(111);
+        cfg.muse_talk_members = vec![crate::storage::MuseTalkMember {
+            name: "Anggota 1".to_string(),
+            bot_id: Some(222),
+            ..Default::default()
+        }];
+        let payload = json!({
+          "result": [
+            { "update_id": 201, "message": { "message_id": 1,
+              "from": { "id": 222, "is_bot": false, "first_name": "Anggota1Bot" },
+              "chat": { "id": -1001, "type": "supergroup" }, "text": "jawaban sendiri" } },
+            { "update_id": 202, "message": { "message_id": 2,
+              "from": { "id": 111, "is_bot": false, "first_name": "KoordinatorBot" },
+              "chat": { "id": -1001, "type": "supergroup" }, "text": "cermin sendiri" } },
+            { "update_id": 203, "message": { "message_id": 3,
+              "from": { "id": 12345, "is_bot": false, "first_name": "Alam" },
+              "chat": { "id": -1001, "type": "supergroup" }, "text": "perintah pemilik" } }
+          ]
+        });
+        let parsed = parse_telegram_updates(&payload, &cfg, "KoordinatorBot");
+        assert!(parsed[0].message.is_none());
+        assert!(parsed[1].message.is_none());
+        assert_eq!(parsed[2].message.as_ref().unwrap().text, "perintah pemilik");
     }
 
     #[test]

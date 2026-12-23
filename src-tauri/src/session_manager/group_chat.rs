@@ -4098,8 +4098,25 @@ impl SessionManager {
           .rev()
           .find(|msg| msg.role == "user")
           .is_some_and(|msg| msg.sender_name != "Saya");
+        // Sinkron langsung: putaran dari Telegram tetap dicerminkan
+        // bila akun penjawab terikat ke bot pasangannya, agar jawaban
+        // tampil di Telegram sebagai bot anggota itu sendiri (jalur
+        // dispatch tidak lagi mengirim agregat untuk penjawab
+        // terikat, jadi tidak dobel). Penjawab belum terikat tetap
+        // dilewati di sini dan dikirim agregat lewat bot koordinator.
+        let sender_bound = message.sender.as_ref().is_some_and(|sender| {
+          locked.store.settings.im_channels.iter().any(|cfg| {
+            cfg.enabled
+              && cfg.kind == crate::storage::ImChannelKind::Telegram
+              && cfg.target_kind == crate::storage::ImChannelTargetKind::Group
+              && cfg.target_group_id.as_deref() == Some(group_id)
+              && crate::im_channel::telegram_bound_bot_token(cfg, Some(sender)).is_some()
+          })
+        });
         let final_content = content_opt.as_deref().unwrap_or(&message.content);
-        if from_im || (final_content.trim().is_empty() && message.media.is_empty()) {
+        if (from_im && !sender_bound)
+          || (final_content.trim().is_empty() && message.media.is_empty())
+        {
           None
         } else {
           let mut text = if final_content.trim().is_empty() {
@@ -4122,6 +4139,7 @@ impl SessionManager {
             text,
             locked.store.settings.im_channels.clone(),
             mirror_media,
+            message.sender.clone(),
           ))
         }
       } else {
@@ -4258,7 +4276,7 @@ impl SessionManager {
     if let Some(snap) = snap_opt {
       // Cermin IM di-spawn di luar lock; receiver di sini &self (bukan Arc),
       // jadi yang di-clone runtime kanal + konfigurasi yang sudah ditangkap.
-      if let Some((mirror_text, mirror_configs, mirror_media)) = mirror_opt {
+      if let Some((mirror_text, mirror_configs, mirror_media, mirror_sender)) = mirror_opt {
         let runtime = Arc::clone(&self.im_channels);
         let mirror_group_id = group_id.to_string();
         tauri::async_runtime::spawn(async move {
@@ -4268,6 +4286,7 @@ impl SessionManager {
               &mirror_group_id,
               &mirror_text,
               &mirror_media,
+              mirror_sender.as_ref(),
             )
             .await;
         });

@@ -101,6 +101,8 @@ export interface ImChannelConfig {
   museTalkMailboxMessageId?: number | null;
   museTalkCoordinatorUsername?: string;
   museTalkCoordinatorBotId?: number | null;
+  /** Akun koordinator di aplikasi yang terikat ke bot koordinator. */
+  museTalkCoordinatorAccount?: AccountKey | null;
 }
 
 /** Anggota Muse Talk dengan bot Telegramnya sendiri (v1.0.12). */
@@ -114,6 +116,9 @@ export interface MuseTalkMember {
   lastError?: string;
   pendingUsername?: string;
   pendingSinceMs?: number;
+  /** Akun di aplikasi yang terikat satu-satu ke bot anggota ini;
+   *  null/kosong = tidak ada di aplikasi, hanya terjadwal. */
+  accountKey?: AccountKey | null;
 }
 
 export interface ImChannelRuntimeStatus {

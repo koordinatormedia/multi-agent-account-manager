@@ -400,6 +400,12 @@ pub struct MuseTalkMember {
     pub pending_username: String,
     #[serde(default)]
     pub pending_since_ms: u64,
+    /// Akun di aplikasi yang terikat satu-satu ke bot anggota ini
+    /// (sinkron langsung Telegram). None = akun tidak ada di aplikasi,
+    /// anggota ini hanya berjalan terjadwal lewat botnya. Token bot
+    /// tetap hanya di field bot_token lokal ini.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<AccountKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,6 +471,10 @@ pub struct ImChannelConfig {
     pub muse_talk_coordinator_username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muse_talk_coordinator_bot_id: Option<i64>,
+    /// Akun koordinator di aplikasi yang terikat ke bot koordinator
+    /// saluran ini. None = koordinator tidak ada di aplikasi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muse_talk_coordinator_account: Option<AccountKey>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

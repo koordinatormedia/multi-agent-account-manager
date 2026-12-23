@@ -791,6 +791,7 @@ type ModalMode =
       imMessage?: string | null;
       museTalkRulesDraft?: string | null;
       museTalkMembersDraft?: MuseTalkMember[] | null;
+      museTalkCoordinatorAccountDraft?: AccountKey | null | undefined;
       museTalkBusy?: boolean;
       imWechatQr?: ImWechatQrStartResult | null;
       imWechatQrStatus?: string | null;
@@ -18304,6 +18305,32 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     const hasBinding = !meta.isExternal && Boolean(
       (activeGroup.threadBindings ?? []).some((tb) => sameAccountKey(tb.member, m))
     );
+    // Status sinkron Telegram anggota ini di grup ini (bila grup
+    // terhubung ke saluran Telegram): terikat bot pasangan + sesi
+    // hidup = langsung, terikat tapi sesi habis, selain itu terjadwal.
+    const tgChannel = (state.settings.imChannels ?? []).find(
+      (c) => c.enabled && c.kind === "telegram" && c.targetKind === "group" && c.targetGroupId === activeGroup.id
+    );
+    let tgPresence = "";
+    if (tgChannel) {
+      const boundMember = (tgChannel.museTalkMembers ?? []).find(
+        (mm) => mm.accountKey && sameAccountKey(mm.accountKey, m)
+      );
+      const isCoordinator =
+        tgChannel.museTalkCoordinatorAccount &&
+        sameAccountKey(tgChannel.museTalkCoordinatorAccount, m);
+      if (boundMember || isCoordinator) {
+        tgPresence = museTalkPresenceLabel(
+          state,
+          m,
+          isCoordinator
+            ? Boolean((tgChannel.telegramBotToken ?? "").trim())
+            : Boolean((boundMember?.botToken ?? "").trim())
+        );
+      } else {
+        tgPresence = "Tidak ada di aplikasi — terjadwal";
+      }
+    }
     return {
       key: m,
       isExternal: meta.isExternal,
@@ -18316,6 +18343,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       isNeedsAuth,
       isBusy,
       hasBinding,
+      tgPresence,
     };
   });
 
@@ -18431,7 +18459,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               .map((m) => {
                 const selectedIdx = selectedTargets.findIndex((t) => sameAccountKey(t, m.key));
                 const activeTarget = selectedIdx >= 0;
-                return `<button class="group-target-chip ${activeTarget ? "active" : ""}" data-group-target-provider="${escapeHtml(m.key.providerId)}" data-group-target-uuid="${escapeHtml(m.key.uuid)}" type="button">@${escapeHtml(m.alias)}</button>`;
+                return `<button class="group-target-chip ${activeTarget ? "active" : ""}" data-group-target-provider="${escapeHtml(m.key.providerId)}" data-group-target-uuid="${escapeHtml(m.key.uuid)}" type="button" ${m.tgPresence ? `title="${escapeHtml(m.tgPresence)}"` : ""}>@${escapeHtml(m.alias)}${m.tgPresence ? ` · ${escapeHtml(m.tgPresence.includes("langsung") ? "Langsung" : m.tgPresence.includes("sesi habis") ? "Sesi habis" : "Terjadwal")}` : ""}</button>`;
               })
               .join("")}
           </div>
@@ -18515,6 +18543,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                           >
                             <span class="group-chip-dot"></span>
                             <span class="group-chip-name">${escapeHtml(m.alias)}</span>
+                            ${m.tgPresence ? `<span class="group-chip-provider" title="${escapeHtml(m.tgPresence)}">${escapeHtml(m.tgPresence.includes("langsung") ? "Langsung" : m.tgPresence.includes("sesi habis") ? "Sesi habis" : "Terjadwal")}</span>` : ""}
                             ${m.hasBinding ? `<span class="group-chip-provider">${tHtml("会话")}</span>` : ""}
                           </button>
                         `;
@@ -31839,6 +31868,9 @@ function normalizeImChannel(ch: ImChannelConfig): ImChannelConfig {
       lastError: mm.lastError ?? "",
       pendingUsername: mm.pendingUsername ?? "",
       pendingSinceMs: typeof mm.pendingSinceMs === "number" ? mm.pendingSinceMs : 0,
+      accountKey: mm.accountKey
+        ? { providerId: mm.accountKey.providerId, uuid: mm.accountKey.uuid }
+        : null,
     })),
     museTalkTopicId: typeof ch.museTalkTopicId === "number" ? ch.museTalkTopicId : null,
     museTalkMailboxMessageId:
@@ -31846,6 +31878,12 @@ function normalizeImChannel(ch: ImChannelConfig): ImChannelConfig {
     museTalkCoordinatorUsername: ch.museTalkCoordinatorUsername ?? "",
     museTalkCoordinatorBotId:
       typeof ch.museTalkCoordinatorBotId === "number" ? ch.museTalkCoordinatorBotId : null,
+    museTalkCoordinatorAccount: ch.museTalkCoordinatorAccount
+      ? {
+          providerId: ch.museTalkCoordinatorAccount.providerId,
+          uuid: ch.museTalkCoordinatorAccount.uuid,
+        }
+      : null,
   };
 }
 
@@ -31907,7 +31945,50 @@ function createDraftImChannel(kind: ImChannelKind, state: ManagerSnapshot): ImCh
     museTalkMailboxMessageId: null,
     museTalkCoordinatorUsername: "",
     museTalkCoordinatorBotId: null,
+    museTalkCoordinatorAccount: null,
   };
+}
+
+
+/** Status sinkron langsung satu anggota Telegram, disinkronkan dari
+ *  ada/tidaknya akun di aplikasi, hidupnya sesi, dan bot pasangan. */
+function museTalkPresenceLabel(
+  state: ManagerSnapshot,
+  accountKey: AccountKey | null | undefined,
+  hasBot: boolean
+): string {
+  if (!accountKey) return "Tidak ada di aplikasi — terjadwal";
+  const acc = state.accounts.find(
+    (a) => a.providerId === accountKey.providerId && a.uuid === accountKey.uuid
+  );
+  const ext = state.externalAgents.find(
+    (e) =>
+      (e.kind === "openai_api" ? "api" : "cli") === accountKey.providerId &&
+      e.id === accountKey.uuid
+  );
+  if (!acc && !ext) return "Tidak ada di aplikasi — terjadwal";
+  if (acc && acc.authState !== "authenticated") return "Ada tapi sesi habis";
+  if (!hasBot) return "Ada di aplikasi — bot pasangan belum ada";
+  return "Ada di aplikasi — langsung";
+}
+
+function museTalkAccountOptions(state: ManagerSnapshot): { val: string; label: string }[] {
+  const out: { val: string; label: string }[] = [];
+  for (const acc of state.accounts) {
+    const prov = state.providers.find((p) => p.id === acc.providerId);
+    const pname = prov ? localizeProviderShortName(prov) : acc.providerId;
+    out.push({
+      val: `${acc.providerId}::${acc.uuid}`,
+      label: `${pname} · ${localizeAccountAlias(acc.alias)}${acc.authState === "authenticated" ? "" : " (sesi habis)"}`,
+    });
+  }
+  for (const ext of state.externalAgents) {
+    out.push({
+      val: `${ext.kind === "openai_api" ? "api" : "cli"}::${ext.id}`,
+      label: `${ext.kind === "openai_api" ? "API" : "CLI"} · ${localizeAccountAlias(ext.name)}`,
+    });
+  }
+  return out;
 }
 
 function renderImChannelsSettingsCard(
@@ -32295,6 +32376,10 @@ function renderImChannelsSettingsCard(
               : mt.museTalkTopicId
                 ? `Terhubung ke grup Telegram (Chat ID ${mt.telegramChatId})${coordinatorUsername ? `, bot koordinator @${coordinatorUsername}` : ""}. Topik Muse Talk Data dan mailbox v2 terpin sudah dibuat; aturan di bawah tersinkron ke mailbox itu.`
                 : `Chat ID grup terdeteksi (${mt.telegramChatId}). Tekan Simpan dan Hubungkan untuk menyalakan Bot Management Mode koordinator, membuat topik Muse Talk Data, dan mailbox v2 terpin.`;
+        const coordinatorAccountDraft =
+          m.museTalkCoordinatorAccountDraft !== undefined
+            ? m.museTalkCoordinatorAccountDraft
+            : mt?.museTalkCoordinatorAccount ?? null;
         const memberCards = membersDraft
           .map((mm, idx) => {
             const username = (mm.botUsername ?? "").trim().replace(/^@/, "");
@@ -32311,6 +32396,14 @@ function renderImChannelsSettingsCard(
               <label class="bridge-sub-label" for="modal-muse-talk-member-name-${idx}">Nama Muse anggota</label>
               <input id="modal-muse-talk-member-name-${idx}" class="modal-input" data-muse-talk-member-name="${idx}" type="text" maxlength="40" placeholder="Mis. Sisi Pria" value="${escapeHtml(mm.name)}" ${mtBusy ? "disabled" : ""} />
             </div>
+            <div>
+              <label class="bridge-sub-label" for="modal-muse-talk-member-account-${idx}">Akun pasangan di aplikasi (sinkron langsung)</label>
+              <select id="modal-muse-talk-member-account-${idx}" class="modal-input" data-muse-talk-member-account="${idx}" ${mtBusy ? "disabled" : ""}>
+                <option value="" ${!mm.accountKey ? "selected" : ""}>Tidak ada di aplikasi — terjadwal</option>
+                ${museTalkAccountOptions(state).map((o) => `<option value="${escapeHtml(o.val)}" ${mm.accountKey && `${mm.accountKey.providerId}::${mm.accountKey.uuid}` === o.val ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="modal-hint"><span class="shortcut-status-pill ${museTalkPresenceLabel(state, mm.accountKey, hasBot).startsWith("Ada di aplikasi — langsung") ? "ok" : ""}">${escapeHtml(museTalkPresenceLabel(state, mm.accountKey, hasBot))}</span></div>
             <div class="modal-hint">${escapeHtml(memberStatus(mm))}</div>
             ${mm.lastError?.trim() ? `<div class="modal-hint error-hint" role="alert">${escapeHtml(mm.lastError.trim())}</div>` : ""}
             <div class="bridge-actions-row">
@@ -32342,6 +32435,14 @@ function renderImChannelsSettingsCard(
           <li>Beri tiap Muse teks dari tombol Salin instruksi dan token botnya sendiri lewat jalur aman terpisah (token tidak ada di teks instruksi). Instruksi lama satu token bersama tidak berlaku lagi.</li>
         </ol>
         <div class="modal-hint">${escapeHtml(statusLine)}</div>
+        <div>
+          <label class="bridge-sub-label" for="modal-muse-talk-coordinator-account">Akun koordinator di aplikasi (sinkron langsung)</label>
+          <select id="modal-muse-talk-coordinator-account" class="modal-input" ${mtBusy ? "disabled" : ""}>
+            <option value="" ${!coordinatorAccountDraft ? "selected" : ""}>Tidak ada di aplikasi — terjadwal</option>
+            ${museTalkAccountOptions(state).map((o) => `<option value="${escapeHtml(o.val)}" ${coordinatorAccountDraft && `${coordinatorAccountDraft.providerId}::${coordinatorAccountDraft.uuid}` === o.val ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")}
+          </select>
+          <div class="modal-hint"><span class="shortcut-status-pill ${museTalkPresenceLabel(state, coordinatorAccountDraft, Boolean((mt?.telegramBotToken ?? "").trim())).startsWith("Ada di aplikasi — langsung") ? "ok" : ""}">${escapeHtml(museTalkPresenceLabel(state, coordinatorAccountDraft, Boolean((mt?.telegramBotToken ?? "").trim())))}</span> Satu akun hanya boleh terikat ke satu bot. Akun yang ada di aplikasi diperintah langsung saat aplikasi terbuka dan jawabannya tampil di Telegram sebagai bot pasangannya; yang tidak ada tetap terjadwal.</div>
+        </div>
         <div class="setting-field-head">
           <strong>Anggota Muse (maks 20, tiap anggota bot sendiri)</strong>
           <button id="modal-muse-talk-add-member-btn" class="btn mini-test-btn" type="button" ${mtBusy || membersDraft.length >= 20 ? "disabled" : ""}>Tambah anggota</button>
@@ -32440,6 +32541,9 @@ function bindImChannelEvents(): void {
     if (!saved) return null;
     const cfg = normalizeImChannel(saved);
     cfg.museTalkEnabled = true;
+    if (modal.museTalkCoordinatorAccountDraft !== undefined) {
+      cfg.museTalkCoordinatorAccount = modal.museTalkCoordinatorAccountDraft;
+    }
     cfg.museTalkRules = (modal.museTalkRulesDraft ?? cfg.museTalkRules ?? "").trim();
     const seen = new Set<string>();
     cfg.museTalkMembers = museTalkMembersDraftOf()
@@ -32479,6 +32583,7 @@ function bindImChannelEvents(): void {
         cur.imMessage = res?.message ?? "Muse Talk selesai.";
         cur.museTalkRulesDraft = null;
         cur.museTalkMembersDraft = null;
+        cur.museTalkCoordinatorAccountDraft = undefined;
       }
     } catch (err) {
       if (modal === cur) {
@@ -32517,6 +32622,34 @@ function bindImChannelEvents(): void {
         const draft = museTalkMembersDraftOf();
         if (draft[idx]) draft[idx].botToken = input.value.trim();
       });
+    });
+  const parseAccountOption = (val: string): AccountKey | null => {
+    const sep = val.indexOf("::");
+    if (sep <= 0) return null;
+    return {
+      providerId: val.slice(0, sep) as AccountKey["providerId"],
+      uuid: val.slice(sep + 2),
+    };
+  };
+  document
+    .querySelectorAll<HTMLSelectElement>("[data-muse-talk-member-account]")
+    .forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const idx = Number(sel.dataset.museTalkMemberAccount ?? "-1");
+        const draft = museTalkMembersDraftOf();
+        if (draft[idx]) draft[idx].accountKey = parseAccountOption(sel.value);
+        render();
+      });
+    });
+  document
+    .querySelector<HTMLSelectElement>("#modal-muse-talk-coordinator-account")
+    ?.addEventListener("change", (ev) => {
+      if (modal.kind === "settings") {
+        modal.museTalkCoordinatorAccountDraft = parseAccountOption(
+          (ev.currentTarget as HTMLSelectElement).value
+        );
+        render();
+      }
     });
   document
     .querySelector("#modal-muse-talk-add-member-btn")

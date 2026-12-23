@@ -182,6 +182,11 @@ fn muse_talk_mailbox_text(channel: &crate::storage::ImChannelConfig) -> String {
           serde_json::Value::String(format!("@{}", m.bot_username.trim().trim_start_matches('@')))
         },
         "status": muse_talk_member_status_label(m),
+        // Sinkron langsung: true = akun anggota ini ada di aplikasi
+        // dan terikat ke botnya; saat aplikasi terbuka perintah
+        // diteruskan langsung ke akun itu dan jawabannya tampil
+        // sebagai bot ini. false = hanya terjadwal.
+        "boundToAppAccount": m.account_key.is_some(),
       })
     })
     .collect();
@@ -258,6 +263,11 @@ fn muse_talk_instruction_text(
             }
         })
         .collect();
+    let bound_line = if me.is_some_and(|m| m.account_key.is_some()) {
+        "Sinkron langsung: akunmu ada di aplikasi Remuse-pro dan terikat ke botmu. Saat aplikasi terbuka, perintah diteruskan langsung ke akunmu di aplikasi dan jawabanmu tampil di grup ini sebagai botmu sendiri; jalur terjadwal di bawah tetap berlaku saat aplikasi tertutup. Jangan menjawab dua kali untuk perintah yang sama."
+    } else {
+        "Sinkron langsung: akunmu tidak ada di aplikasi Remuse-pro, jadi kamu hanya berjalan terjadwal lewat botmu seperti di bawah."
+    };
     let others_line = if others.is_empty() {
         "Anggota Muse lain: belum ada yang tercatat di aplikasi.".to_string()
     } else {
@@ -296,6 +306,7 @@ fn muse_talk_instruction_text(
     "Kamu adalah anggota Muse Talk bernama \"{name}\".\n\
      Token bot Telegram kamu sendiri diberikan Alam lewat jalur aman terpisah. Simpan token itu di penyimpanan amanmu; jangan pernah menampilkannya di chat, log, atau pesan Telegram, dan jangan meminta token/password/cookie anggota lain.\n\
      {my_bot_line}\n\
+     {bound_line}\n\
      {others_line}\n\
      {coordinator_line}\n\
      {chat_line}\n\
@@ -416,6 +427,15 @@ fn validate_muse_talk_member_bots(channel: &crate::storage::ImChannelConfig) -> 
           other.name.trim()
         ));
             }
+            if let (Some(a), Some(b)) = (&m.account_key, &other.account_key) {
+                if a == b {
+                    return Err(format!(
+            "Akun di aplikasi yang sama terikat ke bot anggota {} dan {}. Ikatan akun dan bot wajib satu-satu; lepaskan salah satunya.",
+            m.name.trim(),
+            other.name.trim()
+          ));
+                }
+            }
             if let (Some(a), Some(b)) = (m.bot_id, other.bot_id) {
                 if a == b {
                     return Err(format!(
@@ -424,6 +444,17 @@ fn validate_muse_talk_member_bots(channel: &crate::storage::ImChannelConfig) -> 
             other.name.trim()
           ));
                 }
+            }
+        }
+        if let (Some(a), Some(b)) = (
+            &channel.muse_talk_coordinator_account,
+            &m.account_key,
+        ) {
+            if a == b {
+                return Err(format!(
+          "Akun di aplikasi yang sama terikat ke bot koordinator dan bot anggota {}. Ikatan akun dan bot wajib satu-satu; lepaskan salah satunya.",
+          m.name.trim()
+        ));
             }
         }
     }
@@ -1957,7 +1988,7 @@ impl SessionManager {
             locked.store.settings.im_channels.clone()
         };
         self.im_channels
-            .push_to_bound_group_channels(&configs, group_id, text, media)
+            .push_to_bound_group_channels(&configs, group_id, text, media, None)
             .await;
     }
 
@@ -2288,7 +2319,7 @@ impl SessionManager {
               _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
             }
 
-            let (has_active, any_replies, finished_replies, first_err) = {
+            let (has_active, any_replies, (finished_replies, bound_replies), first_err) = {
                 let locked = self.inner.lock().await;
                 let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
                     return Err("Grup tujuan sudah dihapus".to_string());
@@ -2315,9 +2346,56 @@ impl SessionManager {
                             | GroupReplyStatus::WaitingApproval
                     )
                 });
+                // Sinkron langsung: jawaban akun yang terikat ke bot
+                // pasangannya sudah dicerminkan ke Telegram sebagai bot
+                // anggota itu sendiri saat selesai, jadi tidak ikut
+                // agregat bot koordinator (anti-dobel/anti-loop).
+                let bound_senders: Vec<AccountKey> = locked
+                    .store
+                    .settings
+                    .im_channels
+                    .iter()
+                    .filter(|cfg| {
+                        cfg.enabled
+                            && cfg.kind == crate::storage::ImChannelKind::Telegram
+                            && cfg.target_kind
+                                == crate::storage::ImChannelTargetKind::Group
+                            && cfg.target_group_id.as_deref() == Some(group_id)
+                    })
+                    .flat_map(|cfg| {
+                        let mut keys: Vec<AccountKey> = cfg
+                            .muse_talk_members
+                            .iter()
+                            .filter(|m| !m.bot_token.trim().is_empty())
+                            .filter_map(|m| m.account_key.clone())
+                            .collect();
+                        if let Some(coord) = &cfg.muse_talk_coordinator_account {
+                            keys.push(coord.clone());
+                        }
+                        keys
+                    })
+                    .collect();
+                let is_bound = |m: &GroupChatMessage| {
+                    m.sender.as_ref().is_some_and(|sender| {
+                        let base = crate::storage::base_account_key(sender);
+                        bound_senders.iter().any(|k| *k == base)
+                    })
+                };
+                let bound_replies = round_msgs
+                    .iter()
+                    .filter(|m| {
+                        m.status == GroupReplyStatus::Done
+                            && (!m.content.trim().is_empty() || !m.media.is_empty())
+                            && is_bound(m)
+                    })
+                    .count();
                 let done_list: Vec<(String, Option<String>, String)> = round_msgs
                     .iter()
-                    .filter(|m| m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
+                    .filter(|m| {
+                        m.status == GroupReplyStatus::Done
+                            && !m.content.trim().is_empty()
+                            && !is_bound(m)
+                    })
                     .map(|m| {
                         (
                             m.sender_name.clone(),
@@ -2335,7 +2413,12 @@ impl SessionManager {
                         )
                     })
                     .and_then(|m| m.error.clone());
-                (active, !round_msgs.is_empty(), done_list, err_opt)
+                (
+                    active,
+                    !round_msgs.is_empty(),
+                    (done_list, bound_replies),
+                    err_opt,
+                )
             };
 
             if !has_active && any_replies {
@@ -2346,6 +2429,11 @@ impl SessionManager {
 
             if idle_ticks >= 3 || tokio::time::Instant::now() >= deadline {
                 if finished_replies.is_empty() {
+                    if bound_replies > 0 {
+                        // Semua jawaban sudah tampil di Telegram sebagai
+                        // bot pasangan masing-masing; tidak ada agregat.
+                        return Ok(String::new());
+                    }
                     if let Some(err) = first_err {
                         return Err(err);
                     }
@@ -2423,6 +2511,7 @@ impl SessionManager {
       );
         }
         channel.muse_talk_members = sanitize_muse_talk_members(channel.muse_talk_members);
+        validate_muse_talk_member_bots(&channel)?;
         channel.allowed_senders = channel
             .allowed_senders
             .into_iter()
@@ -2535,8 +2624,12 @@ impl SessionManager {
                                 || !saved.pending_username.trim().is_empty()
                             {
                                 let name = member.name.clone();
+                                let account_key = member.account_key.clone();
                                 *member = saved.clone();
                                 member.name = name;
+                                if account_key.is_some() {
+                                    member.account_key = account_key;
+                                }
                             }
                         }
                     }
@@ -3047,6 +3140,19 @@ mod telegram_channel_state_tests {
             },
         ];
         assert!(validate_muse_talk_member_bots(&channel).is_ok());
+
+        // Satu akun aplikasi tidak boleh terikat ke dua bot.
+        let key = crate::storage::AccountKey {
+            provider_id: crate::providers::ProviderId::muse(),
+            uuid: "u1".to_string(),
+        };
+        channel.muse_talk_members[0].account_key = Some(key.clone());
+        channel.muse_talk_members[1].account_key = Some(key.clone());
+        let err = validate_muse_talk_member_bots(&channel).unwrap_err();
+        assert!(err.contains("satu-satu"));
+        channel.muse_talk_members[1].account_key = None;
+        channel.muse_talk_coordinator_account = Some(key);
+        assert!(validate_muse_talk_member_bots(&channel).is_err());
     }
 
     #[test]
