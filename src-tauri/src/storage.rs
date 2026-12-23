@@ -406,6 +406,15 @@ pub struct MuseTalkMember {
     /// tetap hanya di field bot_token lokal ini.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_key: Option<AccountKey>,
+    /// Bot hasil sinkron otomatis dari admin grup yang tokennya tidak
+    /// bisa diambil lewat koordinator (bukan managed bot): token perlu
+    /// dimasukkan sekali manual. Ditandai jelas, tidak gagal diam-diam.
+    #[serde(default)]
+    pub needs_manual_token: bool,
+    /// Bot masih ada di daftar admin grup pada sinkron terakhir.
+    /// Default true agar data lama tidak langsung ditandai keluar.
+    #[serde(default = "default_true")]
+    pub in_group: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

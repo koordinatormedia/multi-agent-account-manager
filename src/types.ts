@@ -119,6 +119,10 @@ export interface MuseTalkMember {
   /** Akun di aplikasi yang terikat satu-satu ke bot anggota ini;
    *  null/kosong = tidak ada di aplikasi, hanya terjadwal. */
   accountKey?: AccountKey | null;
+  /** Bot sinkron otomatis bukan managed bot: token manual sekali. */
+  needsManualToken?: boolean;
+  /** Bot masih ada di admin grup pada sinkron terakhir. */
+  inGroup?: boolean;
 }
 
 export interface ImChannelRuntimeStatus {

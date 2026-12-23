@@ -32355,8 +32355,13 @@ function renderImChannelsSettingsCard(
           if ((mm.pendingUsername ?? "").trim()) {
             return `Menunggu konfirmasi pembuatan bot @${(mm.pendingUsername ?? "").trim()} di Telegram. Sesudah dikonfirmasi aplikasi menangkap botnya dan mengambil tokennya sendiri.`;
           }
+          if (mm.inGroup === false) {
+            return "Bot ini tidak ada lagi di daftar admin grup pada sinkron terakhir. Ikatan akunnya tetap disimpan.";
+          }
           if (!(mm.botToken ?? "").trim()) {
-            return "Belum ada bot anggota. Tekan Buat bot otomatis, konfirmasi sekali di Telegram, selesai — tanpa BotFather dan tanpa tempel token.";
+            return mm.needsManualToken
+              ? "Bot ini bukan managed bot di bawah koordinator, jadi tokennya tidak bisa diambil otomatis. Masukkan token bot ini sekali manual di bawah."
+              : "Belum ada bot anggota. Tekan Sinkronkan ulang agar anggota terbaca otomatis dari admin grup.";
           }
           const parts = [
             username ? `Bot @${username}` : "Bot anggota tersimpan",
@@ -32412,7 +32417,7 @@ function renderImChannelsSettingsCard(
               <button class="btn mini-test-btn" data-muse-talk-instruction="${escapeHtml(mm.name.trim())}" type="button" ${mtBusy || !mm.name.trim() ? "disabled" : ""}>Salin instruksi</button>
             </div>
             <details>
-              <summary class="modal-hint">Token manual cadangan (hanya bila bot sudah dibuat manual di BotFather)</summary>
+              <summary class="modal-hint">Token bot (hanya bila ditandai perlu dimasukkan sekali manual)</summary>
               <label class="bridge-sub-label" for="modal-muse-talk-member-token-${idx}">Token bot ${escapeHtml(nameLabel)}</label>
               <input id="modal-muse-talk-member-token-${idx}" class="modal-input" data-muse-talk-member-token="${idx}" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Kosongkan bila memakai Buat bot otomatis" value="${escapeHtml(mm.botToken ?? "")}" ${mtBusy ? "disabled" : ""} />
               <div class="modal-hint">Token tiap anggota wajib berbeda dari bot koordinator dan anggota lain. Untuk mengganti bot yang sudah jadi, hapus anggota ini lalu tambah lagi.</div>
@@ -32427,12 +32432,9 @@ function renderImChannelsSettingsCard(
         </div>
         <div class="modal-hint">Muse-nya sendiri yang terjadwal langsung mengecek grup Telegram: santai ±15 menit sekali, ada tugas cek intens tiap 1–2 menit sampai selesai. Tanpa aplikasi dibuka, tanpa server perantara. Bot saluran Telegram di atas adalah <strong>bot koordinator Muse Talk</strong> (mailbox, sinkron aturan, pesan tes, dan manager pembuat bot anggota); tiap Muse anggota punya botnya sendiri. Tidak ada pengaturan ganda.</div>
         <ol class="modal-hint" style="margin:0;padding-left:20px;display:grid;gap:6px">
-          <li>Buat satu bot koordinator di @BotFather (/newbot), tempel tokennya di form saluran Telegram di atas. Bot koordinator bukan anggota Muse.</li>
-          <li>Buat grup Telegram tim kamu, aktifkan Topics (Edit &gt; Topics), masukkan bot koordinator dan jadikan admin dengan izin Pin Messages dan Manage Topics menyala.</li>
-          <li>Chat ID boleh dikosongkan: kirim satu pesan apa saja di grup itu, lalu tekan Simpan dan Hubungkan. Aplikasi menyalakan Bot Management Mode koordinator, mendeteksi Chat ID otomatis, dan membuat mailbox v2 terpin di topik Muse Talk Data. Chat terbaca tetap di General.</li>
-          <li>Tambah anggota Muse di bawah, lalu tekan Buat bot otomatis pada kartunya dan konfirmasi sekali di Telegram. Bot anggota dibuat otomatis di bawah bot koordinator; aplikasi mengambil tokennya sendiri dan menyalakan privacy mati + mode bot-to-bot. Tanpa /newbot manual, tanpa salin-tempel token.</li>
-          <li>Tekan Masukkan ke grup sebagai admin pada kartu anggota, pilih grup Muse Talk, konfirmasi. Lalu tekan Verifikasi anggota sampai statusnya terverifikasi admin.</li>
-          <li>Beri tiap Muse teks dari tombol Salin instruksi dan token botnya sendiri lewat jalur aman terpisah (token tidak ada di teks instruksi). Instruksi lama satu token bersama tidak berlaku lagi.</li>
+          <li>Cukup satu kali input: token bot koordinator dan grup Telegram pada form saluran Telegram di atas (Chat ID boleh dikosongkan, kirim satu pesan di grup lalu Simpan dan Hubungkan).</li>
+          <li>Tekan <strong>Sinkronkan ulang</strong>: semua bot admin grup otomatis masuk daftar anggota di bawah, token managed bot diambil sendiri lewat koordinator. Tidak perlu tambah anggota satu-satu, untuk grup mana pun.</li>
+          <li>Pilih akun pasangan tiap anggota dari daftar akun aplikasi, atau biarkan terjadwal. Bot yang bukan managed bot ditandai jelas: tokennya dimasukkan sekali manual pada kartunya.</li>
         </ol>
         <div class="modal-hint">${escapeHtml(statusLine)}</div>
         <div>
@@ -32444,10 +32446,10 @@ function renderImChannelsSettingsCard(
           <div class="modal-hint"><span class="shortcut-status-pill ${museTalkPresenceLabel(state, coordinatorAccountDraft, Boolean((mt?.telegramBotToken ?? "").trim())).startsWith("Ada di aplikasi — langsung") ? "ok" : ""}">${escapeHtml(museTalkPresenceLabel(state, coordinatorAccountDraft, Boolean((mt?.telegramBotToken ?? "").trim())))}</span> Satu akun hanya boleh terikat ke satu bot. Akun yang ada di aplikasi diperintah langsung saat aplikasi terbuka dan jawabannya tampil di Telegram sebagai bot pasangannya; yang tidak ada tetap terjadwal.</div>
         </div>
         <div class="setting-field-head">
-          <strong>Anggota Muse (maks 20, tiap anggota bot sendiri)</strong>
+          <strong>Anggota Muse (otomatis dari admin grup, maks 20)</strong>
           <button id="modal-muse-talk-add-member-btn" class="btn mini-test-btn" type="button" ${mtBusy || membersDraft.length >= 20 ? "disabled" : ""}>Tambah anggota</button>
         </div>
-        ${memberCards || `<div class="modal-hint">Belum ada anggota. Tekan Tambah anggota, isi namanya, simpan, lalu Buat bot otomatis pada kartunya.</div>`}
+        ${memberCards || `<div class="modal-hint">Belum ada anggota terbaca. Isi token bot koordinator dan grup Telegram di atas sekali, lalu tekan Sinkronkan ulang — semua bot admin grup otomatis masuk.</div>`}
         <div>
           <label class="bridge-sub-label" for="modal-muse-talk-rules-input">Aturan ketat anggota (dinamis, bisa diubah kapan saja lalu simpan)</label>
           <textarea id="modal-muse-talk-rules-input" class="modal-input" rows="6" maxlength="3000" ${mtBusy ? "disabled" : ""}>${escapeHtml(rulesDraft)}</textarea>
@@ -32455,6 +32457,7 @@ function renderImChannelsSettingsCard(
         <div class="bridge-actions-row">
           <button id="modal-muse-talk-save-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan aturan &amp; anggota</button>
           <button id="modal-muse-talk-connect-btn" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan dan Hubungkan</button>
+          <button id="modal-muse-talk-sync-members-btn" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Sinkronkan ulang</button>
           <button id="modal-muse-talk-verify-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Verifikasi anggota</button>
           <button id="modal-muse-talk-test-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Kirim pesan tes</button>
         </div>
@@ -32562,6 +32565,7 @@ function bindImChannelEvents(): void {
       | "muse_talk_connect"
       | "muse_talk_test"
       | "muse_talk_sync_rules"
+      | "muse_talk_sync_members"
       | "muse_talk_verify_members",
     saveFirst: boolean
   ) => {

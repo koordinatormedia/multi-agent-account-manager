@@ -149,6 +149,10 @@ pub const MUSE_TALK_MAILBOX_MARKER: &str = "MUSE-TALK-MAILBOX v2";
 fn muse_talk_member_status_label(m: &crate::storage::MuseTalkMember) -> &'static str {
     if !m.pending_username.trim().is_empty() {
         "menunggu konfirmasi pembuatan bot"
+    } else if !m.in_group {
+        "tidak ada lagi di grup"
+    } else if m.needs_manual_token && m.bot_token.trim().is_empty() {
+        "token perlu dimasukkan sekali manual (bukan managed bot)"
     } else if m.bot_token.trim().is_empty() {
         "belum ada bot anggota"
     } else if !m.last_error.trim().is_empty() {
@@ -459,6 +463,119 @@ fn validate_muse_talk_member_bots(channel: &crate::storage::ImChannelConfig) -> 
         }
     }
     Ok(())
+}
+
+
+/// Satu bot admin grup hasil baca getChatAdministrators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscoveredAdminBot {
+    bot_id: i64,
+    username: String,
+    display_name: String,
+}
+
+/// Saring daftar admin grup: hanya bot, koordinator sendiri dikeluarkan,
+/// manusia dikeluarkan, duplikat ID dibuang. Urutan grup dipertahankan.
+fn parse_admin_bots(admins: &serde_json::Value, coordinator_bot_id: Option<i64>) -> Vec<DiscoveredAdminBot> {
+    let mut out: Vec<DiscoveredAdminBot> = Vec::new();
+    let Some(list) = admins.as_array() else { return out };
+    for entry in list {
+        let Some(user) = entry.get("user") else { continue };
+        if user.get("is_bot").and_then(|v| v.as_bool()) != Some(true) { continue; }
+        let Some(bot_id) = user.get("id").and_then(|v| v.as_i64()) else { continue };
+        if coordinator_bot_id == Some(bot_id) { continue; }
+        if out.iter().any(|b| b.bot_id == bot_id) { continue; }
+        let username = user.get("username").and_then(|v| v.as_str()).unwrap_or("")
+            .trim().trim_start_matches('@').to_string();
+        let display_name = user.get("first_name").and_then(|v| v.as_str()).unwrap_or("")
+            .trim().chars().take(40).collect::<String>();
+        out.push(DiscoveredAdminBot { bot_id, username, display_name });
+    }
+    out
+}
+
+/// Gabungkan bot admin grup ke daftar anggota tersimpan (sinkron 1x
+/// input): yang baru otomatis masuk, yang lama mempertahankan nama,
+/// token, dan ikatan akunnya; yang tidak ada lagi di grup ditandai
+/// keluar tanpa menghapus ikatan. Mengembalikan (baru, keluar).
+fn merge_discovered_members(
+    members: &mut Vec<crate::storage::MuseTalkMember>,
+    discovered: &[DiscoveredAdminBot],
+) -> (usize, usize) {
+    let mut added = 0usize;
+    for bot in discovered {
+        let found = members.iter_mut().find(|m| {
+            m.bot_id == Some(bot.bot_id)
+                || (!bot.username.is_empty()
+                    && m.bot_username.trim().trim_start_matches('@').eq_ignore_ascii_case(&bot.username))
+        });
+        match found {
+            Some(m) => {
+                m.bot_id = Some(bot.bot_id);
+                if !bot.username.is_empty() { m.bot_username = bot.username.clone(); }
+                if m.name.trim().is_empty() {
+                    m.name = if bot.display_name.is_empty() { format!("@{}", bot.username) } else { bot.display_name.clone() };
+                }
+                m.is_admin = true;
+                m.in_group = true;
+            }
+            None => {
+                if members.len() >= 20 { continue; }
+                let mut name = if bot.display_name.is_empty() { format!("@{}", bot.username) } else { bot.display_name.clone() };
+                if members.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
+                    name = format!("{name} (@{})", bot.username).chars().take(40).collect();
+                }
+                members.push(crate::storage::MuseTalkMember {
+                    name,
+                    bot_id: Some(bot.bot_id),
+                    bot_username: bot.username.clone(),
+                    is_admin: true,
+                    in_group: true,
+                    ..Default::default()
+                });
+                added += 1;
+            }
+        }
+    }
+    let mut left = 0usize;
+    for m in members.iter_mut() {
+        let still = m.bot_id.is_some_and(|id| discovered.iter().any(|b| b.bot_id == id))
+            || (!m.bot_username.trim().is_empty() && discovered.iter().any(|b| {
+                b.username.eq_ignore_ascii_case(m.bot_username.trim().trim_start_matches('@'))
+            }));
+        // Anggota manual yang belum punya bot belum bisa dinilai dari
+        // daftar admin; jangan tandai keluar.
+        if m.bot_id.is_none() && m.bot_username.trim().is_empty() { continue; }
+        if still {
+            m.in_group = true;
+        } else if m.in_group {
+            m.in_group = false;
+            m.is_admin = false;
+            left += 1;
+        }
+    }
+    (added, left)
+}
+
+/// Tandai hasil ambil token otomatis: managed bot berhasil = token
+/// tersimpan; gagal = bukan managed bot, token manual sekali.
+fn apply_managed_token_result(member: &mut crate::storage::MuseTalkMember, token: Option<String>) {
+    match token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            member.bot_token = t;
+            member.needs_manual_token = false;
+            member.pending_username.clear();
+            member.pending_since_ms = 0;
+        }
+        None => {
+            member.needs_manual_token = true;
+            member.last_error = format!(
+                "{} (@{}): bot ini bukan managed bot di bawah koordinator, jadi tokennya tidak bisa diambil otomatis. Masukkan token bot ini sekali manual pada kartunya.",
+                member.name.trim(),
+                member.bot_username.trim().trim_start_matches('@')
+            );
+        }
+    }
 }
 
 /// Sarankan username bot anggota yang unik dan berakhiran "bot" dari
@@ -1078,7 +1195,9 @@ impl SessionManager {
         let name = member.name.trim().to_string();
         let token = member.bot_token.trim().to_string();
         if token.is_empty() {
-            let msg = if member.pending_username.trim().is_empty() {
+            let msg = if member.needs_manual_token {
+                format!("{name}: bot bukan managed bot, masukkan token bot ini sekali manual pada kartunya.")
+            } else if member.pending_username.trim().is_empty() {
                 format!("{name}: belum ada bot anggota. Tekan Buat bot otomatis pada kartu {name}.")
             } else {
                 format!(
@@ -1444,6 +1563,13 @@ impl SessionManager {
             }
         }
 
+        // 1x input: anggota otomatis dari admin grup + token managed
+        // bot lewat koordinator, sebelum mailbox dibuat agar daftar
+        // anggota di mailbox langsung lengkap.
+        let sync_line = Self::muse_talk_sync_members_from_group(&client, &mut channel).await?;
+        let _ = Self::muse_talk_verify_all_members(&client, &mut channel).await;
+        let member_line = format!("{member_line} {sync_line}");
+
         // Topik mailbox: pakai yang tersimpan, buat baru bila belum ada.
         let mut topic_id = channel.muse_talk_topic_id;
         if topic_id.is_none() {
@@ -1724,6 +1850,94 @@ impl SessionManager {
         let _summary = Self::muse_talk_verify_member(&client, &mut channel, member_index).await;
         let _ = self.muse_talk_persist_channel(app, &channel).await;
         Self::muse_talk_edit_mailbox_best_effort(&client, &channel).await;
+    }
+
+
+    /// Sinkron anggota otomatis 1x input: baca admin grup Telegram,
+    /// semua bot admin (selain koordinator) otomatis masuk daftar
+    /// anggota, token managed bot diambil lewat koordinator, bot
+    /// non-managed ditandai perlu token manual sekali. Dinamis untuk
+    /// grup mana pun. Mengembalikan ringkasan Bahasa Indonesia.
+    async fn muse_talk_sync_members_from_group(
+        client: &reqwest::Client,
+        channel: &mut crate::storage::ImChannelConfig,
+    ) -> Result<String, String> {
+        let coordinator_token = channel.telegram_bot_token.trim().to_string();
+        let chat_id = channel.telegram_chat_id.trim().to_string();
+        if coordinator_token.is_empty() || chat_id.is_empty() {
+            return Ok("Anggota belum disinkronkan otomatis: token bot koordinator dan grup Telegram harus terisi dulu.".to_string());
+        }
+        let admins = crate::im_channel::telegram_bot_api(
+            client,
+            &coordinator_token,
+            "getChatAdministrators",
+            serde_json::json!({ "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id) }),
+        )
+        .await
+        .map_err(|e| format!("Daftar admin grup tidak terbaca: {e}. Pastikan bot koordinator admin di grup itu, lalu Sinkronkan ulang."))?;
+        let discovered = parse_admin_bots(&admins, channel.muse_talk_coordinator_bot_id);
+        let (added, left) = merge_discovered_members(&mut channel.muse_talk_members, &discovered);
+        // Ambil token otomatis untuk anggota sinkron yang belum punya
+        // token; yang gagal ditandai manual, tidak gagal diam-diam.
+        let mut manual = 0usize;
+        for i in 0..channel.muse_talk_members.len() {
+            let m = &channel.muse_talk_members[i];
+            if !m.in_group || !m.bot_token.trim().is_empty() { continue; }
+            let Some(bot_id) = m.bot_id else { continue };
+            let token = crate::im_channel::telegram_bot_api(
+                client,
+                &coordinator_token,
+                "getManagedBotToken",
+                serde_json::json!({ "user_id": bot_id }),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+            if token.is_none() { manual += 1; }
+            apply_managed_token_result(&mut channel.muse_talk_members[i], token);
+        }
+        let total = channel.muse_talk_members.iter().filter(|m| m.in_group).count();
+        let mut parts = vec![format!(
+            "Sinkron otomatis: {total} bot anggota terbaca dari admin grup ({added} baru masuk"
+        )];
+        if left > 0 { parts.push(format!("{left} tidak ada lagi di grup, ditandai keluar")); }
+        if manual > 0 { parts.push(format!("{manual} bot bukan managed bot, tokennya perlu dimasukkan sekali manual")); }
+        Ok(format!("{}).", parts.join(", ")))
+    }
+
+    /// Tombol Sinkronkan ulang: satu input koordinator+grup, semua
+    /// anggota otomatis masuk, lalu diverifikasi dan mailbox diperbarui.
+    pub async fn muse_talk_sync_members(&self, app: &AppHandle) -> Result<MuseTalkStatus, String> {
+        let mut channel = self.muse_talk_channel().await?;
+        let coordinator_token = channel.telegram_bot_token.trim().to_string();
+        if coordinator_token.is_empty() {
+            return Err("Token bot koordinator masih kosong. Isi token bot koordinator dan grup Telegram sekali di atas, lalu Sinkronkan ulang.".to_string());
+        }
+        if channel.telegram_chat_id.trim().is_empty() {
+            return Err("Grup Telegram belum terisi/terdeteksi. Isi Chat ID grup atau kirim satu pesan di grup lalu Simpan dan Hubungkan, sesudah itu Sinkronkan ulang.".to_string());
+        }
+        let client = Self::muse_talk_http_client()?;
+        let me = crate::im_channel::telegram_bot_api(&client, &coordinator_token, "getMe", serde_json::json!({}))
+            .await
+            .map_err(|e| format!("Token bot koordinator tidak terverifikasi: {e}"))?;
+        channel.muse_talk_coordinator_username = me.get("username").and_then(|v| v.as_str())
+            .map(|u| u.trim().trim_start_matches('@').to_string()).unwrap_or_default();
+        channel.muse_talk_coordinator_bot_id = me.get("id").and_then(|v| v.as_i64());
+        let bot_username = if channel.muse_talk_coordinator_username.is_empty() { None }
+            else { Some(format!("@{}", channel.muse_talk_coordinator_username)) };
+        Self::muse_talk_apply_coordinator_settings(&client, &coordinator_token).await?;
+        let sync_line = Self::muse_talk_sync_members_from_group(&client, &mut channel).await?;
+        let summaries = Self::muse_talk_verify_all_members(&client, &mut channel).await?;
+        let snapshot = self.muse_talk_persist_channel(app, &channel).await?;
+        Self::muse_talk_edit_mailbox_best_effort(&client, &channel).await;
+        Ok(MuseTalkStatus {
+            bot_username,
+            chat_label: None,
+            topic_id: channel.muse_talk_topic_id,
+            mailbox_message_id: channel.muse_talk_mailbox_message_id,
+            message: format!("{sync_line} {}", summaries.join(" ")),
+            snapshot,
+        })
     }
 
     /// Verifikasi bot koordinator + semua bot anggota tanpa membuat
@@ -3175,6 +3389,82 @@ mod telegram_channel_state_tests {
         assert!(long.len() <= 32);
         assert!(long.ends_with("Bot"));
         assert_eq!(suggest_muse_talk_bot_username("!!!", &[]), "MuseMuseBot");
+    }
+
+
+    #[test]
+    fn admin_bots_filtered_coordinator_and_humans_out() {
+        let admins = serde_json::json!([
+            {"status":"creator","user":{"id":1,"is_bot":false,"first_name":"Pemilik"}},
+            {"status":"administrator","user":{"id":111,"is_bot":true,"first_name":"Koordinator","username":"KoordBot"}},
+            {"status":"administrator","user":{"id":222,"is_bot":true,"first_name":"Anggota 1","username":"Anggota1Bot"}},
+            {"status":"administrator","user":{"id":222,"is_bot":true,"first_name":"Anggota 1","username":"Anggota1Bot"}},
+            {"status":"administrator","user":{"id":333,"is_bot":true,"first_name":"Anggota 2","username":"Anggota2Bot"}}
+        ]);
+        let bots = parse_admin_bots(&admins, Some(111));
+        assert_eq!(bots.len(), 2);
+        assert_eq!(bots[0].bot_id, 222);
+        assert_eq!(bots[1].username, "Anggota2Bot");
+        assert!(parse_admin_bots(&serde_json::json!({}), None).is_empty());
+    }
+
+    #[test]
+    fn sync_merge_adds_new_keeps_binding_marks_left() {
+        let key = crate::storage::AccountKey {
+            provider_id: crate::providers::ProviderId::muse(),
+            uuid: "u1".to_string(),
+        };
+        let mut members = vec![MuseTalkMember {
+            name: "Nama Sendiri".to_string(),
+            bot_token: "token-lama".to_string(),
+            bot_id: Some(222),
+            bot_username: "Anggota1Bot".to_string(),
+            account_key: Some(key.clone()),
+            in_group: true,
+            ..Default::default()
+        }, MuseTalkMember {
+            name: "Keluar".to_string(),
+            bot_id: Some(999),
+            bot_username: "KeluarBot".to_string(),
+            in_group: true,
+            ..Default::default()
+        }];
+        let discovered = vec![
+            DiscoveredAdminBot { bot_id: 222, username: "Anggota1Bot".into(), display_name: "Anggota 1".into() },
+            DiscoveredAdminBot { bot_id: 333, username: "Anggota2Bot".into(), display_name: "Anggota 2".into() },
+        ];
+        let (added, left) = merge_discovered_members(&mut members, &discovered);
+        assert_eq!((added, left), (1, 1));
+        assert_eq!(members.len(), 3);
+        // Ikatan + nama + token lama dipertahankan.
+        assert_eq!(members[0].name, "Nama Sendiri");
+        assert_eq!(members[0].account_key, Some(key));
+        assert!(members[0].in_group && members[0].is_admin);
+        // Baru otomatis masuk, yang keluar ditandai tanpa dihapus.
+        assert_eq!(members[2].name, "Anggota 2");
+        assert!(members[2].in_group);
+        assert!(!members[1].in_group && !members[1].is_admin);
+        // Sinkron ulang tidak menggandakan.
+        let (added2, left2) = merge_discovered_members(&mut members, &discovered);
+        assert_eq!((added2, left2), (0, 0));
+        assert_eq!(members.len(), 3);
+    }
+
+    #[test]
+    fn non_managed_bot_marked_manual_token() {
+        let mut m = MuseTalkMember {
+            name: "Anggota 6".to_string(),
+            bot_id: Some(666),
+            bot_username: "Anggota6Bot".to_string(),
+            in_group: true,
+            ..Default::default()
+        };
+        apply_managed_token_result(&mut m, None);
+        assert!(m.needs_manual_token);
+        assert!(m.last_error.contains("sekali manual"));
+        apply_managed_token_result(&mut m, Some("token-baru".to_string()));
+        assert!(!m.needs_manual_token);
+        assert_eq!(m.bot_token, "token-baru");
     }
 
     #[test]

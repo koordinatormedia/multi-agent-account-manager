@@ -328,6 +328,21 @@ async fn muse_talk_verify_members(
   mgr.muse_talk_verify_members(&app).await
 }
 
+
+/// Muse Talk: sinkron anggota otomatis dari admin grup (1x input
+/// koordinator+grup). Tanpa token dikembalikan.
+#[tauri::command]
+async fn muse_talk_sync_members(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<MuseTalkStatus, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
+  }
+  mgr.muse_talk_sync_members(&app).await
+}
+
 /// Status PIN aplikasi { hasPin }. Nama utama frontend:
 /// "plugin:account-session|app_pin_status"; perintah polos ini cadangan
 /// setara (juga satu-satunya jalur di desktop: selalu hasPin=false).
@@ -3827,6 +3842,7 @@ pub fn run() {
       muse_talk_instruction,
       muse_talk_create_member_bot,
       muse_talk_verify_members,
+      muse_talk_sync_members,
       app_pin_status,
       set_app_pin,
       clear_app_pin,
