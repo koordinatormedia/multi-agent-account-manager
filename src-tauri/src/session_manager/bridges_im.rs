@@ -146,6 +146,21 @@ pub const MUSE_TALK_MAILBOX_MARKER: &str = "MUSE-TALK-MAILBOX v2";
 
 /// Status ringkas satu anggota untuk mailbox: nama + ID/username bot +
 /// status. Token tidak pernah ikut.
+/// Satu grup Telegram hanya satu pintu sinkron di menu Grup Telegram.
+fn telegram_group_chat_id_taken(
+    channels: &[crate::storage::ImChannelConfig],
+    self_id: &str,
+    chat_id: &str,
+) -> bool {
+    let chat_id = chat_id.trim();
+    !chat_id.is_empty()
+        && channels.iter().any(|c| {
+            c.id != self_id
+                && c.kind == crate::storage::ImChannelKind::Telegram
+                && c.telegram_chat_id.trim() == chat_id
+        })
+}
+
 fn muse_talk_member_status_label(m: &crate::storage::MuseTalkMember) -> &'static str {
     if !m.pending_username.trim().is_empty() {
         "menunggu konfirmasi pembuatan bot"
@@ -1113,6 +1128,16 @@ impl SessionManager {
     /// bila tidak ada yang aktif pakai saluran Telegram pertama. Token dan
     /// Chat ID memakai saluran yang sama — tidak ada pengaturan ganda.
     async fn muse_talk_channel(&self) -> Result<crate::storage::ImChannelConfig, String> {
+        self.muse_talk_channel_by_id(None).await
+    }
+
+    /// Saluran Telegram untuk satu grup Telegram tertentu (menu Grup
+    /// Telegram, banyak grup dinamis). Tanpa id: perilaku lama, saluran
+    /// aktif diutamakan lalu saluran Telegram pertama.
+    async fn muse_talk_channel_by_id(
+        &self,
+        channel_id: Option<&str>,
+    ) -> Result<crate::storage::ImChannelConfig, String> {
         let locked = self.inner.lock().await;
         let channels: Vec<crate::storage::ImChannelConfig> = locked
             .store
@@ -1122,13 +1147,22 @@ impl SessionManager {
             .filter(|c| c.kind == crate::storage::ImChannelKind::Telegram)
             .cloned()
             .collect();
+        if let Some(id) = channel_id.map(str::trim).filter(|id| !id.is_empty()) {
+            return channels
+                .into_iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| {
+                    "Grup Telegram itu tidak ditemukan lagi. Buka menu Grup Telegram lalu sinkronkan ulang."
+                        .to_string()
+                });
+        }
         channels
       .iter()
       .find(|c| c.enabled)
       .or_else(|| channels.first())
       .cloned()
       .ok_or_else(|| {
-        "Belum ada saluran Telegram yang tersimpan. Ikuti panduan Muse Talk: buat bot di @BotFather, tempel tokennya di form saluran Telegram di atas, lalu Simpan dan Hubungkan."
+        "Belum ada grup Telegram yang tersimpan. Buka menu Grup Telegram, tekan +, masukkan token bot koordinator dan grupnya, lalu Sinkronkan."
           .to_string()
       })
     }
@@ -1584,8 +1618,8 @@ impl SessionManager {
         })
     }
 
-    pub async fn muse_talk_connect(&self, app: &AppHandle) -> Result<MuseTalkStatus, String> {
-        let mut channel = self.muse_talk_channel().await?;
+    pub async fn muse_talk_connect(&self, app: &AppHandle, channel_id: Option<&str>) -> Result<MuseTalkStatus, String> {
+        let mut channel = self.muse_talk_channel_by_id(channel_id).await?;
         let bot_token = channel.telegram_bot_token.trim().to_string();
         if bot_token.is_empty() {
             return Err(
@@ -1828,8 +1862,9 @@ impl SessionManager {
         self: &Arc<Self>,
         app: &AppHandle,
         member_name: &str,
+        channel_id: Option<&str>,
     ) -> Result<MuseTalkCreateBotResult, String> {
-        let mut channel = self.muse_talk_channel().await?;
+        let mut channel = self.muse_talk_channel_by_id(channel_id).await?;
         let coordinator_token = channel.telegram_bot_token.trim().to_string();
         if coordinator_token.is_empty() {
             return Err(
@@ -2055,8 +2090,8 @@ impl SessionManager {
 
     /// Tombol Sinkronkan ulang: satu input koordinator+grup, semua
     /// anggota otomatis masuk, lalu diverifikasi dan mailbox diperbarui.
-    pub async fn muse_talk_sync_members(&self, app: &AppHandle) -> Result<MuseTalkStatus, String> {
-        let mut channel = self.muse_talk_channel().await?;
+    pub async fn muse_talk_sync_members(&self, app: &AppHandle, channel_id: Option<&str>) -> Result<MuseTalkStatus, String> {
+        let mut channel = self.muse_talk_channel_by_id(channel_id).await?;
         let coordinator_token = channel.telegram_bot_token.trim().to_string();
         if coordinator_token.is_empty() {
             return Err("Token bot koordinator masih kosong. Isi token bot koordinator dan grup Telegram sekali di atas, lalu Sinkronkan ulang.".to_string());
@@ -2114,8 +2149,9 @@ impl SessionManager {
     pub async fn muse_talk_verify_members(
         &self,
         app: &AppHandle,
+        channel_id: Option<&str>,
     ) -> Result<MuseTalkStatus, String> {
-        let mut channel = self.muse_talk_channel().await?;
+        let mut channel = self.muse_talk_channel_by_id(channel_id).await?;
         let coordinator_token = channel.telegram_bot_token.trim().to_string();
         if coordinator_token.is_empty() {
             return Err(
@@ -2166,8 +2202,8 @@ impl SessionManager {
 
     /// Kirim pesan tes Muse Talk ke General grup Telegram tersimpan,
     /// dari bot koordinator (bukan menyamar sebagai anggota).
-    pub async fn muse_talk_test(&self, app: &AppHandle) -> Result<MuseTalkStatus, String> {
-        let channel = self.muse_talk_channel().await?;
+    pub async fn muse_talk_test(&self, app: &AppHandle, channel_id: Option<&str>) -> Result<MuseTalkStatus, String> {
+        let channel = self.muse_talk_channel_by_id(channel_id).await?;
         let bot_token = channel.telegram_bot_token.trim().to_string();
         if bot_token.is_empty() {
             return Err("Token bot koordinator masih kosong. Isi token bot koordinator di form saluran Telegram, simpan, lalu tes lagi.".to_string());
@@ -2205,11 +2241,11 @@ impl SessionManager {
 
     /// Sinkronkan aturan+anggota terbaru ke mailbox v2 terpin (edit pesan
     /// yang sama; bila pesan lama hilang, Hubungkan membuat yang baru).
-    pub async fn muse_talk_sync_rules(&self, app: &AppHandle) -> Result<MuseTalkStatus, String> {
-        let channel = self.muse_talk_channel().await?;
+    pub async fn muse_talk_sync_rules(&self, app: &AppHandle, channel_id: Option<&str>) -> Result<MuseTalkStatus, String> {
+        let channel = self.muse_talk_channel_by_id(channel_id).await?;
         validate_muse_talk_member_bots(&channel)?;
         if channel.muse_talk_topic_id.is_none() || channel.muse_talk_mailbox_message_id.is_none() {
-            return self.muse_talk_connect(app).await;
+            return self.muse_talk_connect(app, channel_id).await;
         }
         let bot_token = channel.telegram_bot_token.trim().to_string();
         if bot_token.is_empty() {
@@ -2245,7 +2281,7 @@ impl SessionManager {
                 let mut cleared = channel.clone();
                 cleared.muse_talk_mailbox_message_id = None;
                 let _ = self.muse_talk_persist_channel(app, &cleared).await;
-                return self.muse_talk_connect(app).await;
+                return self.muse_talk_connect(app, channel_id).await;
             }
         }
         let snap = {
@@ -2263,8 +2299,8 @@ impl SessionManager {
     }
 
     /// Teks instruksi v2 untuk satu anggota Muse (tanpa token bot).
-    pub async fn muse_talk_instruction(&self, member_name: &str) -> Result<String, String> {
-        let channel = self.muse_talk_channel().await?;
+    pub async fn muse_talk_instruction(&self, member_name: &str, channel_id: Option<&str>) -> Result<String, String> {
+        let channel = self.muse_talk_channel_by_id(channel_id).await?;
         Ok(muse_talk_instruction_text(&channel, member_name))
     }
 
@@ -2951,6 +2987,20 @@ impl SessionManager {
 
         let (all_channels, snap) = {
             let mut locked = self.inner.lock().await;
+            // Satu grup Telegram hanya satu pintu sinkron: Chat ID yang
+            // sama tidak boleh disimpan sebagai dua grup/saluran.
+            if channel.kind == crate::storage::ImChannelKind::Telegram
+                && telegram_group_chat_id_taken(
+                    &locked.store.settings.im_channels,
+                    &channel.id,
+                    &channel.telegram_chat_id,
+                )
+            {
+                return Err(
+                    "Grup Telegram itu sudah ada di daftar Grup Telegram. Sinkronkan ulang grup yang sudah ada, jangan tambah dobel."
+                        .to_string(),
+                );
+            }
             let existing = locked
                 .store
                 .settings
@@ -3289,6 +3339,27 @@ mod telegram_channel_state_tests {
           "allowedSenders": ["777"]
         }))
         .expect("konfigurasi Telegram contoh harus terparse")
+    }
+
+#[test]
+    fn telegram_group_chat_id_cannot_be_added_twice() {
+        let first = telegram_cfg();
+        let mut second = telegram_cfg();
+        second.id = "ch2".to_string();
+        // Grup sama, saluran lain: dobel, ditolak.
+        assert!(telegram_group_chat_id_taken(
+            &[first.clone()],
+            &second.id,
+            &second.telegram_chat_id
+        ));
+        // Saluran itu sendiri dan grup berbeda: boleh, banyak grup dinamis.
+        assert!(!telegram_group_chat_id_taken(
+            &[first.clone()],
+            &first.id,
+            &first.telegram_chat_id
+        ));
+        assert!(!telegram_group_chat_id_taken(&[first], "ch2", "-100222"));
+        assert!(!telegram_group_chat_id_taken(&[], "ch2", ""));
     }
 
     #[test]

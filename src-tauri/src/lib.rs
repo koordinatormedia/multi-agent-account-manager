@@ -251,11 +251,12 @@ async fn muse_talk_connect(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
+  channel_id: Option<String>,
 ) -> Result<MuseTalkStatus, String> {
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  mgr.muse_talk_connect(&app).await
+  mgr.muse_talk_connect(&app, channel_id.as_deref()).await
 }
 
 /// Muse Talk: kirim pesan tes ke General grup Telegram tersimpan.
@@ -264,11 +265,12 @@ async fn muse_talk_test(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
+  channel_id: Option<String>,
 ) -> Result<MuseTalkStatus, String> {
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  mgr.muse_talk_test(&app).await
+  mgr.muse_talk_test(&app, channel_id.as_deref()).await
 }
 
 /// Muse Talk: sinkronkan aturan+anggota ke mailbox terpin.
@@ -277,11 +279,12 @@ async fn muse_talk_sync_rules(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
+  channel_id: Option<String>,
 ) -> Result<MuseTalkStatus, String> {
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  mgr.muse_talk_sync_rules(&app).await
+  mgr.muse_talk_sync_rules(&app, channel_id.as_deref()).await
 }
 
 /// Muse Talk: teks instruksi untuk satu anggota Muse (tanpa token bot;
@@ -291,11 +294,12 @@ async fn muse_talk_instruction(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   member_name: String,
+  channel_id: Option<String>,
 ) -> Result<String, String> {
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  mgr.muse_talk_instruction(&member_name).await
+  mgr.muse_talk_instruction(&member_name, channel_id.as_deref()).await
 }
 
 /// Muse Talk: mulai pembuatan bot anggota otomatis (Managed Bots).
@@ -307,11 +311,12 @@ async fn muse_talk_create_member_bot(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   member_name: String,
+  channel_id: Option<String>,
 ) -> Result<MuseTalkCreateBotResult, String> {
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  mgr.muse_talk_create_member_bot(&app, &member_name).await
+  mgr.muse_talk_create_member_bot(&app, &member_name, channel_id.as_deref()).await
 }
 
 /// Muse Talk: verifikasi bot koordinator + semua bot anggota dan
@@ -321,11 +326,12 @@ async fn muse_talk_verify_members(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
+  channel_id: Option<String>,
 ) -> Result<MuseTalkStatus, String> {
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  mgr.muse_talk_verify_members(&app).await
+  mgr.muse_talk_verify_members(&app, channel_id.as_deref()).await
 }
 
 
@@ -336,11 +342,12 @@ async fn muse_talk_sync_members(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
+  channel_id: Option<String>,
 ) -> Result<MuseTalkStatus, String> {
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
-  mgr.muse_talk_sync_members(&app).await
+  mgr.muse_talk_sync_members(&app, channel_id.as_deref()).await
 }
 
 /// Status PIN aplikasi { hasPin }. Nama utama frontend:

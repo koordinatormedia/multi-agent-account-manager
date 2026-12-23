@@ -793,6 +793,11 @@ type ModalMode =
       museTalkMembersDraft?: MuseTalkMember[] | null;
       museTalkCoordinatorAccountDraft?: AccountKey | null | undefined;
       museTalkBusy?: boolean;
+      tgGroupAdding?: boolean;
+      tgGroupTokenDraft?: string;
+      tgGroupChatIdDraft?: string;
+      tgGroupBusyId?: string | null;
+      tgGroupMessage?: string | null;
       imWechatQr?: ImWechatQrStartResult | null;
       imWechatQrStatus?: string | null;
       imWechatQrPolling?: boolean;
@@ -11082,6 +11087,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { id: "penyimpanan", title: "Penyimpanan", sub: "Cache media, log, data lama", body: penyimpananHtml },
       { id: "notifikasi", title: "Notifikasi", sub: "Pemberitahuan & bunyi balasan", body: notificationsTabHtml },
       { id: "pembaruan", title: "Pembaruan & Tentang", sub: "Versi dan pembaruan Remuse-pro", body: pembaruanHtml },
+      { id: "grup-telegram", title: "Grup Telegram", sub: "Tambah grup dengan +, sinkron anggota otomatis", body: renderTelegramGroupsSettingsCard(modal, state) },
       { id: "lanjutan", title: "Lanjutan", sub: "Protokol, statistik, integrasi, debug", body: lanjutanHtml },
     ];
 
@@ -31825,7 +31831,7 @@ function startImStatusPolling(targetModal: Extract<ModalMode, { kind: "settings"
     }
     // Kartu saluran IM ada di Pengaturan → Lanjutan (HP & desktop);
     // modal.tab hanya penanda kartu awal, jadi periksa kartu yang terbuka.
-    if (modal.tab !== "integrations" && !settingsOpenCards.has("lanjutan")) return;
+    if (modal.tab !== "integrations" && !settingsOpenCards.has("lanjutan") && !settingsOpenCards.has("grup-telegram")) return;
     void refreshImChannelStatuses(targetModal);
   }, 2000);
 }
@@ -31989,6 +31995,104 @@ function museTalkAccountOptions(state: ManagerSnapshot): { val: string; label: s
     });
   }
   return out;
+}
+
+
+/** Menu sendiri Grup Telegram: tombol + di depan daftar, satu formulir
+ *  sederhana, tiap grup hasil sinkron tampil dengan anggota, status,
+ *  akun pasangan, buka grup, dan sinkronkan ulang per grup. Data grup
+ *  disimpan satu tempat (saluran Telegram), menu ini pintunya. */
+function renderTelegramGroupsSettingsCard(
+  m: Extract<ModalMode, { kind: "settings" }>,
+  state: ManagerSnapshot
+): string {
+  const groups = (state.settings.imChannels ?? []).filter((c) => c.kind === "telegram");
+  const busy = Boolean(m.imSaving) || Boolean(m.museTalkBusy);
+  const accountOptions = museTalkAccountOptions(state);
+  const accountSelect = (
+    attrs: string,
+    current: AccountKey | null | undefined,
+    label: string
+  ): string => `
+    <label class="bridge-sub-label">${escapeHtml(label)}</label>
+    <select class="modal-input" ${attrs} ${busy ? "disabled" : ""}>
+      <option value="" ${!current ? "selected" : ""}>Tidak ada di aplikasi — terjadwal</option>
+      ${accountOptions.map((o) => `<option value="${escapeHtml(o.val)}" ${current && `${current.providerId}::${current.uuid}` === o.val ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")}
+    </select>`;
+  const presencePill = (key: AccountKey | null | undefined, hasBot: boolean): string => {
+    const label = museTalkPresenceLabel(state, key, hasBot);
+    return `<span class="shortcut-status-pill ${label.startsWith("Ada di aplikasi — langsung") ? "ok" : ""}">${escapeHtml(label)}</span>`;
+  };
+  const listHtml = groups.length
+    ? groups.map((ch) => {
+        const appGroup = state.groupChats.find(
+          (g) => (ch.telegramChatId && g.telegramChatId === ch.telegramChatId) || (ch.targetGroupId && g.id === ch.targetGroupId)
+        );
+        const members = ch.museTalkMembers ?? [];
+        const memberRows = members.length
+          ? members.map((mm, idx) => `
+            <div class="im-channel-item">
+              <div class="im-channel-item-head">
+                <div class="im-channel-item-meta">
+                  <strong>${escapeHtml(mm.name.trim() || `Anggota ${idx + 1}`)}</strong>
+                  ${mm.botUsername ? `<span>@${escapeHtml(mm.botUsername.replace(/^@/, ""))}</span>` : ""}
+                  ${presencePill(mm.accountKey, Boolean((mm.botToken ?? "").trim()))}
+                  ${mm.inGroup === false ? `<span class="shortcut-status-pill err">Keluar dari grup</span>` : ""}
+                  ${mm.needsManualToken && !(mm.botToken ?? "").trim() ? `<span class="shortcut-status-pill err">Token perlu dimasukkan sekali manual di Muse Talk</span>` : ""}
+                </div>
+              </div>
+              ${accountSelect(`data-tg-group-member-account="${escapeHtml(ch.id)}" data-tg-group-member-idx="${idx}"`, mm.accountKey, "Akun pasangan di aplikasi")}
+            </div>`).join("")
+          : `<div class="modal-hint">Anggota belum terbaca. Tekan Sinkronkan ulang — semua bot admin grup otomatis masuk.</div>`;
+        return `
+        <div class="im-channel-editor">
+          <div class="setting-field-head">
+            <strong>${escapeHtml(appGroup?.name || ch.name)}</strong>
+            <span class="shortcut-status-pill ${ch.enabled ? "ok" : ""}">${ch.enabled ? "Aktif" : "Nonaktif"}</span>
+          </div>
+          <div class="modal-hint">${ch.museTalkCoordinatorUsername ? `Bot koordinator @${escapeHtml(ch.museTalkCoordinatorUsername.replace(/^@/, ""))} · ` : ""}${ch.telegramChatId ? `Chat ID ${escapeHtml(ch.telegramChatId)}` : "Chat ID belum terdeteksi: kirim satu pesan di grup Telegram itu, lalu Sinkronkan ulang."}${appGroup ? ` · Grup aplikasi: ${escapeHtml(appGroup.name)} (${appGroup.members.length} akun terikat)` : " · Grup aplikasi belum dibuat, Sinkronkan ulang membuatnya otomatis."}</div>
+          <div>
+            ${accountSelect(`data-tg-group-coordinator-account="${escapeHtml(ch.id)}"`, ch.museTalkCoordinatorAccount, "Akun koordinator di aplikasi")}
+            <div class="modal-hint">${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()))}</div>
+          </div>
+          <div class="setting-field-head"><strong>Anggota (${members.filter((mm) => mm.inGroup !== false).length})</strong></div>
+          ${memberRows}
+          <div class="bridge-actions-row">
+            ${appGroup ? `<button class="btn mini-test-btn primary" data-tg-group-open="${escapeHtml(appGroup.id)}" type="button">Buka grup</button>` : ""}
+            <button class="btn mini-test-btn primary" data-tg-group-sync="${escapeHtml(ch.id)}" type="button" ${busy ? "disabled" : ""}>${m.tgGroupBusyId === ch.id ? "Menyinkronkan…" : "Sinkronkan ulang"}</button>
+          </div>
+        </div>`;
+      }).join("")
+    : `<div class="modal-hint">Belum ada grup Telegram. Tekan + di atas, masukkan token bot koordinator dan grupnya sekali, lalu Sinkronkan — anggota otomatis masuk dan grup aplikasi otomatis dibuat.</div>`;
+  const addHtml = m.tgGroupAdding
+    ? `
+      <div class="im-channel-editor">
+        <div class="setting-field-head"><strong>Tambah grup Telegram</strong></div>
+        <div>
+          <label class="bridge-sub-label" for="modal-tg-group-token-input">Token bot koordinator</label>
+          <input id="modal-tg-group-token-input" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Token bot koordinator dari @BotFather" value="${escapeHtml(m.tgGroupTokenDraft ?? "")}" ${busy ? "disabled" : ""} />
+        </div>
+        <div>
+          <label class="bridge-sub-label" for="modal-tg-group-chat-id-input">Chat ID grup (boleh kosong)</label>
+          <input id="modal-tg-group-chat-id-input" class="modal-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Kosongkan: kirim satu pesan di grup, terdeteksi otomatis" value="${escapeHtml(m.tgGroupChatIdDraft ?? "")}" ${busy ? "disabled" : ""} />
+        </div>
+        <div class="modal-hint">Bot koordinator harus admin di grup Telegram itu. Sesudah Sinkronkan, semua bot admin otomatis jadi anggota, token managed bot diambil sendiri, dan grup aplikasi otomatis dibuat.</div>
+        <div class="bridge-actions-row">
+          <button id="modal-tg-group-add-sync-btn" class="btn mini-test-btn primary" type="button" ${busy ? "disabled" : ""}>Sinkronkan</button>
+          <button id="modal-tg-group-add-cancel-btn" class="btn mini-test-btn" type="button" ${busy ? "disabled" : ""}>Batal</button>
+        </div>
+      </div>`
+    : "";
+  return `
+    <div class="setting-field bridge-settings-card">
+      <div class="setting-field-head">
+        <span class="modal-desc">Grup Telegram</span>
+        <button id="modal-tg-group-add-btn" class="btn mini-test-btn primary" type="button" aria-label="Tambah grup Telegram" title="Tambah grup Telegram" ${busy ? "disabled" : ""}>+</button>
+      </div>
+      ${addHtml}
+      ${listHtml}
+      ${m.tgGroupMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.tgGroupMessage)}</div>` : ""}
+    </div>`;
 }
 
 function renderImChannelsSettingsCard(
@@ -32381,18 +32485,6 @@ function renderImChannelsSettingsCard(
               : mt.museTalkTopicId
                 ? `Terhubung ke grup Telegram (Chat ID ${mt.telegramChatId})${coordinatorUsername ? `, bot koordinator @${coordinatorUsername}` : ""}. Topik Muse Talk Data dan mailbox v2 terpin sudah dibuat; aturan di bawah tersinkron ke mailbox itu.`
                 : `Chat ID grup terdeteksi (${mt.telegramChatId}). Tekan Simpan dan Hubungkan untuk menyalakan Bot Management Mode koordinator, membuat topik Muse Talk Data, dan mailbox v2 terpin.`;
-        const syncedGroup = mt
-          ? state.groupChats.find(
-              (g) =>
-                (mt.telegramChatId &&
-                  g.telegramChatId === mt.telegramChatId) ||
-                (mt.targetGroupId && g.id === mt.targetGroupId)
-            )
-          : undefined;
-        const coordinatorAccountDraft =
-          m.museTalkCoordinatorAccountDraft !== undefined
-            ? m.museTalkCoordinatorAccountDraft
-            : mt?.museTalkCoordinatorAccount ?? null;
         const memberCards = membersDraft
           .map((mm, idx) => {
             const username = (mm.botUsername ?? "").trim().replace(/^@/, "");
@@ -32409,14 +32501,6 @@ function renderImChannelsSettingsCard(
               <label class="bridge-sub-label" for="modal-muse-talk-member-name-${idx}">Nama Muse anggota</label>
               <input id="modal-muse-talk-member-name-${idx}" class="modal-input" data-muse-talk-member-name="${idx}" type="text" maxlength="40" placeholder="Mis. Sisi Pria" value="${escapeHtml(mm.name)}" ${mtBusy ? "disabled" : ""} />
             </div>
-            <div>
-              <label class="bridge-sub-label" for="modal-muse-talk-member-account-${idx}">Akun pasangan di aplikasi (sinkron langsung)</label>
-              <select id="modal-muse-talk-member-account-${idx}" class="modal-input" data-muse-talk-member-account="${idx}" ${mtBusy ? "disabled" : ""}>
-                <option value="" ${!mm.accountKey ? "selected" : ""}>Tidak ada di aplikasi — terjadwal</option>
-                ${museTalkAccountOptions(state).map((o) => `<option value="${escapeHtml(o.val)}" ${mm.accountKey && `${mm.accountKey.providerId}::${mm.accountKey.uuid}` === o.val ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")}
-              </select>
-            </div>
-            <div class="modal-hint"><span class="shortcut-status-pill ${museTalkPresenceLabel(state, mm.accountKey, hasBot).startsWith("Ada di aplikasi — langsung") ? "ok" : ""}">${escapeHtml(museTalkPresenceLabel(state, mm.accountKey, hasBot))}</span></div>
             <div class="modal-hint">${escapeHtml(memberStatus(mm))}</div>
             ${mm.lastError?.trim() ? `<div class="modal-hint error-hint" role="alert">${escapeHtml(mm.lastError.trim())}</div>` : ""}
             <div class="bridge-actions-row">
@@ -32440,23 +32524,12 @@ function renderImChannelsSettingsCard(
         </div>
         <div class="modal-hint">Muse-nya sendiri yang terjadwal langsung mengecek grup Telegram: santai ±15 menit sekali, ada tugas cek intens tiap 1–2 menit sampai selesai. Tanpa aplikasi dibuka, tanpa server perantara. Bot saluran Telegram di atas adalah <strong>bot koordinator Muse Talk</strong> (mailbox, sinkron aturan, pesan tes, dan manager pembuat bot anggota); tiap Muse anggota punya botnya sendiri. Tidak ada pengaturan ganda.</div>
         <ol class="modal-hint" style="margin:0;padding-left:20px;display:grid;gap:6px">
-          <li>Cukup satu kali input: token bot koordinator dan grup Telegram pada form saluran Telegram di atas (Chat ID boleh dikosongkan, kirim satu pesan di grup lalu Simpan dan Hubungkan).</li>
-          <li>Tekan <strong>Sinkronkan ulang</strong>: semua bot admin grup otomatis masuk daftar anggota di bawah, token managed bot diambil sendiri lewat koordinator, dan <strong>grup aplikasi otomatis dibuat</strong> dari hasil sinkron. Tidak perlu tambah anggota atau membuat grup manual, untuk grup mana pun.</li>
-          <li>Pilih akun pasangan tiap anggota dari daftar akun aplikasi, atau biarkan terjadwal. Bot yang bukan managed bot ditandai jelas: tokennya dimasukkan sekali manual pada kartunya.</li>
+          <li>Tambah dan sinkronkan grup di menu <strong>Grup Telegram</strong> (tombol +), bukan di sini. Kartu ini khusus setup bot: aturan, buat bot anggota, instruksi.</li>
+          <li>Di menu Grup Telegram, anggota otomatis masuk dari admin grup, token managed bot diambil sendiri, grup aplikasi otomatis dibuat, dan akun pasangan dipilih di sana.</li>
+          <li>Bot yang bukan managed bot ditandai jelas di menu Grup Telegram: tokennya dimasukkan sekali manual pada kartunya di bawah.</li>
         </ol>
         <div class="modal-hint">${escapeHtml(statusLine)}</div>
-        ${syncedGroup
-          ? `<div class="modal-hint ok-hint">Grup aplikasi hasil sinkron: <strong>${escapeHtml(syncedGroup.name)}</strong> (${syncedGroup.members.length} akun terikat di aplikasi). Grup ini otomatis dibuat/diperbarui tiap sinkron, langsung bisa dipakai komunikasi langsung, dan tercermin ke Telegram.</div>
-        <div class="bridge-actions-row"><button id="modal-muse-talk-open-group-btn" class="btn mini-test-btn primary" data-muse-talk-open-group="${escapeHtml(syncedGroup.id)}" type="button">Buka grup</button></div>`
-          : `<div class="modal-hint">Grup aplikasi belum dibuat. Tekan Sinkronkan ulang — grupnya otomatis dibuat dari hasil sinkron, tidak perlu membuat grup manual.</div>`}
-        <div>
-          <label class="bridge-sub-label" for="modal-muse-talk-coordinator-account">Akun koordinator di aplikasi (sinkron langsung)</label>
-          <select id="modal-muse-talk-coordinator-account" class="modal-input" ${mtBusy ? "disabled" : ""}>
-            <option value="" ${!coordinatorAccountDraft ? "selected" : ""}>Tidak ada di aplikasi — terjadwal</option>
-            ${museTalkAccountOptions(state).map((o) => `<option value="${escapeHtml(o.val)}" ${coordinatorAccountDraft && `${coordinatorAccountDraft.providerId}::${coordinatorAccountDraft.uuid}` === o.val ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")}
-          </select>
-          <div class="modal-hint"><span class="shortcut-status-pill ${museTalkPresenceLabel(state, coordinatorAccountDraft, Boolean((mt?.telegramBotToken ?? "").trim())).startsWith("Ada di aplikasi — langsung") ? "ok" : ""}">${escapeHtml(museTalkPresenceLabel(state, coordinatorAccountDraft, Boolean((mt?.telegramBotToken ?? "").trim())))}</span> Satu akun hanya boleh terikat ke satu bot. Akun yang ada di aplikasi diperintah langsung saat aplikasi terbuka dan jawabannya tampil di Telegram sebagai bot pasangannya; yang tidak ada tetap terjadwal.</div>
-        </div>
+        <div class="modal-hint">Daftar grup hasil sinkron, status langsung/terjadwal, dan tombol Buka grup ada di menu <strong>Grup Telegram</strong>.</div>
         <div class="setting-field-head">
           <strong>Anggota Muse (otomatis dari admin grup, maks 20)</strong>
           <button id="modal-muse-talk-add-member-btn" class="btn mini-test-btn" type="button" ${mtBusy || membersDraft.length >= 20 ? "disabled" : ""}>Tambah anggota</button>
@@ -32469,7 +32542,6 @@ function renderImChannelsSettingsCard(
         <div class="bridge-actions-row">
           <button id="modal-muse-talk-save-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan aturan &amp; anggota</button>
           <button id="modal-muse-talk-connect-btn" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan dan Hubungkan</button>
-          <button id="modal-muse-talk-sync-members-btn" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Sinkronkan ulang</button>
           <button id="modal-muse-talk-verify-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Verifikasi anggota</button>
           <button id="modal-muse-talk-test-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Kirim pesan tes</button>
         </div>
@@ -32593,7 +32665,7 @@ function bindImChannelEvents(): void {
         await saveImChannelFromSettings(cur, cfg, "", false);
         if (cur.error) throw new Error(cur.error);
       }
-      const res = await invoke<MuseTalkStatusResult>(command);
+      const res = await invoke<MuseTalkStatusResult>(command, { channelId: museTalkSavedChannel()?.id ?? null });
       if (res?.snapshot) snapshot = res.snapshot;
       if (modal === cur) {
         cur.imMessage = res?.message ?? "Muse Talk selesai.";
@@ -32706,7 +32778,7 @@ function bindImChannelEvents(): void {
           if (cur.error) throw new Error(cur.error);
           const res = await invoke<MuseTalkCreateBotResult>(
             "muse_talk_create_member_bot",
-            { memberName }
+            { memberName, channelId: museTalkSavedChannel()?.id ?? null }
           );
           if (res?.snapshot) snapshot = res.snapshot;
           if (modal === cur) {
@@ -32776,7 +32848,7 @@ function bindImChannelEvents(): void {
         cur.museTalkBusy = true;
         render();
         try {
-          const text = await invoke<string>("muse_talk_instruction", { memberName });
+          const text = await invoke<string>("muse_talk_instruction", { memberName, channelId: museTalkSavedChannel()?.id ?? null });
           await navigator.clipboard.writeText(text);
           if (modal === cur) {
             cur.error = undefined;
@@ -32795,6 +32867,138 @@ function bindImChannelEvents(): void {
         }
       });
     });
+
+
+  document.querySelector("#modal-muse-talk-sync-members-btn")?.addEventListener("click", () => {
+    void runMuseTalk("muse_talk_sync_members", true);
+  });
+
+  // Menu Grup Telegram: + tambah grup, sinkron per grup, akun pasangan.
+  const tgSyncChannel = async (channelId: string): Promise<void> => {
+    const cur = modal;
+    if (cur.kind !== "settings" || cur.museTalkBusy || cur.imSaving) return;
+    cur.museTalkBusy = true;
+    cur.tgGroupBusyId = channelId;
+    cur.error = undefined;
+    render();
+    try {
+      const res = await invoke<MuseTalkStatusResult>("muse_talk_sync_members", { channelId });
+      if (res?.snapshot) snapshot = res.snapshot;
+      if (modal === cur) cur.tgGroupMessage = res?.message ?? "Grup Telegram tersinkron.";
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.museTalkBusy = false;
+        cur.tgGroupBusyId = null;
+        render();
+      }
+    }
+  };
+  document.querySelector("#modal-tg-group-add-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings") return;
+    modal.tgGroupAdding = true;
+    render();
+  });
+  document.querySelector("#modal-tg-group-add-cancel-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings") return;
+    modal.tgGroupAdding = false;
+    modal.tgGroupTokenDraft = "";
+    modal.tgGroupChatIdDraft = "";
+    render();
+  });
+  document.querySelector<HTMLInputElement>("#modal-tg-group-token-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") modal.tgGroupTokenDraft = (ev.currentTarget as HTMLInputElement).value;
+  });
+  document.querySelector<HTMLInputElement>("#modal-tg-group-chat-id-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") modal.tgGroupChatIdDraft = (ev.currentTarget as HTMLInputElement).value;
+  });
+  document.querySelector("#modal-tg-group-add-sync-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "settings" || !snapshot || cur.imSaving || cur.museTalkBusy) return;
+    const token = (cur.tgGroupTokenDraft ?? "").trim();
+    const chatId = (cur.tgGroupChatIdDraft ?? "").trim();
+    if (!token) {
+      cur.error = "Isi token bot koordinator dulu, lalu Sinkronkan.";
+      render();
+      return;
+    }
+    if (chatId && (snapshot.settings.imChannels ?? []).some((c) => c.kind === "telegram" && (c.telegramChatId ?? "").trim() === chatId)) {
+      cur.error = "Grup Telegram itu sudah ada di daftar. Sinkronkan ulang grup yang sudah ada, jangan tambah dobel.";
+      render();
+      return;
+    }
+    const cfg = createDraftImChannel("telegram", snapshot);
+    cfg.name = "Grup Telegram";
+    cfg.enabled = true;
+    cfg.museTalkEnabled = true;
+    cfg.targetKind = "group";
+    cfg.targetGroupId = null;
+    cfg.telegramBotToken = token;
+    cfg.telegramChatId = chatId;
+    await saveImChannelFromSettings(cur, cfg, "", false);
+    if (cur.error) return;
+    const saved = (snapshot?.settings.imChannels ?? []).filter((c) => c.kind === "telegram");
+    const added = saved[saved.length - 1];
+    cur.tgGroupAdding = false;
+    cur.tgGroupTokenDraft = "";
+    cur.tgGroupChatIdDraft = "";
+    if (!added) return;
+    if (!chatId) {
+      cur.tgGroupMessage = "Grup tersimpan. Kirim satu pesan di grup Telegram itu agar Chat ID terdeteksi otomatis, lalu tekan Sinkronkan ulang pada grup ini.";
+      render();
+      return;
+    }
+    await tgSyncChannel(added.id);
+  });
+  document.querySelectorAll<HTMLElement>("[data-tg-group-sync]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.dataset.tgGroupSync ?? "";
+      if (cid) void tgSyncChannel(cid);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-tg-group-open]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const gid = btn.dataset.tgGroupOpen;
+      if (!gid) return;
+      modal = { kind: "none" };
+      viewMode = "groups";
+      mobileGroupListOpen = false;
+      render();
+      await callCommand("select_group_chat", { groupId: gid });
+    });
+  });
+  const tgSaveBinding = async (channelId: string, mutate: (cfg: ImChannelConfig) => void): Promise<void> => {
+    const cur = modal;
+    if (cur.kind !== "settings" || !snapshot || cur.imSaving || cur.museTalkBusy) return;
+    const found = (snapshot.settings.imChannels ?? []).find((c) => c.id === channelId);
+    if (!found) return;
+    const cfg = normalizeImChannel(found);
+    mutate(cfg);
+    await saveImChannelFromSettings(cur, cfg, "", false);
+    if (cur.error) return;
+    if ((cfg.telegramChatId ?? "").trim()) await tgSyncChannel(channelId);
+    else render();
+  };
+  document.querySelectorAll<HTMLSelectElement>("[data-tg-group-member-account]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const cid = sel.dataset.tgGroupMemberAccount ?? "";
+      const idx = Number(sel.dataset.tgGroupMemberIdx ?? "-1");
+      const key = parseAccountOption(sel.value);
+      void tgSaveBinding(cid, (cfg) => {
+        if (cfg.museTalkMembers?.[idx]) cfg.museTalkMembers[idx].accountKey = key;
+      });
+    });
+  });
+  document.querySelectorAll<HTMLSelectElement>("[data-tg-group-coordinator-account]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const cid = sel.dataset.tgGroupCoordinatorAccount ?? "";
+      const key = parseAccountOption(sel.value);
+      void tgSaveBinding(cid, (cfg) => {
+        cfg.museTalkCoordinatorAccount = key;
+      });
+    });
+  });
 
   document.querySelector("#modal-im-add-wx-btn")?.addEventListener("click", () => {
     openEditorForKind("wechat_ilink");
