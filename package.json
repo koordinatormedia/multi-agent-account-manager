@@ -1,7 +1,7 @@
 {
   "name": "multi-agent-account-manager",
   "private": true,
-  "version": "1.0.14",
+  "version": "1.0.15",
   "homepage": "https://github.com/koordinatormedia/multi-agent-account-manager",
   "type": "module",
   "scripts": {

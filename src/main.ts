@@ -32381,6 +32381,14 @@ function renderImChannelsSettingsCard(
               : mt.museTalkTopicId
                 ? `Terhubung ke grup Telegram (Chat ID ${mt.telegramChatId})${coordinatorUsername ? `, bot koordinator @${coordinatorUsername}` : ""}. Topik Muse Talk Data dan mailbox v2 terpin sudah dibuat; aturan di bawah tersinkron ke mailbox itu.`
                 : `Chat ID grup terdeteksi (${mt.telegramChatId}). Tekan Simpan dan Hubungkan untuk menyalakan Bot Management Mode koordinator, membuat topik Muse Talk Data, dan mailbox v2 terpin.`;
+        const syncedGroup = mt
+          ? state.groupChats.find(
+              (g) =>
+                (mt.telegramChatId &&
+                  g.telegramChatId === mt.telegramChatId) ||
+                (mt.targetGroupId && g.id === mt.targetGroupId)
+            )
+          : undefined;
         const coordinatorAccountDraft =
           m.museTalkCoordinatorAccountDraft !== undefined
             ? m.museTalkCoordinatorAccountDraft
@@ -32433,10 +32441,14 @@ function renderImChannelsSettingsCard(
         <div class="modal-hint">Muse-nya sendiri yang terjadwal langsung mengecek grup Telegram: santai ±15 menit sekali, ada tugas cek intens tiap 1–2 menit sampai selesai. Tanpa aplikasi dibuka, tanpa server perantara. Bot saluran Telegram di atas adalah <strong>bot koordinator Muse Talk</strong> (mailbox, sinkron aturan, pesan tes, dan manager pembuat bot anggota); tiap Muse anggota punya botnya sendiri. Tidak ada pengaturan ganda.</div>
         <ol class="modal-hint" style="margin:0;padding-left:20px;display:grid;gap:6px">
           <li>Cukup satu kali input: token bot koordinator dan grup Telegram pada form saluran Telegram di atas (Chat ID boleh dikosongkan, kirim satu pesan di grup lalu Simpan dan Hubungkan).</li>
-          <li>Tekan <strong>Sinkronkan ulang</strong>: semua bot admin grup otomatis masuk daftar anggota di bawah, token managed bot diambil sendiri lewat koordinator. Tidak perlu tambah anggota satu-satu, untuk grup mana pun.</li>
+          <li>Tekan <strong>Sinkronkan ulang</strong>: semua bot admin grup otomatis masuk daftar anggota di bawah, token managed bot diambil sendiri lewat koordinator, dan <strong>grup aplikasi otomatis dibuat</strong> dari hasil sinkron. Tidak perlu tambah anggota atau membuat grup manual, untuk grup mana pun.</li>
           <li>Pilih akun pasangan tiap anggota dari daftar akun aplikasi, atau biarkan terjadwal. Bot yang bukan managed bot ditandai jelas: tokennya dimasukkan sekali manual pada kartunya.</li>
         </ol>
         <div class="modal-hint">${escapeHtml(statusLine)}</div>
+        ${syncedGroup
+          ? `<div class="modal-hint ok-hint">Grup aplikasi hasil sinkron: <strong>${escapeHtml(syncedGroup.name)}</strong> (${syncedGroup.members.length} akun terikat di aplikasi). Grup ini otomatis dibuat/diperbarui tiap sinkron, langsung bisa dipakai komunikasi langsung, dan tercermin ke Telegram.</div>
+        <div class="bridge-actions-row"><button id="modal-muse-talk-open-group-btn" class="btn mini-test-btn primary" data-muse-talk-open-group="${escapeHtml(syncedGroup.id)}" type="button">Buka grup</button></div>`
+          : `<div class="modal-hint">Grup aplikasi belum dibuat. Tekan Sinkronkan ulang — grupnya otomatis dibuat dari hasil sinkron, tidak perlu membuat grup manual.</div>`}
         <div>
           <label class="bridge-sub-label" for="modal-muse-talk-coordinator-account">Akun koordinator di aplikasi (sinkron langsung)</label>
           <select id="modal-muse-talk-coordinator-account" class="modal-input" ${mtBusy ? "disabled" : ""}>
@@ -32730,6 +32742,17 @@ function bindImChannelEvents(): void {
           url: `https://t.me/${username}?startgroup&admin=manage_chat`,
         }).catch(() => {});
       });
+    });
+  document
+    .querySelector<HTMLElement>("[data-muse-talk-open-group]")
+    ?.addEventListener("click", async (ev) => {
+      const gid = (ev.currentTarget as HTMLElement).dataset.museTalkOpenGroup;
+      if (!gid) return;
+      modal = { kind: "none" };
+      viewMode = "groups";
+      mobileGroupListOpen = false;
+      render();
+      await callCommand("select_group_chat", { groupId: gid });
     });
   document.querySelector("#modal-muse-talk-save-btn")?.addEventListener("click", () => {
     void runMuseTalk("muse_talk_sync_rules", true);

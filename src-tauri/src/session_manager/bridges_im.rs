@@ -622,6 +622,78 @@ fn suggest_muse_talk_bot_username(member_name: &str, taken_usernames: &[String])
 
 /// Encode komponen URL tautan pembuatan bot (nama anggota bisa berisi
 /// spasi/karakter khusus).
+/// Akun pasangan yang terikat dan benar-benar ada di aplikasi:
+/// koordinator dulu, lalu anggota yang masih di grup Telegram.
+/// Anggota tanpa akun pasangan tidak masuk grup aplikasi (tetap
+/// terjadwal di daftar sinkron), akun karangan tidak dibuat.
+fn muse_talk_bound_accounts(
+    channel: &crate::storage::ImChannelConfig,
+    account_exists: impl Fn(&AccountKey) -> bool,
+) -> Vec<AccountKey> {
+    let mut out: Vec<AccountKey> = Vec::new();
+    let mut push = |key: &Option<AccountKey>| {
+        if let Some(k) = key {
+            if account_exists(k) && !out.contains(k) {
+                out.push(k.clone());
+            }
+        }
+    };
+    push(&channel.muse_talk_coordinator_account);
+    for m in &channel.muse_talk_members {
+        if m.in_group {
+            push(&m.account_key);
+        }
+    }
+    out
+}
+
+/// Buat grup aplikasi hasil sinkron Muse Talk, atau pakai yang sudah
+/// ada untuk Chat ID Telegram yang sama. Anggota diperbarui mengikuti
+/// ikatan terbaru; riwayat pesan dan isi grup lain tidak disentuh.
+/// Mengembalikan (id grup, baru dibuat?).
+fn ensure_muse_talk_app_group(
+    groups: &mut Vec<crate::storage::GroupChatRecord>,
+    telegram_chat_id: &str,
+    group_name: &str,
+    members: Vec<AccountKey>,
+    coordinator: Option<AccountKey>,
+    now_ms: u64,
+    new_id: String,
+) -> (String, bool) {
+    let name: String = group_name.trim().chars().take(32).collect();
+    let name = if name.trim().is_empty() {
+        "Muse Talk".to_string()
+    } else {
+        name.trim().to_string()
+    };
+    if let Some(g) = groups
+        .iter_mut()
+        .find(|g| g.telegram_chat_id.as_deref() == Some(telegram_chat_id))
+    {
+        g.name = name;
+        g.members = members;
+        if coordinator.is_some() {
+            g.coordinator = coordinator;
+        }
+        return (g.id.clone(), false);
+    }
+    let max_relay_hops = members.len().clamp(1, MAX_GROUP_RELAY_HOPS as usize) as u8;
+    let record = crate::storage::GroupChatRecord {
+        id: new_id,
+        name,
+        members,
+        created_at_ms: now_ms,
+        workflow_mode: GroupWorkflowMode::A2aRelay,
+        max_relay_hops,
+        telegram_chat_id: Some(telegram_chat_id.to_string()),
+        coordinator,
+        ..Default::default()
+    };
+    let id = record.id.clone();
+    groups.push(record);
+    (id, true)
+}
+
 fn muse_talk_url_encode(raw: &str) -> String {
     let mut out = String::new();
     for b in raw.bytes() {
@@ -1439,6 +1511,79 @@ impl SessionManager {
     /// Messages + Manage Topics), buat topik "Muse Talk Data" bila belum
     /// ada, kirim/perbarui mailbox v2 terpin. Chat ID kosong = menunggu
     /// deteksi otomatis dari pesan pertama di grup (saluran harus aktif).
+    /// Sesudah sinkron berhasil: grup aplikasi otomatis dibuat dari
+    /// hasil sinkron (atau dipakai lagi bila Chat ID sama), anggota =
+    /// akun pasangan yang ada di aplikasi, dan saluran Telegram
+    /// diikat ke grup itu agar cermin + pesan masuk Telegram berjalan
+    /// langsung di grup yang sama. Mengembalikan ringkasan.
+    async fn muse_talk_ensure_app_group(
+        &self,
+        channel: &mut crate::storage::ImChannelConfig,
+        group_name: &str,
+    ) -> Result<String, String> {
+        let chat_id = channel.telegram_chat_id.trim().to_string();
+        if chat_id.is_empty() {
+            return Ok(String::new());
+        }
+        let (group_id, created, member_count, final_name) = {
+            let mut locked = self.inner.lock().await;
+            let members = muse_talk_bound_accounts(channel, |key| {
+                locked.store.accounts.iter().any(|a| {
+                    a.provider_id == key.provider_id && a.uuid == key.uuid
+                }) || locked
+                    .store
+                    .external_agents
+                    .iter()
+                    .any(|e| e.account_key() == *key)
+            });
+            let coordinator = channel
+                .muse_talk_coordinator_account
+                .clone()
+                .filter(|k| members.contains(k));
+            let member_count = members.len();
+            let (group_id, created) = ensure_muse_talk_app_group(
+                &mut locked.store.group_chats,
+                &chat_id,
+                group_name,
+                members,
+                coordinator,
+                now_ms(),
+                Uuid::new_v4().hyphenated().to_string(),
+            );
+            let final_name = locked
+                .store
+                .group_chats
+                .iter()
+                .find(|g| g.id == group_id)
+                .map(|g| g.name.clone())
+                .unwrap_or_default();
+            if let Some(ch) = locked
+                .store
+                .settings
+                .im_channels
+                .iter_mut()
+                .find(|c| c.id == channel.id)
+            {
+                ch.target_kind = crate::storage::ImChannelTargetKind::Group;
+                ch.target_group_id = Some(group_id.clone());
+            }
+            locked.persist_metadata()?;
+            self.mark_store_dirty();
+            (group_id, created, member_count, final_name)
+        };
+        channel.target_kind = crate::storage::ImChannelTargetKind::Group;
+        channel.target_group_id = Some(group_id);
+        Ok(if created {
+            format!(
+                "Grup aplikasi \"{final_name}\" otomatis dibuat dari hasil sinkron ({member_count} akun terikat di aplikasi; anggota tanpa akun pasangan tetap terjadwal)."
+            )
+        } else {
+            format!(
+                "Grup aplikasi \"{final_name}\" diperbarui dari hasil sinkron ({member_count} akun terikat di aplikasi, riwayat pesan tetap)."
+            )
+        })
+    }
+
     pub async fn muse_talk_connect(&self, app: &AppHandle) -> Result<MuseTalkStatus, String> {
         let mut channel = self.muse_talk_channel().await?;
         let bot_token = channel.telegram_bot_token.trim().to_string();
@@ -1568,7 +1713,10 @@ impl SessionManager {
         // anggota di mailbox langsung lengkap.
         let sync_line = Self::muse_talk_sync_members_from_group(&client, &mut channel).await?;
         let _ = Self::muse_talk_verify_all_members(&client, &mut channel).await;
-        let member_line = format!("{member_line} {sync_line}");
+        let group_line = self
+            .muse_talk_ensure_app_group(&mut channel, &chat_title)
+            .await?;
+        let member_line = format!("{member_line} {sync_line} {group_line}");
 
         // Topik mailbox: pakai yang tersimpan, buat baru bila belum ada.
         let mut topic_id = channel.muse_talk_topic_id;
@@ -1928,14 +2076,35 @@ impl SessionManager {
         Self::muse_talk_apply_coordinator_settings(&client, &coordinator_token).await?;
         let sync_line = Self::muse_talk_sync_members_from_group(&client, &mut channel).await?;
         let summaries = Self::muse_talk_verify_all_members(&client, &mut channel).await?;
+        // Nama grup aplikasi mengikuti nama grup Telegramnya.
+        let chat_title = crate::im_channel::telegram_bot_api(
+            &client,
+            &coordinator_token,
+            "getChat",
+            serde_json::json!({
+              "chat_id": crate::im_channel::telegram_chat_id_json(channel.telegram_chat_id.trim())
+            }),
+        )
+        .await
+        .ok()
+        .and_then(|chat| {
+            chat.get("title")
+                .and_then(|v| v.as_str())
+                .map(|t| t.trim().to_string())
+        })
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| channel.name.clone());
+        let group_line = self
+            .muse_talk_ensure_app_group(&mut channel, &chat_title)
+            .await?;
         let snapshot = self.muse_talk_persist_channel(app, &channel).await?;
         Self::muse_talk_edit_mailbox_best_effort(&client, &channel).await;
         Ok(MuseTalkStatus {
             bot_username,
-            chat_label: None,
+            chat_label: Some(chat_title),
             topic_id: channel.muse_talk_topic_id,
             mailbox_message_id: channel.muse_talk_mailbox_message_id,
-            message: format!("{sync_line} {}", summaries.join(" ")),
+            message: format!("{sync_line} {group_line} {}", summaries.join(" ")),
             snapshot,
         })
     }
@@ -3102,9 +3271,9 @@ impl SessionManager {
 #[cfg(test)]
 mod telegram_channel_state_tests {
     use super::{
-        apply_telegram_cursor_update, merge_existing_im_channel_state, muse_talk_instruction_text,
-        muse_talk_mailbox_text, sanitize_muse_talk_members, suggest_muse_talk_bot_username,
-        validate_muse_talk_member_bots,
+        apply_telegram_cursor_update, ensure_muse_talk_app_group, merge_existing_im_channel_state,
+        muse_talk_bound_accounts, muse_talk_instruction_text, muse_talk_mailbox_text,
+        sanitize_muse_talk_members, suggest_muse_talk_bot_username, validate_muse_talk_member_bots,
     };
     use crate::storage::{ImChannelConfig, MuseTalkMember};
 
@@ -3465,6 +3634,101 @@ mod telegram_channel_state_tests {
         apply_managed_token_result(&mut m, Some("token-baru".to_string()));
         assert!(!m.needs_manual_token);
         assert_eq!(m.bot_token, "token-baru");
+    }
+
+    #[test]
+    fn muse_talk_app_group_created_once_and_follows_bindings() {
+        let key = |u: &str| crate::storage::AccountKey {
+            provider_id: crate::providers::ProviderId::muse(),
+            uuid: u.to_string(),
+        };
+        let mut channel = telegram_cfg();
+        channel.muse_talk_coordinator_account = Some(key("koord"));
+        channel.muse_talk_members = vec![
+            MuseTalkMember {
+                name: "Anggota 1".into(),
+                account_key: Some(key("u1")),
+                in_group: true,
+                ..Default::default()
+            },
+            // Tanpa akun pasangan: tetap terjadwal, tidak masuk grup.
+            MuseTalkMember {
+                name: "Anggota 2".into(),
+                in_group: true,
+                ..Default::default()
+            },
+            // Akun terikat tapi tidak ada di aplikasi: tidak dipaksakan.
+            MuseTalkMember {
+                name: "Anggota 3".into(),
+                account_key: Some(key("hilang")),
+                in_group: true,
+                ..Default::default()
+            },
+            // Sudah keluar dari grup Telegram: tidak masuk grup aplikasi.
+            MuseTalkMember {
+                name: "Anggota 4".into(),
+                account_key: Some(key("u4")),
+                in_group: false,
+                ..Default::default()
+            },
+        ];
+        let exists = |k: &crate::storage::AccountKey| k.uuid != "hilang";
+        let members = muse_talk_bound_accounts(&channel, exists);
+        assert_eq!(members, vec![key("koord"), key("u1")]);
+
+        let mut groups: Vec<crate::storage::GroupChatRecord> = Vec::new();
+        let (gid, created) = ensure_muse_talk_app_group(
+            &mut groups,
+            "-100111",
+            "ArsipNuswantoro",
+            members,
+            Some(key("koord")),
+            1000,
+            "grup-1".into(),
+        );
+        assert!(created);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "ArsipNuswantoro");
+        assert_eq!(groups[0].members, vec![key("koord"), key("u1")]);
+
+        // Riwayat pesan grup, lalu sinkron ulang dengan ikatan berubah:
+        // grup yang sama dipakai, tidak dobel, riwayat tidak hilang.
+        groups[0].messages.push(crate::storage::GroupChatMessage {
+            id: "m1".into(),
+            content: "halo".into(),
+            ..Default::default()
+        });
+        channel.muse_talk_members[1].account_key = Some(key("u2"));
+        channel.muse_talk_members[0].account_key = None;
+        let members2 = muse_talk_bound_accounts(&channel, exists);
+        let (gid2, created2) = ensure_muse_talk_app_group(
+            &mut groups,
+            "-100111",
+            "ArsipNuswantoro",
+            members2,
+            Some(key("koord")),
+            2000,
+            "grup-2".into(),
+        );
+        assert!(!created2);
+        assert_eq!(gid2, gid);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members, vec![key("koord"), key("u2")]);
+        assert_eq!(groups[0].messages.len(), 1);
+        assert_eq!(groups[0].messages[0].content, "halo");
+
+        // Chat ID lain = grup lain, tidak menimpa yang pertama.
+        let (_, created3) = ensure_muse_talk_app_group(
+            &mut groups,
+            "-100222",
+            "Grup Lain",
+            vec![],
+            None,
+            3000,
+            "grup-3".into(),
+        );
+        assert!(created3);
+        assert_eq!(groups.len(), 2);
     }
 
     #[test]

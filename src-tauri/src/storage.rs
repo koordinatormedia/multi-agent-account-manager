@@ -1899,6 +1899,12 @@ pub struct GroupChatRecord {
     pub agenda: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<GroupDecision>,
+    /// Tanda grup aplikasi hasil sinkron Muse Talk: Chat ID grup
+    /// Telegram sumbernya. Sinkron ulang memakai grup ini lagi
+    /// (tidak membuat dobel) dan memperbarui anggotanya mengikuti
+    /// ikatan akun, tanpa menghapus riwayat pesan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_chat_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_files: Vec<GroupSharedFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

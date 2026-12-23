@@ -815,6 +815,7 @@ export interface GroupChatRecord {
   coordinator?: AccountKey | null;
   topics?: GroupTopic[];
   activeTopicId?: string | null;
+  telegramChatId?: string | null;
   agenda?: string;
   decisions?: GroupDecision[];
   sharedFiles?: GroupSharedFile[];
