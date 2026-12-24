@@ -691,6 +691,25 @@ fn muse_talk_auto_match_accounts(
         }
         if hits.len() == 1 { hits.into_iter().next() } else { None }
     };
+    // Pasangan nomor: alias "Akun1"/"Akun 4" cocok dengan anggota
+    // "Anggota 1"/username "...Anggota4Bot". Nama akun aplikasi Alam
+    // memang berbentuk AkunN, jadi pencocokan nama persis saja selalu
+    // gagal dan grup aplikasi hanya berisi koordinator.
+    fn trailing_number(v: &str) -> Option<u32> {
+        let digits: String = v.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<String>().chars().rev().collect();
+        if digits.is_empty() { None } else { digits.parse().ok() }
+    }
+    fn member_number(name: &str, username: &str) -> Option<u32> {
+        // "Anggota 1" -> 1; "ArsipNuswantoroAnggota1Bot" -> 1.
+        if let Some(n) = trailing_number(name.trim()) { return Some(n); }
+        let u = username.trim().trim_start_matches('@');
+        let lower = u.to_ascii_lowercase();
+        if let Some(pos) = lower.rfind("anggota") {
+            let rest: String = lower[pos + 7..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !rest.is_empty() { return rest.parse().ok(); }
+        }
+        None
+    }
     let mut matched = 0usize;
     if channel.muse_talk_coordinator_account.is_none() {
         let ids = vec![channel.muse_talk_coordinator_username.clone(), "koordinator".to_string()];
@@ -708,6 +727,20 @@ fn muse_talk_auto_match_accounts(
             used.push(k.clone());
             channel.muse_talk_members[i].account_key = Some(k);
             matched += 1;
+            continue;
+        }
+        // Nomor sama, tepat satu akun bebas bernomor itu: pasangkan.
+        // Ambigu (dua akun bernomor sama) tidak dipaksakan.
+        if let Some(num) = member_number(&m.name, &m.bot_username) {
+            let hits: Vec<AccountKey> = candidates.iter()
+                .filter(|(key, alias)| !used.contains(key) && trailing_number(alias.trim()) == Some(num))
+                .map(|(key, _)| key.clone())
+                .collect();
+            if hits.len() == 1 {
+                used.push(hits[0].clone());
+                channel.muse_talk_members[i].account_key = Some(hits[0].clone());
+                matched += 1;
+            }
         }
     }
     matched
@@ -1253,6 +1286,24 @@ impl SessionManager {
                 ch.muse_talk_members = channel.muse_talk_members.clone();
                 ch.muse_talk_coordinator_username = channel.muse_talk_coordinator_username.clone();
                 ch.muse_talk_coordinator_bot_id = channel.muse_talk_coordinator_bot_id;
+                // Chat ID hasil deteksi dan akun koordinator hasil
+                // pencocokan WAJIB ikut tersimpan. Sebelumnya keduanya
+                // hilang setiap sinkron, sehingga sinkron berikutnya
+                // mendeteksi ulang dari pesan yang sudah dikonsumsi
+                // polling dan anggota tidak pernah muncul.
+                if ch.telegram_chat_id.trim().is_empty()
+                    && !channel.telegram_chat_id.trim().is_empty()
+                {
+                    ch.telegram_chat_id = channel.telegram_chat_id.trim().to_string();
+                }
+                if channel.muse_talk_coordinator_account.is_some() {
+                    ch.muse_talk_coordinator_account =
+                        channel.muse_talk_coordinator_account.clone();
+                }
+                if channel.target_group_id.is_some() {
+                    ch.target_kind = crate::storage::ImChannelTargetKind::Group;
+                    ch.target_group_id = channel.target_group_id.clone();
+                }
                 ch.muse_talk_topic_id = channel.muse_talk_topic_id;
                 ch.muse_talk_mailbox_message_id = channel.muse_talk_mailbox_message_id;
                 ch.muse_talk_enabled = true;
@@ -1721,7 +1772,7 @@ impl SessionManager {
             .unwrap_or("grup Telegram")
             .to_string();
         // 1x input baca-saja: anggota dari admin grup + token managed bot.
-        let sync_line = Self::muse_talk_sync_members_from_group(&client, &mut channel).await?;
+        let sync_line = Self::muse_talk_sync_members_from_group_titled(&client, &mut channel, &chat_title).await?;
         let _ = Self::muse_talk_verify_all_members(&client, &mut channel).await;
         let group_line = self
             .muse_talk_ensure_app_group(&mut channel, &chat_title)
@@ -2042,6 +2093,14 @@ impl SessionManager {
         client: &reqwest::Client,
         channel: &mut crate::storage::ImChannelConfig,
     ) -> Result<String, String> {
+        Self::muse_talk_sync_members_from_group_titled(client, channel, "").await
+    }
+
+    async fn muse_talk_sync_members_from_group_titled(
+        client: &reqwest::Client,
+        channel: &mut crate::storage::ImChannelConfig,
+        chat_title: &str,
+    ) -> Result<String, String> {
         let coordinator_token = channel.telegram_bot_token.trim().to_string();
         let chat_id = channel.telegram_chat_id.trim().to_string();
         if coordinator_token.is_empty() || chat_id.is_empty() {
@@ -2055,7 +2114,9 @@ impl SessionManager {
         )
         .await
         .map_err(|e| format!("Daftar admin grup tidak terbaca: {e}. Pastikan bot koordinator admin di grup itu, lalu Sinkronkan ulang."))?;
+        let admin_total = admins.as_array().map(|a| a.len()).unwrap_or(0);
         let discovered = parse_admin_bots(&admins, channel.muse_talk_coordinator_bot_id);
+        let discovered_total = discovered.len();
         let (added, left) = merge_discovered_members(&mut channel.muse_talk_members, &discovered);
         // Ambil token otomatis untuk anggota sinkron yang belum punya
         // token; yang gagal ditandai manual, tidak gagal diam-diam.
@@ -2077,11 +2138,15 @@ impl SessionManager {
             apply_managed_token_result(&mut channel.muse_talk_members[i], token);
         }
         let total = channel.muse_talk_members.iter().filter(|m| m.in_group).count();
+        let title = if chat_title.trim().is_empty() { "grup Telegram" } else { chat_title.trim() };
         let mut parts = vec![format!(
-            "Sinkron otomatis: {total} bot anggota terbaca dari admin grup ({added} baru masuk"
+            "Sinkron terbaca dari grup \"{title}\" (Chat ID {chat_id}): {admin_total} admin, {discovered_total} bot anggota selain koordinator, {total} anggota tampil di daftar ({added} baru masuk"
         )];
         if left > 0 { parts.push(format!("{left} tidak ada lagi di grup, ditandai keluar")); }
         if manual > 0 { parts.push(format!("{manual} bot bukan managed bot, tokennya perlu dimasukkan sekali manual")); }
+        if discovered_total == 0 {
+            parts.push("tidak ada bot anggota di daftar admin grup ini; periksa apakah grup yang terbaca sudah benar dan bot anggota sudah admin".to_string());
+        }
         Ok(format!("{}).", parts.join(", ")))
     }
 
@@ -2093,31 +2158,6 @@ impl SessionManager {
             return Err("Token bot koordinator masih kosong. Isi token bot koordinator dan grup Telegram sekali di atas, lalu Sinkronkan ulang.".to_string());
         }
         let client = Self::muse_talk_http_client()?;
-        if channel.telegram_chat_id.trim().is_empty() {
-            // Deteksi grup baca-saja dari pesan terakhir di grup
-            // (getUpdates tanpa offset tidak mengonfirmasi update).
-            let updates = crate::im_channel::telegram_bot_api(
-                &client, &coordinator_token, "getUpdates",
-                serde_json::json!({ "limit": 100, "timeout": 0 }),
-            ).await.unwrap_or(serde_json::Value::Null);
-            let mut found: Option<i64> = None;
-            if let Some(arr) = updates.as_array() {
-                for u in arr.iter().rev() {
-                    for key in ["message", "edited_message", "channel_post", "my_chat_member", "chat_member"] {
-                        let chat = &u[key]["chat"];
-                        let kind = chat["type"].as_str().unwrap_or("");
-                        if (kind == "group" || kind == "supergroup") {
-                            if let Some(id) = chat["id"].as_i64() { found = Some(id); break; }
-                        }
-                    }
-                    if found.is_some() { break; }
-                }
-            }
-            match found {
-                Some(id) => channel.telegram_chat_id = id.to_string(),
-                None => return Err("Grup belum terdeteksi. Kirim satu pesan apa saja di grup Telegram itu, lalu tekan Sinkronkan ulang.".to_string()),
-            }
-        }
         let me = crate::im_channel::telegram_bot_api(&client, &coordinator_token, "getMe", serde_json::json!({}))
             .await
             .map_err(|e| format!("Token bot koordinator tidak terverifikasi: {e}"))?;
@@ -2126,9 +2166,69 @@ impl SessionManager {
         channel.muse_talk_coordinator_bot_id = me.get("id").and_then(|v| v.as_i64());
         let bot_username = if channel.muse_talk_coordinator_username.is_empty() { None }
             else { Some(format!("@{}", channel.muse_talk_coordinator_username)) };
-        let sync_line = Self::muse_talk_sync_members_from_group(&client, &mut channel).await?;
-        let summaries = Self::muse_talk_verify_all_members(&client, &mut channel).await?;
-        // Nama grup aplikasi mengikuti nama grup Telegramnya.
+        if channel.telegram_chat_id.trim().is_empty() {
+            // Deteksi grup TIDAK bergantung pesan pancingan yang belum
+            // dikonsumsi polling worker. Urutan:
+            // 1) worker mungkin sudah mempelajari grup dari update apa
+            //    pun (pesan bot anggota/my_chat_member) dan menyimpannya;
+            // 2) kandidat grup dari antrean update divalidasi satu-satu
+            //    lewat getChatAdministrators, dipilih yang bot
+            //    anggotanya terbanyak, jadi grup salah tidak terpilih
+            //    hanya karena pesan terakhirnya paling baru.
+            for attempt in 0..3 {
+                if let Ok(stored) = self.muse_talk_channel_by_id(Some(&channel.id)).await {
+                    if !stored.telegram_chat_id.trim().is_empty() {
+                        channel.telegram_chat_id = stored.telegram_chat_id.trim().to_string();
+                        break;
+                    }
+                }
+                if attempt == 2 { break; }
+                let updates = crate::im_channel::telegram_bot_api(
+                    &client, &coordinator_token, "getUpdates",
+                    serde_json::json!({ "limit": 100, "timeout": 0,
+                        "allowed_updates": ["message", "edited_message", "my_chat_member", "chat_member", "managed_bot"] }),
+                ).await.unwrap_or(serde_json::Value::Null);
+                let mut candidates: Vec<i64> = Vec::new();
+                if let Some(arr) = updates.as_array() {
+                    for u in arr.iter().rev() {
+                        for key in ["message", "edited_message", "my_chat_member", "chat_member"] {
+                            let chat = &u[key]["chat"];
+                            let kind = chat["type"].as_str().unwrap_or("");
+                            if kind == "group" || kind == "supergroup" {
+                                if let Some(id) = chat["id"].as_i64() {
+                                    if !candidates.contains(&id) { candidates.push(id); }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut best: Option<(i64, usize)> = None;
+                for id in candidates.iter().take(8) {
+                    if let Ok(admins) = crate::im_channel::telegram_bot_api(
+                        &client, &coordinator_token, "getChatAdministrators",
+                        serde_json::json!({ "chat_id": id }),
+                    ).await {
+                        let bots = parse_admin_bots(&admins, channel.muse_talk_coordinator_bot_id).len();
+                        if best.map(|(_, b)| bots > b).unwrap_or(true) {
+                            best = Some((*id, bots));
+                        }
+                    }
+                }
+                if let Some((id, _)) = best {
+                    channel.telegram_chat_id = id.to_string();
+                    break;
+                }
+                // Antrean kosong/409 karena worker sedang polling:
+                // beri worker kesempatan mempelajari grup, lalu baca
+                // ulang simpanan. Bukan menyuruh pancingan lagi.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            if channel.telegram_chat_id.trim().is_empty() {
+                return Err("Grup belum terdeteksi dari bot koordinator ini. Pastikan bot koordinator sudah admin di grup Telegram itu, lalu Sinkronkan ulang. Bila tetap belum terdeteksi, isi Chat ID grup sekali di kolom Chat ID pada form tambah grup.".to_string());
+            }
+        }
+        // Nama grup dibaca dulu supaya pesan hasil sinkron menyebut
+        // grup dan Chat ID yang terbaca.
         let chat_title = crate::im_channel::telegram_bot_api(
             &client,
             &coordinator_token,
@@ -2146,6 +2246,8 @@ impl SessionManager {
         })
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| channel.name.clone());
+        let sync_line = Self::muse_talk_sync_members_from_group_titled(&client, &mut channel, &chat_title).await?;
+        let summaries = Self::muse_talk_verify_all_members(&client, &mut channel).await?;
         let group_line = self
             .muse_talk_ensure_app_group(&mut channel, &chat_title)
             .await?;
@@ -3740,6 +3842,55 @@ mod telegram_channel_state_tests {
         assert_eq!(channel.muse_talk_members[1].account_key, None);
         // Jalan lagi: tidak berubah, tidak dobel.
         assert_eq!(muse_talk_auto_match_accounts(&mut channel, &candidates), 0);
+    }
+
+    #[test]
+    fn sync_arsipnuswantoro_six_members_all_appear_and_number_match() {
+        // Data contoh grup asli: pemilik manusia + koordinator +
+        // Anggota 1-6 semua bot admin. Akun aplikasi bernama
+        // Akun1/Akun4/Arsip/Akun2 seperti di HP Alam.
+        let mut admins = vec![
+            serde_json::json!({"status":"creator","user":{"id":1,"is_bot":false,"first_name":"Pemilik"}}),
+            serde_json::json!({"status":"administrator","user":{"id":100,"is_bot":true,"first_name":"Koordinator","username":"ArsipNuswantoroKoordinatorBot"}}),
+        ];
+        for n in 1..=6 {
+            admins.push(serde_json::json!({"status":"administrator","user":{
+                "id": 100 + n, "is_bot": true,
+                "first_name": format!("Anggota {n}"),
+                "username": format!("ArsipNuswantoroAnggota{n}Bot"),
+            }}));
+        }
+        let discovered = parse_admin_bots(&serde_json::Value::Array(admins), Some(100));
+        assert_eq!(discovered.len(), 6);
+        let mut channel = telegram_cfg();
+        channel.muse_talk_coordinator_username = "ArsipNuswantoroKoordinatorBot".into();
+        let (added, left) = merge_discovered_members(&mut channel.muse_talk_members, &discovered);
+        assert_eq!((added, left), (6, 0));
+        assert_eq!(channel.muse_talk_members.iter().filter(|m| m.in_group).count(), 6);
+        let key = |u: &str| crate::storage::AccountKey {
+            provider_id: crate::providers::ProviderId::muse(),
+            uuid: u.to_string(),
+        };
+        let candidates = vec![
+            (key("u1"), "Akun1".to_string()),
+            (key("u4"), "Akun4".to_string()),
+            (key("koord"), "Arsip".to_string()),
+            (key("u2"), "Akun2".to_string()),
+        ];
+        muse_talk_auto_match_accounts(&mut channel, &candidates);
+        assert_eq!(channel.muse_talk_coordinator_account, Some(key("koord")));
+        assert_eq!(channel.muse_talk_members[0].account_key, Some(key("u1")));
+        assert_eq!(channel.muse_talk_members[1].account_key, Some(key("u2")));
+        assert_eq!(channel.muse_talk_members[3].account_key, Some(key("u4")));
+        // Anggota 3, 5, 6 belum ada akunnya: tetap tampil, terjadwal.
+        for i in [2, 4, 5] {
+            assert!(channel.muse_talk_members[i].in_group);
+            assert_eq!(channel.muse_talk_members[i].account_key, None);
+        }
+        // Grup aplikasi memuat koordinator + 3 akun terpasang, bukan
+        // hanya koordinator.
+        let bound = muse_talk_bound_accounts(&channel, |_| true);
+        assert_eq!(bound.len(), 4);
     }
 
     #[test]

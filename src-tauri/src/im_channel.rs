@@ -1694,6 +1694,7 @@ pub fn parse_qq_dispatch_event(
 pub struct TelegramParsedUpdate {
     pub update_id: i64,
     pub chat_id: String,
+    pub chat_type: String,
     pub message: Option<InboundMessage>,
 }
 
@@ -1761,12 +1762,26 @@ pub fn parse_telegram_updates(
             continue;
         };
         let message = update.get("message");
-        let chat = message.and_then(|m| m.get("chat"));
+        // Grup bisa terdeteksi dari update apa pun yang membawa chat:
+        // pesan (termasuk dari bot anggota), bot dimasukkan/dijadikan
+        // admin (my_chat_member), atau perubahan anggota (chat_member).
+        // Deteksi tidak lagi bergantung pesan manusia yang belum
+        // dikonsumsi polling.
+        let chat = message
+            .and_then(|m| m.get("chat"))
+            .or_else(|| update.get("my_chat_member").and_then(|m| m.get("chat")))
+            .or_else(|| update.get("chat_member").and_then(|m| m.get("chat")))
+            .or_else(|| update.get("edited_message").and_then(|m| m.get("chat")));
         let chat_id = chat
             .and_then(|c| c.get("id"))
             .and_then(|v| v.as_i64())
             .map(|n| n.to_string())
             .unwrap_or_default();
+        let chat_type = chat
+            .and_then(|c| c.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let parsed = (|| -> Option<InboundMessage> {
             let message = message?;
             let text = message.get("text")?.as_str()?.trim().to_string();
@@ -1841,6 +1856,7 @@ pub fn parse_telegram_updates(
         out.push(TelegramParsedUpdate {
             update_id,
             chat_id,
+            chat_type,
             message: parsed,
         });
     }
@@ -1865,10 +1881,29 @@ fn telegram_learn_decision(
     known_chat_id: &str,
     parsed: &TelegramParsedUpdate,
 ) -> (Option<String>, Option<(String, String)>) {
+    let known = known_chat_id.trim();
+    // Saluran Grup Telegram (Muse Talk): grup terdeteksi dari update
+    // grup apa pun, termasuk pesan bot anggota dan my_chat_member,
+    // tanpa menunggu pesan pancingan manusia. Chat pribadi tidak
+    // pernah dipelajari sebagai grup. Klaim pemilik tetap hanya dari
+    // pesan manusia.
+    if known.is_empty()
+        && cfg.muse_talk_enabled
+        && (parsed.chat_type == "group" || parsed.chat_type == "supergroup")
+        && !parsed.chat_id.is_empty()
+    {
+        let claim = parsed.message.as_ref().and_then(|inbound| {
+            if cfg.allowed_senders.is_empty() || is_sender_allowed(cfg, &inbound.sender_id) {
+                Some((parsed.chat_id.clone(), inbound.sender_id.clone()))
+            } else {
+                None
+            }
+        });
+        return (Some(parsed.chat_id.clone()), claim);
+    }
     let Some(inbound) = parsed.message.as_ref() else {
         return (None, None);
     };
-    let known = known_chat_id.trim();
     if known.is_empty() {
         if !parsed.chat_id.is_empty()
             && (cfg.allowed_senders.is_empty() || is_sender_allowed(cfg, &inbound.sender_id))
@@ -3854,7 +3889,7 @@ async fn run_telegram_worker(
             json!({
               "offset": last_update_id + 1,
               "timeout": 25,
-              "allowed_updates": ["message", "managed_bot"],
+              "allowed_updates": ["message", "edited_message", "my_chat_member", "chat_member", "managed_bot"],
             }),
         );
         let result = tokio::select! {
@@ -4086,6 +4121,41 @@ mod tests {
             muse_talk_coordinator_bot_id: None,
             muse_talk_coordinator_account: None,
         }
+    }
+
+    #[test]
+    #[test]
+    fn learn_group_from_bot_message_and_my_chat_member_not_private() {
+        let mut cfg = sample_cfg(ImChannelKind::Telegram);
+        cfg.muse_talk_enabled = true;
+        cfg.allowed_senders.clear();
+        // Pesan bot anggota di grup: message None, grup tetap terdeteksi.
+        let bot_msg = TelegramParsedUpdate {
+            update_id: 1,
+            chat_id: "-1005907753082".to_string(),
+            chat_type: "supergroup".to_string(),
+            message: None,
+        };
+        let (learn, claim) = telegram_learn_decision(&cfg, "", &bot_msg);
+        assert_eq!(learn.as_deref(), Some("-1005907753082"));
+        assert!(claim.is_none());
+        // Chat pribadi tidak dipelajari sebagai grup.
+        let dm = TelegramParsedUpdate {
+            update_id: 2,
+            chat_id: "12345".to_string(),
+            chat_type: "private".to_string(),
+            message: None,
+        };
+        assert_eq!(telegram_learn_decision(&cfg, "", &dm), (None, None));
+        // Parse my_chat_member membawa chat grupnya.
+        let payload = json!({"ok": true, "result": [{
+            "update_id": 3,
+            "my_chat_member": {"chat": {"id": -1005907753082i64, "type": "supergroup", "title": "ArsipNuswantoro"}}
+        }]});
+        let parsed = parse_telegram_updates(&payload, &cfg, "KoordBot");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].chat_id, "-1005907753082");
+        assert_eq!(parsed[0].chat_type, "supergroup");
     }
 
     #[test]

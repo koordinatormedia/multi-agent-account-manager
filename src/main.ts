@@ -31868,6 +31868,8 @@ function normalizeImChannel(ch: ImChannelConfig): ImChannelConfig {
       accountKey: mm.accountKey
         ? { providerId: mm.accountKey.providerId, uuid: mm.accountKey.uuid }
         : null,
+      needsManualToken: Boolean(mm.needsManualToken),
+      inGroup: mm.inGroup !== false,
     })),
     museTalkTopicId: typeof ch.museTalkTopicId === "number" ? ch.museTalkTopicId : null,
     museTalkMailboxMessageId:
@@ -32092,24 +32094,19 @@ function renderTelegramGroupsSettingsCard(
             <strong>${escapeHtml(appGroup?.name || ch.name)}</strong>
             <span class="shortcut-status-pill ${ch.enabled ? "ok" : ""}">${ch.enabled ? "Aktif" : "Nonaktif"}</span>
           </div>
-          <div class="modal-hint">${members.filter((mm) => mm.inGroup !== false).length} anggota${appGroup ? ` · grup aplikasi siap (${appGroup.members.length} akun langsung)` : " · tekan Sinkronkan ulang, grup aplikasi dibuat otomatis"}</div>
+          <div class="modal-hint">Koordinator + ${members.filter((mm) => mm.inGroup !== false).length} anggota bot${appGroup ? ` · grup aplikasi siap (${appGroup.members.length} akun langsung, sisanya terjadwal)` : " · tekan Sinkronkan ulang, grup aplikasi dibuat otomatis"}</div>
           <div class="bridge-actions-row">
             ${appGroup ? `<button class="btn mini-test-btn primary" data-tg-group-open="${escapeHtml(appGroup.id)}" type="button">Buka grup</button>` : ""}
             <button class="btn mini-test-btn primary" data-tg-group-sync="${escapeHtml(ch.id)}" type="button" ${busy ? "disabled" : ""}>${m.tgGroupBusyId === ch.id ? "Menyinkronkan…" : "Sinkronkan ulang"}</button>
             <button class="btn mini-test-btn danger" data-tg-group-delete="${escapeHtml(ch.id)}" data-tg-group-name="${escapeHtml(appGroup?.name || ch.name)}" type="button" ${busy ? "disabled" : ""}>Hapus</button>
           </div>
-          <div class="modal-hint">Koordinator ${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()))}</div>
-          ${members.map((mm, idx) => ({ mm, idx })).filter(({ mm }) => mm.inGroup !== false).map(({ mm, idx }) => `<div class="modal-hint">${escapeHtml(mm.name.trim() || `Anggota ${idx + 1}`)} ${presencePill(mm.accountKey, Boolean((mm.botToken ?? "").trim()))}</div>`).join("")}
-          <details>
-            <summary class="modal-hint">Lanjutan</summary>
-            <div class="modal-hint">${ch.museTalkCoordinatorUsername ? `Bot koordinator @${escapeHtml(ch.museTalkCoordinatorUsername.replace(/^@/, ""))} · ` : ""}${ch.telegramChatId ? `Chat ID ${escapeHtml(ch.telegramChatId)}` : "Chat ID belum terdeteksi: kirim satu pesan di grup Telegram itu, lalu Sinkronkan ulang."}</div>
-            <div>
-              ${accountSelect(`data-tg-group-coordinator-account="${escapeHtml(ch.id)}"`, ch.museTalkCoordinatorAccount, "Akun koordinator di aplikasi")}
-              <div class="modal-hint">${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()))}</div>
-            </div>
-            <div class="setting-field-head"><strong>Anggota (${members.filter((mm) => mm.inGroup !== false).length})</strong></div>
-            ${memberRows}
-          </details>
+          <div class="modal-hint">${ch.museTalkCoordinatorUsername ? `Bot koordinator @${escapeHtml(ch.museTalkCoordinatorUsername.replace(/^@/, ""))} · ` : ""}${ch.telegramChatId ? `Chat ID ${escapeHtml(ch.telegramChatId)}` : "Chat ID belum terdeteksi: pastikan bot koordinator admin di grup itu, lalu Sinkronkan ulang."}</div>
+          <div>
+            ${accountSelect(`data-tg-group-coordinator-account="${escapeHtml(ch.id)}"`, ch.museTalkCoordinatorAccount, "Koordinator — akun pasangan di aplikasi")}
+            <div class="modal-hint">${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()))}</div>
+          </div>
+          <div class="setting-field-head"><strong>Anggota grup (${members.filter((mm) => mm.inGroup !== false).length})</strong></div>
+          ${memberRows}
         </div>`;
       }).join("")
     : `<div class="modal-hint">Belum ada grup Telegram. Tekan + di atas, masukkan token bot koordinator dan grupnya sekali, lalu Sinkronkan — anggota otomatis masuk dan grup aplikasi otomatis dibuat.</div>`;
@@ -32121,12 +32118,11 @@ function renderTelegramGroupsSettingsCard(
           <label class="bridge-sub-label" for="modal-tg-group-token-input">Token bot koordinator</label>
           <input id="modal-tg-group-token-input" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Token bot koordinator dari @BotFather" value="${escapeHtml(m.tgGroupTokenDraft ?? "")}" ${busy ? "disabled" : ""} />
         </div>
-        <div class="modal-hint">Bot koordinator harus admin di grup Telegram itu. Tekan Sinkronkan, sisanya otomatis: grup terdeteksi, anggota masuk, grup aplikasi dibuat, akun pasangan dicocokkan dari nama.</div>
-        <details>
-          <summary class="modal-hint">Lanjutan</summary>
+        <div class="modal-hint">Bot koordinator harus admin di grup Telegram itu. Tekan Sinkronkan, sisanya otomatis: grup terdeteksi, semua bot anggota masuk, grup aplikasi dibuat, akun pasangan dicocokkan (termasuk Akun1 ke Anggota 1).</div>
+        <div>
           <label class="bridge-sub-label" for="modal-tg-group-chat-id-input">Chat ID grup (boleh kosong, terdeteksi otomatis)</label>
-          <input id="modal-tg-group-chat-id-input" class="modal-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Kosongkan: kirim satu pesan di grup, terdeteksi otomatis" value="${escapeHtml(m.tgGroupChatIdDraft ?? "")}" ${busy ? "disabled" : ""} />
-        </details>
+          <input id="modal-tg-group-chat-id-input" class="modal-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Kosongkan saja; isi hanya bila grup belum terdeteksi" value="${escapeHtml(m.tgGroupChatIdDraft ?? "")}" ${busy ? "disabled" : ""} />
+        </div>
         <div class="bridge-actions-row">
           <button id="modal-tg-group-add-sync-btn" class="btn mini-test-btn primary" type="button" ${busy ? "disabled" : ""}>Sinkronkan</button>
           <button id="modal-tg-group-add-cancel-btn" class="btn mini-test-btn" type="button" ${busy ? "disabled" : ""}>Batal</button>
