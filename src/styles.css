@@ -16429,3 +16429,11 @@ body.wx-split-dragging {
 .tg-home { padding: 16px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
 .tg-home-head h2 { margin: 0; font-size: 20px; }
 .tg-home-head p { margin: 4px 0 0; opacity: .75; }
+
+/* Layar fungsi sendiri (Grup Telegram, Penyimpanan media): bukan
+   tumpukan Pengaturan. */
+.tg-home { padding: 16px; display: grid; gap: 14px; max-width: 860px; margin: 0 auto; width: 100%; box-sizing: border-box; }
+.tg-home-head { display: grid; gap: 6px; justify-items: start; }
+.tg-home-head h2 { margin: 0; font-size: 22px; }
+.tg-home-head p { margin: 0; opacity: .75; }
+.tg-setup-details > summary { cursor: pointer; padding: 10px 4px; font-weight: 600; }

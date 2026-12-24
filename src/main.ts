@@ -3317,9 +3317,9 @@ let optimisticSwitching: AccountKey | null = null;
 let busy = false;
 let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
-type MobileTab = "messages" | "telegram" | "contacts" | "monitor" | "me";
+type MobileTab = "messages" | "telegram" | "storage" | "contacts" | "monitor" | "me";
 /** Keadaan UI menu Grup Telegram di layar awal; datanya satu tempat
- *  (saluran Telegram di snapshot), sama dengan kartu di Pengaturan. */
+ *  (saluran Telegram di snapshot), bukan di Pengaturan. */
 type TgGroupUiState = {
   imSaving?: boolean;
   museTalkBusy?: boolean;
@@ -3334,6 +3334,8 @@ type TgGroupUiState = {
   imWechatQr?: ImWechatQrStartResult | null;
   imWechatQrStatus?: string | null;
   imWechatQrPolling?: boolean;
+  museTalkMembersDraft?: MuseTalkMember[] | null;
+  museTalkCoordinatorAccountDraft?: AccountKey | null | undefined;
   error?: string;
 };
 const tgHomeState: TgGroupUiState = {};
@@ -5549,10 +5551,11 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         ${renderAppLogoSvg("glass-topbar-brand-img")}
         <span class="glass-topbar-title">Remuse-pro</span>
         <div class="lg-topbar-nav-chips">
-          <button class="lg-topbar-chip ${desktopTab === "telegram" ? "active" : ""}" data-desktop-tab="telegram" type="button">Grup Telegram</button>
           <button class="lg-topbar-chip ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" type="button">${tHtml("通讯录")}</button>
           <button class="lg-topbar-chip ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" type="button">${tHtml("代理池")}</button>
           <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
+          <button class="lg-topbar-chip ${desktopTab === "telegram" ? "active" : ""}" data-desktop-tab="telegram" type="button">Grup Telegram</button>
+          <button class="lg-topbar-chip ${desktopTab === "storage" ? "active" : ""}" data-desktop-tab="storage" type="button">Penyimpanan</button>
           ${extTabsHtml}
           ${splitModeControlHtml}
         </div>
@@ -5598,6 +5601,10 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
       <button class="wx-plus-item" data-desktop-quick-action="create-group" type="button">
         <span class="wx-plus-icon">${ICON_GROUP}</span>
         <span>${tHtml("发起多 AI 群聊")}</span>
+      </button>
+      <button class="wx-plus-item" data-desktop-quick-action="telegram-group" type="button">
+        <span class="wx-plus-icon">${ICON_GROUP}</span>
+        <span>Grup Telegram</span>
       </button>
       <div class="wx-plus-divider"></div>
       ${enabledProviders
@@ -6439,6 +6446,8 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
     bodyHtml = extTab.renderList(extCtx);
   } else if (desktopTab === "telegram") {
     bodyHtml = renderTelegramGroupsHome(state);
+  } else if (desktopTab === "storage") {
+    bodyHtml = renderStorageMediaHome();
   } else if (desktopTab === "chats") {
     bodyHtml = renderDesktopChatsTab(state, desktopSearchQuery);
   } else if (desktopTab === "contacts") {
@@ -10315,19 +10324,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const mhLightweightCount = mhAccounts.filter((a) => Boolean(a.lightweightChat)).length;
     const mhWebCount = mhAccounts.length - mhLightweightCount;
     const isMobile = isMobilePlatform(state.platform);
-    const supportsProxy = supportsAccountProxy(state.platform);
     // Remuse-pro: Pengaturan satu halaman kartu lipat ala Remuse.
     // modal.tab lama hanya dipakai untuk membuka kartu yang relevan.
     const initialCardByTab: Record<SettingsTab, string> = {
       general: "tampilan",
       appearance: "tampilan",
-      automation: "kuota",
+      automation: "lanjutan",
       notifications: "notifikasi",
       integrations: "lanjutan",
-      network: "akun-proxy",
+      network: "lanjutan",
     };
     if (settingsCardsInitFor !== modal) {
       settingsCardsInitFor = modal;
+      settingsOpenCards.clear();
       settingsOpenCards.add(initialCardByTab[modal.tab] ?? "tampilan");
     }
 
@@ -10717,7 +10726,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           "<code>browser-extension</code>"
         )}</div>
       </div>
-      ${renderImChannelsSettingsCard(modal, state)}
       ${(() => {
         const extCtx = buildDesktopExtensionContext(state);
         return getDesktopExtensions()
@@ -10727,17 +10735,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `
       : "";
 
-    const networkProxyHtml = `
-      ${supportsProxy ? `
-      <div class="setting-field">
-        <div class="setting-field-head">
-          <span class="modal-desc">${tHtml("多账号独立代理池（路由器模式）")}</span>
-          <button id="settings-open-proxy-pool-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("管理代理池 ({0})", (state.proxyPools ?? []).length)}</button>
-        </div>
-        <div class="modal-hint">${tHtml("也可在账号列表顶部工具栏直接点击「代理池」，支持 HTTP / SOCKS5（含账密）与故障自动切换。")}</div>
-      </div>
-      ` : ""}
-    `;
     const networkDebugHtml = `
       ${!isMobile ? `
       <div class="setting-field">
@@ -10958,13 +10955,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("本页外观与毛玻璃选项即时生效并自动保存在本地；其余分页设置请点击右下角「保存」。")}</div>
     `;
 
-    const monitorAccounts = state.accounts.filter((a) => MONITOR_PROVIDER_IDS.has(a.providerId));
-    const monitorKnown = monitorAccounts
-      .map((a) => monitorRemainingPercent(a))
-      .filter((v): v is number => v !== null);
-    const monitorAvg = monitorKnown.length
-      ? Math.round(monitorKnown.reduce((sum, v) => sum + v, 0) / monitorKnown.length)
-      : null;
 
     const privacyHtml = `
       <label class="setting-row" for="rp-privacy-mask-checkbox">
@@ -11001,32 +10991,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ${automationAiNoteHtml}
     `;
 
-    const akunProxyHtml = `
-      <div class="modal-hint rp-card-note">Proxy diatur satu pintu di dialog akun: buka Kontak, ketuk ikon edit pada akun, lalu pilih kolam proxy atau isi proxy mandiri di sana. Tidak ada proxy global terpisah, supaya tiap akun jelas jalurnya.</div>
-      ${networkProxyHtml}
-      ${automationIsolateHtml}
-    `;
 
-    const kuotaHtml = `
-      <div class="setting-field">
-        <div class="setting-field-head">
-          <span class="modal-desc">Monitor kuota Muse · Gemini · ChatGPT</span>
-          <button id="settings-open-monitor-btn" class="btn mini-test-btn primary" type="button">Buka Monitor</button>
-        </div>
-        <div class="modal-hint">${monitorAccounts.length} akun terpantau${monitorAvg !== null ? ` · rata-rata sisa ${monitorAvg}%` : ""}. Monitor mengurutkan akun dari sisa terbanyak, lengkap dengan reset dan token ekstra.</div>
-      </div>
-      ${automationIntervalHtml}
-      ${isMobile ? `<div class="modal-hint">Interval pemeriksaan kuota latar mengikuti pengaturan desktop; di ponsel kuota disegarkan saat akun dibuka.</div>` : ""}
-    `;
 
     const sinkronHtml = `
-      <div class="setting-field">
-        <div class="setting-field-head">
-          <span class="modal-desc">Sinkron &amp; backup akun</span>
-          <button id="settings-open-sync-btn" class="btn mini-test-btn primary" type="button">Buka Sinkron</button>
-        </div>
-        <div class="modal-hint">Backup terenkripsi (.maam) berisi akun + sesi login, grup, dan konfigurasi aplikasi, dilindungi kata sandi yang kamu buat — tanpa kata sandi itu backup tidak bisa dibuka. Ekspor/impor, WebDAV, dan sinkron antarperangkat diatur di halaman Sinkron.</div>
-      </div>
       <div class="setting-field">
         <div class="setting-field-head">
           <span class="modal-desc">Ekspor / impor pengaturan (JSON)</span>
@@ -11042,44 +11009,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
 
-    const penyimpananHtml = `
-      <div class="setting-field">
-        <div class="setting-field-head"><span class="modal-desc">Cache &amp; data lama</span>
-        <button id="rp-storage-refresh-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>Hitung ukuran</button></div>
-        <div class="modal-hint">${storageReport ? `Cache media ${formatStorageBytes(storageReport.mediaCacheBytes)} (${storageReport.mediaCacheCount} file, ${formatStorageBytes(storageReport.unreferencedBytes)} tidak terpakai) · log ${formatStorageBytes(storageReport.logBytes)} · pesan grup ${storageReport.groupMessageCount} (${storageReport.oldGroupMessageCount} lebih dari 90 hari).` : "Ketuk Hitung ukuran untuk melihat pemakaian penyimpanan. Akun, sesi login, dan profil tidak pernah dihapus dari sini."}</div>
-        <label class="setting-row"><span class="setting-label">Cache media tidak terpakai<small class="rp-setting-sub">Aman: file yang tidak lagi dirujuk pesan mana pun.</small></span><input id="rp-clean-unref" class="setting-checkbox" type="checkbox" checked /></label>
-        <label class="setting-row"><span class="setting-label">Log diagnostik</span><input id="rp-clean-logs" class="setting-checkbox" type="checkbox" checked /></label>
-        <label class="setting-row"><span class="setting-label">Semua cache media<small class="rp-setting-sub">Peringatan: gambar/video lama di grup tidak bisa ditampilkan lagi.</small></span><input id="rp-clean-all-media" class="setting-checkbox" type="checkbox" /></label>
-        <label class="setting-row"><span class="setting-label">Pesan grup lebih dari 90 hari<small class="rp-setting-sub">Peringatan: riwayat lama terhapus permanen. Backup dulu bila perlu.</small></span><input id="rp-clean-old-msgs" class="setting-checkbox" type="checkbox" /></label>
-        <div class="preset-chips"><button id="rp-storage-clean-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>${storageBusy?"Membersihkan…":"Bersihkan yang dipilih"}</button></div>
-        ${storageMessage?`<div class="modal-hint" role="status">${escapeHtml(storageMessage)}</div>`:""}
-      </div>
-      <div class="setting-field">
-        <div class="setting-field-head"><span class="modal-desc">Penyimpanan media</span></div>
-        <div class="preset-chips" role="radiogroup" aria-label="Penyimpanan media">
-          <button id="rp-media-local-btn" class="btn mini-test-btn${!driveStatus || driveStatus.mode !== "drive" ? " primary" : ""}" type="button" ${driveBusy?"disabled":""}>Lokal (bawaan)</button>
-          <button id="rp-media-drive-btn" class="btn mini-test-btn${driveStatus?.mode === "drive" ? " primary" : ""}" type="button" ${driveBusy?"disabled":""}>Google Drive</button>
-        </div>
-        <div class="modal-hint">${driveStatus?.connected ? `Terhubung ke Google Drive${driveStatus.email ? ` (${escapeHtml(driveStatus.email)})` : ""} · folder khusus Remuse-pro · ${driveStatus.uploadedCount} media sudah di Drive.${driveStatus.mode === "drive" ? " Mode Google Drive aktif: media grup baru terunggah otomatis di latar belakang, tanpa perlu menekan tombol. Berkas lokal tetap disimpan untuk tampilan dan penerusan ke anggota; hapus lokal hanya lewat tombol Unggah dengan centang di bawah." : " Pilih Google Drive di atas supaya media grup terunggah otomatis di latar belakang."} Akun Drive ini melekat ke akun Google yang kamu hubungkan sendiri, bukan ke akun Muse/Gemini/ChatGPT.` : "Belum terhubung. Lokal tetap bawaan: media gambar/video antar akun tersimpan di perangkat. Pilih Google Drive supaya media grup terunggah otomatis ke Drive-mu; membuka media lama butuh internet."}</div>
-        ${driveStatus?.connected ? `
-        <div class="preset-chips">
-          <button id="rp-drive-upload-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Memproses…":"Unggah media ke Drive"}</button>
-          <button id="rp-drive-download-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Unduh media dari Drive</button>
-          <button id="rp-drive-disconnect-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Putus / ganti akun</button>
-        </div>
-        <label class="setting-row"><span class="setting-label">Hapus media lokal sesudah unggah manual<small class="rp-setting-sub">Hanya saat tombol Unggah media ke Drive ditekan dan mode Google Drive; unggah otomatis tidak menghapus berkas lokal. Media yang dihapus bisa diunduh kembali dengan tombol Unduh.</small></span><input id="rp-drive-delete-local" class="setting-checkbox" type="checkbox" checked /></label>
-        <div class="proxy-input-row">
-          <input id="rp-drive-backup-pass" class="modal-input" type="password" autocomplete="off" placeholder="Kata sandi backup .maam" value="${escapeHtml(driveBackupPassDraft)}" ${driveBusy?"disabled":""} />
-          <button id="rp-drive-backup-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Backup ke Drive</button>
-        </div>` : `
-        <div class="modal-hint">Cara menghubungkan: buat OAuth Client ID sendiri (tipe Desktop app) di Google Cloud Console, aktifkan Google Drive API, lalu tempel di bawah. Aplikasi ini tidak membawa Client ID bawaan. Login membuka browser sistem; di HP aplikasi dijaga tetap hidup selama login, jangan tutup paksa aplikasi.</div>
-        <input id="rp-drive-client-id" class="modal-input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="OAuth Client ID Google" value="${escapeHtml(driveClientIdDraft)}" ${driveBusy?"disabled":""} />
-        <input id="rp-drive-client-secret" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${driveStatus?.hasClientSecret ? "OAuth Client Secret tersimpan (isi untuk mengganti)" : "OAuth Client Secret"}" value="${escapeHtml(driveClientSecretDraft)}" ${driveBusy?"disabled":""} />
-        <div class="preset-chips"><button id="rp-drive-import-json-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Impor file client_secret.json</button><input id="rp-drive-import-json-file" type="file" accept="application/json,.json" hidden /></div>
-        <div class="modal-hint">Cara paling aman: unduh JSON client dari Google Cloud Console (Clients > Remuse-pro > Download JSON), lalu impor di sini. Client ID dan Secret terisi otomatis persis dari Google, tanpa tempel manual, lalu langsung disimpan di aplikasi supaya tidak hilang saat restart.</div>
-        <div class="preset-chips"><button id="rp-drive-connect-btn" class="btn mini-test-btn primary" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Menunggu login Google…":"Hubungkan Google Drive"}</button></div>`}
-        ${(driveMessage || driveStatus?.configError || driveStatus?.lastConnectError || driveStatus?.autoUploadError)?`<div class="modal-hint" role="status">${escapeHtml(driveMessage || driveStatus?.configError || driveStatus?.lastConnectError || (driveStatus?.autoUploadError ? `Unggah otomatis terakhir gagal: ${driveStatus.autoUploadError} Akan dicoba lagi saat media grup berikutnya masuk atau aplikasi dibuka lagi.` : ""))}</div>`:""}
-      </div>`;
     const pembaruanHtml = `
       <div class="setting-field">
         <div class="setting-field-head">
@@ -11091,26 +11020,27 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
     const lanjutanHtml = `
+      ${automationIntervalHtml}
+      ${automationIsolateHtml}
+      ${sinkronHtml}
       ${automationProtocolHtml}
       ${automationKeepAliveHtml}
       ${generalTranslationHtml}
       ${generalDesktopHtml}
       ${integrationsTabHtml}
-      ${isMobile ? renderImChannelsSettingsCard(modal, state) : ""}
       ${networkDebugHtml}
     `;
 
+    // Pengaturan aplikasi hanya preferensi/sistem. Fungsi (Grup
+    // Telegram, Penyimpanan media/Drive, Monitor, Sinkron, Kolam
+    // proksi) punya baris/layar sendiri di halaman Saya, tidak
+    // ditumpuk di sini.
     const settingsCards: Array<{ id: string; title: string; sub: string; body: string }> = [
-      { id: "tampilan", title: "Tampilan & Tema", sub: "Tema biru, wallpaper, kisi akun, bahasa, Liquid Glass", body: `${appearanceTabHtml}${generalAppearanceHtml}` },
+      { id: "tampilan", title: "Tampilan & Bahasa", sub: "Tema, wallpaper, kisi akun, bahasa, Liquid Glass", body: `${appearanceTabHtml}${generalAppearanceHtml}` },
       { id: "privasi", title: "Privasi & Keamanan", sub: "Samarkan nama & foto, PIN, izin otomatis", body: privacyHtml },
-      { id: "akun-proxy", title: "Akun & Proxy", sub: "Proxy satu pintu di dialog akun, kolam proxy", body: akunProxyHtml },
-      { id: "kuota", title: "Kuota & Monitor", sub: "Sisa kuota, reset, token ekstra", body: kuotaHtml },
-      { id: "sinkron", title: "Sinkron & Backup", sub: "Backup .maam, WebDAV, ekspor pengaturan", body: sinkronHtml },
-      { id: "penyimpanan", title: "Penyimpanan", sub: "Cache media, log, data lama", body: penyimpananHtml },
       { id: "notifikasi", title: "Notifikasi", sub: "Pemberitahuan & bunyi balasan", body: notificationsTabHtml },
+      { id: "lanjutan", title: "Sistem & Lanjutan", sub: "Interval, protokol, ekspor pengaturan, debug", body: lanjutanHtml },
       { id: "pembaruan", title: "Pembaruan & Tentang", sub: "Versi dan pembaruan Remuse-pro", body: pembaruanHtml },
-      { id: "grup-telegram", title: "Grup Telegram", sub: "Tambah grup dengan +, sinkron anggota otomatis", body: renderTelegramGroupsSettingsCard(modal, state) },
-      { id: "lanjutan", title: "Lanjutan", sub: "Protokol, statistik, integrasi, debug", body: lanjutanHtml },
     ];
 
     const settingsCardsHtml = settingsCards
@@ -14021,6 +13951,7 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
     <div id="mobile-quick-backdrop" class="mobile-quick-backdrop"></div>
     <div class="mobile-quick-menu" role="menu">
       <button class="mobile-quick-item" data-quick-action="create-group" type="button">${ICON_GROUP}<span>${tHtml("发起群聊")}</span></button>
+      <button class="mobile-quick-item" data-quick-action="telegram-group" type="button">${ICON_GROUP}<span>Grup Telegram</span></button>
       ${enabledProviders
         .map((p) => {
           const unsupported = isUnsupportedProvider(p);
@@ -15378,6 +15309,23 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("发起多账号群聊")}</span>
               <span class="me-cell-sub">${tHtml("接力协同 (A2A)")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="open-telegram-groups-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_GROUP}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">Grup Telegram</span>
+              <span class="me-cell-sub">Satu input, grup dan anggota otomatis masuk</span>
+            </span>
+            <span class="me-cell-val">${(state.settings.imChannels ?? []).filter((c) => c.kind === "telegram").length}</span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="open-storage-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_SYNC}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">Penyimpanan media</span>
+              <span class="me-cell-sub">${driveStatus?.mode === "drive" ? "Google Drive" : "Lokal"} · cache dan data lama</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -18935,6 +18883,8 @@ function render(): void {
           ? renderMobileMessagesTab(snapshot)
           : mobileTab === "telegram"
             ? renderTelegramGroupsHome(snapshot)
+          : mobileTab === "storage"
+            ? renderStorageMediaHome()
           : mobileTab === "me"
             ? renderMobileMeTab(snapshot)
             : mobileTab === "monitor"
@@ -18955,10 +18905,6 @@ function render(): void {
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
               <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("消息")}</span>
-            </button>
-            <button class="mobile-nav-item ${mobileTab === "telegram" ? "active" : ""}" data-mobile-tab="telegram" type="button">
-              <span class="mobile-nav-icon">${ICON_GROUP}</span>
-              <span class="mobile-nav-label">Telegram</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "contacts" ? "active" : ""}" data-mobile-tab="contacts" type="button">
               <span class="mobile-nav-icon">${ICON_CONTACTS}</span>
@@ -19976,6 +19922,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       mobileQuickMenuOpen = false;
       if (action === "create-group") {
         await openCreateGroupModal(state);
+      } else if (action === "telegram-group") {
+        mobileTab = "telegram";
+        tgHomeState.tgGroupAdding = true;
+        render();
       } else if (action === "external") {
         await openExternalAgentsModal();
       } else if (action === "sync") {
@@ -20482,6 +20432,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       desktopQuickMenuOpen = false;
       if (action === "create-group") {
         await openCreateGroupModal(state);
+      } else if (action === "telegram-group") {
+        desktopTab = "telegram";
+        tgHomeState.tgGroupAdding = true;
+        render();
       } else if (action === "new-note") {
         await setModal({
           kind: "note-editor",
@@ -22749,14 +22703,27 @@ ${curDraft}` : raw;
         })
         .catch(() => {});
     }
-    // Status saluran IM disegarkan berkala di HP maupun desktop; kartu
-    // saluran IM tampil di Pengaturan → Lanjutan pada kedua platform.
-    void refreshImChannelStatuses(openingModal);
-    startImStatusPolling(openingModal);
+    // Status saluran disegarkan berkala untuk layar Grup Telegram.
+    startImStatusPolling();
   };
 
   document.querySelector("#settings-btn")?.addEventListener("click", () => {
     void openSettingsModal();
+  });
+  document.querySelector("#open-telegram-groups-btn")?.addEventListener("click", () => {
+    mobileTab = "telegram";
+    render();
+  });
+  document.querySelector("#open-storage-btn")?.addEventListener("click", () => {
+    mobileTab = "storage";
+    render();
+  });
+  document.querySelectorAll<HTMLElement>("[data-back-to-me]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      mobileTab = "me";
+      desktopTab = "chats";
+      render();
+    });
   });
   document.querySelectorAll<HTMLElement>("[data-open-im-settings]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -22771,6 +22738,7 @@ ${curDraft}` : raw;
       if (settingsOpenCards.has(cardId)) {
         settingsOpenCards.delete(cardId);
       } else {
+        settingsOpenCards.clear();
         settingsOpenCards.add(cardId);
         if (cardId === "notifikasi" && modal.kind === "settings") {
           const currentModal = modal;
@@ -22787,6 +22755,7 @@ ${curDraft}` : raw;
     btn.addEventListener("click", () => {
       const cardId = btn.dataset.settingsCardLink;
       if (!cardId) return;
+      settingsOpenCards.clear();
       settingsOpenCards.add(cardId);
       if (cardId === "notifikasi" && modal.kind === "settings") {
         const currentModal = modal;
@@ -22949,7 +22918,7 @@ ${curDraft}` : raw;
   // Segarkan status Drive setiap Pengaturan dibuka (objek modal baru),
   // bukan hanya saat status pertama kali kosong. Penanda per modal
   // mencegah render ulang memicu refresh berputar.
-  if (modal.kind === "settings" && driveStatusRefreshedFor !== modal) {
+  if ((modal.kind === "settings" || mobileTab === "storage" || desktopTab === "storage") && driveStatusRefreshedFor !== modal) {
     const settingsModal = modal;
     driveStatusRefreshedFor = settingsModal;
     void refreshDriveStatus().then(() => {
@@ -31804,7 +31773,7 @@ function stopImStatusPolling(): void {
 // perubahan whitelist dari backend langsung terlihat tanpa membuka ulang
 // Pengaturan; field snapshot lain tidak disentuh agar draf formulir aman.
 async function refreshImChannelStatuses(
-  targetModal: Extract<ModalMode, { kind: "settings" }>
+  target: TgGroupUiState
 ): Promise<void> {
   let list: ImChannelRuntimeStatus[];
   try {
@@ -31812,17 +31781,16 @@ async function refreshImChannelStatuses(
   } catch {
     return;
   }
-  if (modal !== targetModal || modal.kind !== "settings") return;
   const statusChanged =
-    JSON.stringify(list) !== JSON.stringify(targetModal.imStatuses ?? []);
+    JSON.stringify(list) !== JSON.stringify(target.imStatuses ?? []);
   if (statusChanged) {
-    targetModal.imStatuses = list;
+    target.imStatuses = list;
   }
   let channelsChanged = false;
-  if (statusChanged && !targetModal.imSaving && snapshot) {
+  if (statusChanged && !target.imSaving && snapshot) {
     try {
       const fresh = await invoke<ManagerSnapshot>("get_manager_state");
-      if (modal === targetModal && modal.kind === "settings" && !targetModal.imSaving && snapshot) {
+      if (!target.imSaving && snapshot) {
         const freshChannels = fresh.settings.imChannels ?? [];
         if (
           JSON.stringify(freshChannels) !==
@@ -31830,9 +31798,7 @@ async function refreshImChannelStatuses(
         ) {
           snapshot.settings.imChannels = freshChannels;
           channelsChanged = true;
-          // Editor saluran yang sama masih membuka kolom Chat ID kosong:
-          // isi dengan hasil deteksi otomatis agar tidak tertimpa kosong.
-          const ed = targetModal.imEditing;
+          const ed = target.imEditing;
           if (ed?.kind === "telegram" && ed.id && !(ed.telegramChatId ?? "").trim()) {
             const found = freshChannels.find((c) => c.id === ed.id);
             if (found?.telegramChatId?.trim()) {
@@ -31845,22 +31811,17 @@ async function refreshImChannelStatuses(
       // Status tetap ditampilkan; konfigurasi menyusul pada perubahan berikutnya.
     }
   }
-  if ((statusChanged || channelsChanged) && modal === targetModal && modal.kind === "settings") {
+  if (statusChanged || channelsChanged) {
     render();
   }
 }
 
-function startImStatusPolling(targetModal: Extract<ModalMode, { kind: "settings" }>): void {
+function startImStatusPolling(): void {
   stopImStatusPolling();
   imStatusPollTimer = window.setInterval(() => {
-    if (modal !== targetModal || modal.kind !== "settings") {
-      stopImStatusPolling();
-      return;
-    }
-    // Kartu saluran IM ada di Pengaturan → Lanjutan (HP & desktop);
-    // modal.tab hanya penanda kartu awal, jadi periksa kartu yang terbuka.
-    if (modal.tab !== "integrations" && !settingsOpenCards.has("lanjutan") && !settingsOpenCards.has("grup-telegram")) return;
-    void refreshImChannelStatuses(targetModal);
+    // Kartu saluran ada di layar Grup Telegram, bukan Pengaturan.
+    if (mobileTab !== "telegram" && desktopTab !== "telegram") return;
+    void refreshImChannelStatuses(tgHomeState);
   }, 2000);
 }
 
@@ -32030,6 +31991,57 @@ function museTalkAccountOptions(state: ManagerSnapshot): { val: string; label: s
  *  sederhana, tiap grup hasil sinkron tampil dengan anggota, status,
  *  akun pasangan, buka grup, dan sinkronkan ulang per grup. Data grup
  *  disimpan satu tempat (saluran Telegram), menu ini pintunya. */
+/** Layar sendiri Penyimpanan media/Drive (baris halaman Saya),
+ *  bukan tumpukan Pengaturan. */
+function renderStorageMediaHome(): string {
+  return `
+    <div class="tg-home">
+      <div class="tg-home-head">
+        <button class="btn mini-test-btn" data-back-to-me="1" type="button">‹ Saya</button>
+        <h2>Penyimpanan media</h2>
+        <p>Pilih Lokal atau Google Drive, hubungkan/putuskan Drive, bersihkan cache.</p>
+      </div>
+      
+      <div class="setting-field">
+        <div class="setting-field-head"><span class="modal-desc">Cache &amp; data lama</span>
+        <button id="rp-storage-refresh-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>Hitung ukuran</button></div>
+        <div class="modal-hint">${storageReport ? `Cache media ${formatStorageBytes(storageReport.mediaCacheBytes)} (${storageReport.mediaCacheCount} file, ${formatStorageBytes(storageReport.unreferencedBytes)} tidak terpakai) · log ${formatStorageBytes(storageReport.logBytes)} · pesan grup ${storageReport.groupMessageCount} (${storageReport.oldGroupMessageCount} lebih dari 90 hari).` : "Ketuk Hitung ukuran untuk melihat pemakaian penyimpanan. Akun, sesi login, dan profil tidak pernah dihapus dari sini."}</div>
+        <label class="setting-row"><span class="setting-label">Cache media tidak terpakai<small class="rp-setting-sub">Aman: file yang tidak lagi dirujuk pesan mana pun.</small></span><input id="rp-clean-unref" class="setting-checkbox" type="checkbox" checked /></label>
+        <label class="setting-row"><span class="setting-label">Log diagnostik</span><input id="rp-clean-logs" class="setting-checkbox" type="checkbox" checked /></label>
+        <label class="setting-row"><span class="setting-label">Semua cache media<small class="rp-setting-sub">Peringatan: gambar/video lama di grup tidak bisa ditampilkan lagi.</small></span><input id="rp-clean-all-media" class="setting-checkbox" type="checkbox" /></label>
+        <label class="setting-row"><span class="setting-label">Pesan grup lebih dari 90 hari<small class="rp-setting-sub">Peringatan: riwayat lama terhapus permanen. Backup dulu bila perlu.</small></span><input id="rp-clean-old-msgs" class="setting-checkbox" type="checkbox" /></label>
+        <div class="preset-chips"><button id="rp-storage-clean-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>${storageBusy?"Membersihkan…":"Bersihkan yang dipilih"}</button></div>
+        ${storageMessage?`<div class="modal-hint" role="status">${escapeHtml(storageMessage)}</div>`:""}
+      </div>
+      <div class="setting-field">
+        <div class="setting-field-head"><span class="modal-desc">Penyimpanan media</span></div>
+        <div class="preset-chips" role="radiogroup" aria-label="Penyimpanan media">
+          <button id="rp-media-local-btn" class="btn mini-test-btn${!driveStatus || driveStatus.mode !== "drive" ? " primary" : ""}" type="button" ${driveBusy?"disabled":""}>Lokal (bawaan)</button>
+          <button id="rp-media-drive-btn" class="btn mini-test-btn${driveStatus?.mode === "drive" ? " primary" : ""}" type="button" ${driveBusy?"disabled":""}>Google Drive</button>
+        </div>
+        <div class="modal-hint">${driveStatus?.connected ? `Terhubung ke Google Drive${driveStatus.email ? ` (${escapeHtml(driveStatus.email)})` : ""} · folder khusus Remuse-pro · ${driveStatus.uploadedCount} media sudah di Drive.${driveStatus.mode === "drive" ? " Mode Google Drive aktif: media grup baru terunggah otomatis di latar belakang, tanpa perlu menekan tombol. Berkas lokal tetap disimpan untuk tampilan dan penerusan ke anggota; hapus lokal hanya lewat tombol Unggah dengan centang di bawah." : " Pilih Google Drive di atas supaya media grup terunggah otomatis di latar belakang."} Akun Drive ini melekat ke akun Google yang kamu hubungkan sendiri, bukan ke akun Muse/Gemini/ChatGPT.` : "Belum terhubung. Lokal tetap bawaan: media gambar/video antar akun tersimpan di perangkat. Pilih Google Drive supaya media grup terunggah otomatis ke Drive-mu; membuka media lama butuh internet."}</div>
+        ${driveStatus?.connected ? `
+        <div class="preset-chips">
+          <button id="rp-drive-upload-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Memproses…":"Unggah media ke Drive"}</button>
+          <button id="rp-drive-download-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Unduh media dari Drive</button>
+          <button id="rp-drive-disconnect-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Putus / ganti akun</button>
+        </div>
+        <label class="setting-row"><span class="setting-label">Hapus media lokal sesudah unggah manual<small class="rp-setting-sub">Hanya saat tombol Unggah media ke Drive ditekan dan mode Google Drive; unggah otomatis tidak menghapus berkas lokal. Media yang dihapus bisa diunduh kembali dengan tombol Unduh.</small></span><input id="rp-drive-delete-local" class="setting-checkbox" type="checkbox" checked /></label>
+        <div class="proxy-input-row">
+          <input id="rp-drive-backup-pass" class="modal-input" type="password" autocomplete="off" placeholder="Kata sandi backup .maam" value="${escapeHtml(driveBackupPassDraft)}" ${driveBusy?"disabled":""} />
+          <button id="rp-drive-backup-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Backup ke Drive</button>
+        </div>` : `
+        <div class="modal-hint">Cara menghubungkan: buat OAuth Client ID sendiri (tipe Desktop app) di Google Cloud Console, aktifkan Google Drive API, lalu tempel di bawah. Aplikasi ini tidak membawa Client ID bawaan. Login membuka browser sistem; di HP aplikasi dijaga tetap hidup selama login, jangan tutup paksa aplikasi.</div>
+        <input id="rp-drive-client-id" class="modal-input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="OAuth Client ID Google" value="${escapeHtml(driveClientIdDraft)}" ${driveBusy?"disabled":""} />
+        <input id="rp-drive-client-secret" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${driveStatus?.hasClientSecret ? "OAuth Client Secret tersimpan (isi untuk mengganti)" : "OAuth Client Secret"}" value="${escapeHtml(driveClientSecretDraft)}" ${driveBusy?"disabled":""} />
+        <div class="preset-chips"><button id="rp-drive-import-json-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Impor file client_secret.json</button><input id="rp-drive-import-json-file" type="file" accept="application/json,.json" hidden /></div>
+        <div class="modal-hint">Cara paling aman: unduh JSON client dari Google Cloud Console (Clients > Remuse-pro > Download JSON), lalu impor di sini. Client ID dan Secret terisi otomatis persis dari Google, tanpa tempel manual, lalu langsung disimpan di aplikasi supaya tidak hilang saat restart.</div>
+        <div class="preset-chips"><button id="rp-drive-connect-btn" class="btn mini-test-btn primary" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Menunggu login Google…":"Hubungkan Google Drive"}</button></div>`}
+        ${(driveMessage || driveStatus?.configError || driveStatus?.lastConnectError || driveStatus?.autoUploadError)?`<div class="modal-hint" role="status">${escapeHtml(driveMessage || driveStatus?.configError || driveStatus?.lastConnectError || (driveStatus?.autoUploadError ? `Unggah otomatis terakhir gagal: ${driveStatus.autoUploadError} Akan dicoba lagi saat media grup berikutnya masuk atau aplikasi dibuka lagi.` : ""))}</div>`:""}
+      </div>
+    </div>`;
+}
+
 function renderTelegramGroupsSettingsCard(
   m: TgGroupUiState,
   state: ManagerSnapshot
@@ -32084,6 +32096,8 @@ function renderTelegramGroupsSettingsCard(
             <button class="btn mini-test-btn primary" data-tg-group-sync="${escapeHtml(ch.id)}" type="button" ${busy ? "disabled" : ""}>${m.tgGroupBusyId === ch.id ? "Menyinkronkan…" : "Sinkronkan ulang"}</button>
             <button class="btn mini-test-btn danger" data-tg-group-delete="${escapeHtml(ch.id)}" data-tg-group-name="${escapeHtml(appGroup?.name || ch.name)}" type="button" ${busy ? "disabled" : ""}>Hapus</button>
           </div>
+          <div class="modal-hint">Koordinator ${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()))}</div>
+          ${members.filter((mm) => mm.inGroup !== false).map((mm, idx) => `<div class="modal-hint">${escapeHtml(mm.name.trim() || `Anggota ${idx + 1}`)} ${presencePill(mm.accountKey, Boolean((mm.botToken ?? "").trim()))}</div>`).join("")}
           <details>
             <summary class="modal-hint">Lanjutan</summary>
             <div class="modal-hint">${ch.museTalkCoordinatorUsername ? `Bot koordinator @${escapeHtml(ch.museTalkCoordinatorUsername.replace(/^@/, ""))} · ` : ""}${ch.telegramChatId ? `Chat ID ${escapeHtml(ch.telegramChatId)}` : "Chat ID belum terdeteksi: kirim satu pesan di grup Telegram itu, lalu Sinkronkan ulang."}</div>
@@ -32135,16 +32149,21 @@ function renderTelegramGroupsHome(state: ManagerSnapshot): string {
   return `
     <div class="tg-home">
       <div class="tg-home-head">
+        <button class="btn mini-test-btn" data-back-to-me="1" type="button">‹ Saya</button>
         <h2>Grup Telegram</h2>
-        <p>Tekan + untuk tambah grup, sisanya otomatis.</p>
+        <p>Tekan + untuk tambah grup, sisanya otomatis. Grup manual yang sudah jalan tidak diubah tatanannya; aplikasi menyesuaikan.</p>
       </div>
       ${tgHomeState.error ? `<div class="modal-hint err-hint">${escapeHtml(tgHomeState.error)}</div>` : ""}
       ${renderTelegramGroupsSettingsCard(tgHomeState, state)}
+      <details class="tg-setup-details">
+        <summary>Setup bot anggota &amp; saluran lain (WeChat/QQ)</summary>
+        ${renderImChannelsSettingsCard(tgHomeState, state)}
+      </details>
     </div>`;
 }
 
 function renderImChannelsSettingsCard(
-  m: Extract<ModalMode, { kind: "settings" }>,
+  m: TgGroupUiState,
   state: ManagerSnapshot
 ): string {
   const channels = state.settings.imChannels ?? [];
@@ -32152,7 +32171,7 @@ function renderImChannelsSettingsCard(
   for (const st of m.imStatuses ?? []) {
     statusMap.set(st.id, st);
   }
-  const saving = Boolean(m.saving) || Boolean(m.imSaving);
+  const saving = Boolean(m.imSaving);
 
   const directOptions: { val: string; label: string }[] = [];
   for (const acc of state.accounts) {
@@ -32484,7 +32503,6 @@ function renderImChannelsSettingsCard(
       <div class="setting-field-head">
         <span class="modal-desc">Saluran pesan luar (Telegram / WeChat iLink / QQ)</span>
         <div class="bridge-actions-row">
-          <button id="modal-im-add-telegram-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>+ Telegram</button>
           <button id="modal-im-add-wx-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 添加微信 iLink")}</button>
           <button id="modal-im-add-qq-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 添加 QQ 机器人")}</button>
         </div>
@@ -32494,8 +32512,6 @@ function renderImChannelsSettingsCard(
       ${(() => {
         const mt = museTalkChannelOf(state);
         const mtBusy = saving || Boolean(m.museTalkBusy);
-        const rulesDraft =
-          m.museTalkRulesDraft ?? (mt?.museTalkRules?.trim() ? mt.museTalkRules : DEFAULT_MUSE_TALK_RULES);
         const membersDraft: MuseTalkMember[] =
           m.museTalkMembersDraft ??
           (mt?.museTalkMembers ?? []).map((mm) => ({ ...mm }));
@@ -32525,14 +32541,14 @@ function renderImChannelsSettingsCard(
           return parts.join(" · ") + ".";
         };
         const statusLine = !mt
-          ? "Belum ada saluran Telegram tersimpan. Ikuti langkah 1–6 di bawah: tempel token bot koordinator pada form saluran Telegram di atas (tombol + Telegram), lalu Simpan dan Hubungkan."
+          ? "Belum ada grup Telegram tersimpan. Tekan + di daftar Grup Telegram di atas, satu kali input token koordinator, grup dan anggota otomatis masuk."
           : !(mt.telegramBotToken ?? "").trim()
             ? "Saluran Telegram sudah ada tetapi token bot koordinator masih kosong. Tempel token bot koordinator dari @BotFather pada form saluran Telegram di atas, lalu Simpan dan Hubungkan."
             : !(mt.telegramChatId ?? "").trim()
               ? "Token bot koordinator tersimpan. Chat ID grup belum terdeteksi: aktifkan saluran Telegram, masukkan bot koordinator ke grup Muse Talk sebagai admin, kirim satu pesan apa saja di grup itu, lalu tekan Simpan dan Hubungkan — Chat ID terdeteksi otomatis."
               : mt.museTalkTopicId
-                ? `Terhubung ke grup Telegram (Chat ID ${mt.telegramChatId})${coordinatorUsername ? `, bot koordinator @${coordinatorUsername}` : ""}. Topik Muse Talk Data dan mailbox v2 terpin sudah dibuat; aturan di bawah tersinkron ke mailbox itu.`
-                : `Chat ID grup terdeteksi (${mt.telegramChatId}). Tekan Simpan dan Hubungkan untuk menyalakan Bot Management Mode koordinator, membuat topik Muse Talk Data, dan mailbox v2 terpin.`;
+                ? `Terhubung ke grup Telegram (Chat ID ${mt.telegramChatId})${coordinatorUsername ? `, bot koordinator @${coordinatorUsername}` : ""}. Aplikasi menyesuaikan grup yang sudah ada, tatanannya tidak diubah.`
+                : `Chat ID grup terdeteksi (${mt.telegramChatId}). Tekan Simpan dan Hubungkan untuk membaca grup dan anggotanya, tanpa mengubah tatanan grup.`;
         const memberCards = membersDraft
           .map((mm, idx) => {
             const username = (mm.botUsername ?? "").trim().replace(/^@/, "");
@@ -32570,9 +32586,9 @@ function renderImChannelsSettingsCard(
         <div class="setting-field-head">
           <strong>MUSE TALK</strong>
         </div>
-        <div class="modal-hint">Muse-nya sendiri yang terjadwal langsung mengecek grup Telegram: santai ±15 menit sekali, ada tugas cek intens tiap 1–2 menit sampai selesai. Tanpa aplikasi dibuka, tanpa server perantara. Bot saluran Telegram di atas adalah <strong>bot koordinator Muse Talk</strong> (mailbox, sinkron aturan, pesan tes, dan manager pembuat bot anggota); tiap Muse anggota punya botnya sendiri. Tidak ada pengaturan ganda.</div>
+        <div class="modal-hint">Muse-nya sendiri yang terjadwal langsung mengecek grup Telegram: santai ±15 menit sekali, ada tugas cek intens tiap 1–2 menit sampai selesai. Tanpa aplikasi dibuka, tanpa server perantara. Bot saluran Telegram di atas adalah <strong>bot koordinator Muse Talk</strong> (pesan tes dan manager pembuat bot anggota; grup manual tidak diubah); tiap Muse anggota punya botnya sendiri. Tidak ada pengaturan ganda.</div>
         <ol class="modal-hint" style="margin:0;padding-left:20px;display:grid;gap:6px">
-          <li>Tambah dan sinkronkan grup di menu <strong>Grup Telegram</strong> (tombol +), bukan di sini. Kartu ini khusus setup bot: aturan, buat bot anggota, instruksi.</li>
+          <li>Tambah dan sinkronkan grup di menu <strong>Grup Telegram</strong> (tombol +), bukan di sini. Bagian ini khusus setup bot anggota dan instruksi. Aturan grup tidak diatur dari aplikasi: aturan terpin di grup manual yang berlaku, aplikasi tidak memasukkan aturan versinya.</li>
           <li>Di menu Grup Telegram, anggota otomatis masuk dari admin grup, token managed bot diambil sendiri, grup aplikasi otomatis dibuat, dan akun pasangan dipilih di sana.</li>
           <li>Bot yang bukan managed bot ditandai jelas di menu Grup Telegram: tokennya dimasukkan sekali manual pada kartunya di bawah.</li>
         </ol>
@@ -32583,12 +32599,7 @@ function renderImChannelsSettingsCard(
           <button id="modal-muse-talk-add-member-btn" class="btn mini-test-btn" type="button" ${mtBusy || membersDraft.length >= 20 ? "disabled" : ""}>Tambah anggota</button>
         </div>
         ${memberCards || `<div class="modal-hint">Belum ada anggota terbaca. Isi token bot koordinator dan grup Telegram di atas sekali, lalu tekan Sinkronkan ulang — semua bot admin grup otomatis masuk.</div>`}
-        <div>
-          <label class="bridge-sub-label" for="modal-muse-talk-rules-input">Aturan ketat anggota (dinamis, bisa diubah kapan saja lalu simpan)</label>
-          <textarea id="modal-muse-talk-rules-input" class="modal-input" rows="6" maxlength="3000" ${mtBusy ? "disabled" : ""}>${escapeHtml(rulesDraft)}</textarea>
-        </div>
         <div class="bridge-actions-row">
-          <button id="modal-muse-talk-save-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan aturan &amp; anggota</button>
           <button id="modal-muse-talk-connect-btn" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan dan Hubungkan</button>
           <button id="modal-muse-talk-verify-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Verifikasi anggota</button>
           <button id="modal-muse-talk-test-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Kirim pesan tes</button>
@@ -32613,7 +32624,7 @@ async function saveImChannelFromSettings(
   try {
     const res = await invoke<ImChannelSaveResponse>("save_im_channel", { channel: cfg });
     snapshot = res.snapshot;
-    if (modal === cur) {
+    {
       cur.imStatuses = res.statuses;
       cur.imMessage = noticeMsg;
       if (closeEditor) {
@@ -32624,61 +32635,51 @@ async function saveImChannelFromSettings(
         cur.imWechatQrPolling = false;
       }
       window.setTimeout(() => {
-        if (modal.kind === "settings" && modal === cur) void refreshImChannelStatuses(modal);
+        void refreshImChannelStatuses(cur);
       }, 500);
     }
   } catch (err) {
-    if (modal === cur) {
-      cur.error = String(err);
-    }
+    cur.error = String(err);
   } finally {
-    if (modal === cur) {
-      cur.imSaving = false;
-      render();
-    }
+    cur.imSaving = false;
+    render();
   }
 }
 
 function bindImChannelEvents(): void {
   const openEditorForKind = (kind: ImChannelKind) => {
-    if (modal.kind !== "settings" || !snapshot) return;
+    if (!snapshot) return;
     imQrPollSeq += 1;
-    modal.imEditing = createDraftImChannel(kind, snapshot);
-    modal.imWechatQr = null;
-    modal.imWechatQrStatus = null;
-    modal.imWechatQrPolling = false;
-    modal.error = undefined;
+    tgHomeState.imEditing = createDraftImChannel(kind, snapshot);
+    tgHomeState.imWechatQr = null;
+    tgHomeState.imWechatQrStatus = null;
+    tgHomeState.imWechatQrPolling = false;
+    tgHomeState.error = undefined;
     render();
   };
-
-  document.querySelector("#modal-im-add-telegram-btn")?.addEventListener("click", () => {
-    openEditorForKind("telegram");
-  });
 
   const museTalkSavedChannel = (): ImChannelConfig | null =>
     snapshot ? museTalkChannelOf(snapshot) : null;
 
   const museTalkMembersDraftOf = (): MuseTalkMember[] => {
-    if (modal.kind !== "settings") return [];
-    if (!modal.museTalkMembersDraft) {
+    if (!tgHomeState.museTalkMembersDraft) {
       const saved = museTalkSavedChannel();
-      modal.museTalkMembersDraft = (saved?.museTalkMembers ?? []).map((mm) => ({
+      tgHomeState.museTalkMembersDraft = (saved?.museTalkMembers ?? []).map((mm) => ({
         ...mm,
       }));
     }
-    return modal.museTalkMembersDraft;
+    return tgHomeState.museTalkMembersDraft;
   };
 
   const museTalkDraftConfig = (): ImChannelConfig | null => {
-    if (modal.kind !== "settings") return null;
     const saved = museTalkSavedChannel();
     if (!saved) return null;
     const cfg = normalizeImChannel(saved);
     cfg.museTalkEnabled = true;
-    if (modal.museTalkCoordinatorAccountDraft !== undefined) {
-      cfg.museTalkCoordinatorAccount = modal.museTalkCoordinatorAccountDraft;
+    if (tgHomeState.museTalkCoordinatorAccountDraft !== undefined) {
+      cfg.museTalkCoordinatorAccount = tgHomeState.museTalkCoordinatorAccountDraft;
     }
-    cfg.museTalkRules = (modal.museTalkRulesDraft ?? cfg.museTalkRules ?? "").trim();
+    // Aturan grup tidak disentuh aplikasi; nilai tersimpan dibiarkan apa adanya.
     const seen = new Set<string>();
     cfg.museTalkMembers = museTalkMembersDraftOf()
       .map((mm) => ({ ...mm, name: mm.name.trim().slice(0, 40) }))
@@ -32695,13 +32696,12 @@ function bindImChannelEvents(): void {
     command:
       | "muse_talk_connect"
       | "muse_talk_test"
-      | "muse_talk_sync_rules"
       | "muse_talk_sync_members"
       | "muse_talk_verify_members",
     saveFirst: boolean
   ) => {
-    const cur = modal;
-    if (cur.kind !== "settings" || cur.museTalkBusy || cur.imSaving) return;
+    const cur = tgHomeState;
+    if (cur.museTalkBusy || cur.imSaving) return;
     cur.museTalkBusy = true;
     cur.error = undefined;
     render();
@@ -32714,32 +32714,24 @@ function bindImChannelEvents(): void {
       }
       const res = await invoke<MuseTalkStatusResult>(command, { channelId: museTalkSavedChannel()?.id ?? null });
       if (res?.snapshot) snapshot = res.snapshot;
-      if (modal === cur) {
+      if (tgHomeState === cur) {
         cur.imMessage = res?.message ?? "Muse Talk selesai.";
-        cur.museTalkRulesDraft = null;
         cur.museTalkMembersDraft = null;
         cur.museTalkCoordinatorAccountDraft = undefined;
       }
     } catch (err) {
-      if (modal === cur) {
+      if (tgHomeState === cur) {
         cur.imMessage = null;
         cur.error = String(err);
       }
     } finally {
-      if (modal === cur) {
+      if (tgHomeState === cur) {
         cur.museTalkBusy = false;
         render();
       }
     }
   };
 
-  document
-    .querySelector<HTMLTextAreaElement>("#modal-muse-talk-rules-input")
-    ?.addEventListener("input", (ev) => {
-      if (modal.kind === "settings") {
-        modal.museTalkRulesDraft = (ev.currentTarget as HTMLTextAreaElement).value;
-      }
-    });
   document
     .querySelectorAll<HTMLInputElement>("[data-muse-talk-member-name]")
     .forEach((input) => {
@@ -32779,8 +32771,8 @@ function bindImChannelEvents(): void {
   document
     .querySelector<HTMLSelectElement>("#modal-muse-talk-coordinator-account")
     ?.addEventListener("change", (ev) => {
-      if (modal.kind === "settings") {
-        modal.museTalkCoordinatorAccountDraft = parseAccountOption(
+      {
+        tgHomeState.museTalkCoordinatorAccountDraft = parseAccountOption(
           (ev.currentTarget as HTMLSelectElement).value
         );
         render();
@@ -32789,7 +32781,7 @@ function bindImChannelEvents(): void {
   document
     .querySelector("#modal-muse-talk-add-member-btn")
     ?.addEventListener("click", () => {
-      if (modal.kind !== "settings" || modal.museTalkBusy) return;
+      if (tgHomeState.museTalkBusy) return;
       const draft = museTalkMembersDraftOf();
       if (draft.length >= 20) return;
       draft.push({ name: "" });
@@ -32799,7 +32791,7 @@ function bindImChannelEvents(): void {
     .querySelectorAll<HTMLElement>("[data-muse-talk-remove-member]")
     .forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (modal.kind !== "settings" || modal.museTalkBusy) return;
+        if (tgHomeState.museTalkBusy) return;
         const idx = Number(btn.dataset.museTalkRemoveMember ?? "-1");
         const draft = museTalkMembersDraftOf();
         if (idx >= 0 && idx < draft.length) draft.splice(idx, 1);
@@ -32810,8 +32802,8 @@ function bindImChannelEvents(): void {
     .querySelectorAll<HTMLElement>("[data-muse-talk-create-bot]")
     .forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const cur = modal;
-        if (cur.kind !== "settings" || cur.museTalkBusy || cur.imSaving) return;
+        const cur = tgHomeState;
+        if (cur.museTalkBusy || cur.imSaving) return;
         const idx = Number(btn.dataset.museTalkCreateBot ?? "-1");
         const memberName = museTalkMembersDraftOf()[idx]?.name.trim() ?? "";
         if (!memberName) return;
@@ -32828,21 +32820,20 @@ function bindImChannelEvents(): void {
             { memberName, channelId: museTalkSavedChannel()?.id ?? null }
           );
           if (res?.snapshot) snapshot = res.snapshot;
-          if (modal === cur) {
+          if (tgHomeState === cur) {
             cur.imMessage = res?.message ?? "Konfirmasi pembuatan bot di Telegram.";
-            cur.museTalkRulesDraft = null;
-            cur.museTalkMembersDraft = null;
+                cur.museTalkMembersDraft = null;
           }
           if (res?.url) {
             await invoke("open_external_url", { url: res.url });
           }
         } catch (err) {
-          if (modal === cur) {
+          if (tgHomeState === cur) {
             cur.imMessage = null;
             cur.error = String(err);
           }
         } finally {
-          if (modal === cur) {
+          if (tgHomeState === cur) {
             cur.museTalkBusy = false;
             render();
           }
@@ -32873,9 +32864,6 @@ function bindImChannelEvents(): void {
       render();
       await callCommand("select_group_chat", { groupId: gid });
     });
-  document.querySelector("#modal-muse-talk-save-btn")?.addEventListener("click", () => {
-    void runMuseTalk("muse_talk_sync_rules", true);
-  });
   document.querySelector("#modal-muse-talk-connect-btn")?.addEventListener("click", () => {
     void runMuseTalk("muse_talk_connect", true);
   });
@@ -32889,25 +32877,25 @@ function bindImChannelEvents(): void {
     .querySelectorAll<HTMLElement>("[data-muse-talk-instruction]")
     .forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const cur = modal;
-        if (cur.kind !== "settings" || cur.museTalkBusy) return;
+        const cur = tgHomeState;
+        if (cur.museTalkBusy) return;
         const memberName = btn.dataset.museTalkInstruction ?? "";
         cur.museTalkBusy = true;
         render();
         try {
           const text = await invoke<string>("muse_talk_instruction", { memberName, channelId: museTalkSavedChannel()?.id ?? null });
           await navigator.clipboard.writeText(text);
-          if (modal === cur) {
+          if (tgHomeState === cur) {
             cur.error = undefined;
             cur.imMessage = `Instruksi v2 untuk ${memberName} tersalin. Berikan teks itu ke Muse tersebut, dan token botnya sendiri lewat jalur aman terpisah (token tidak ada di teks instruksi; token bot bersama lama tidak berlaku lagi).`;
           }
         } catch (err) {
-          if (modal === cur) {
+          if (tgHomeState === cur) {
             cur.imMessage = null;
             cur.error = `Menyalin instruksi gagal: ${String(err)}`;
           }
         } finally {
-          if (modal === cur) {
+          if (tgHomeState === cur) {
             cur.museTalkBusy = false;
             render();
           }
@@ -32921,7 +32909,7 @@ function bindImChannelEvents(): void {
   });
 
   // Menu Grup Telegram: + tambah grup, sinkron per grup, akun pasangan.
-  const tgCur = (): TgGroupUiState => (modal.kind === "settings" ? modal : tgHomeState);
+  const tgCur = (): TgGroupUiState => tgHomeState;
   const tgSyncChannel = async (channelId: string): Promise<void> => {
     const cur = tgCur();
     if (cur.museTalkBusy || cur.imSaving) return;
@@ -32989,11 +32977,6 @@ function bindImChannelEvents(): void {
     cur.tgGroupTokenDraft = "";
     cur.tgGroupChatIdDraft = "";
     if (!added) return;
-    if (!chatId) {
-      cur.tgGroupMessage = "Grup tersimpan. Kirim satu pesan di grup Telegram itu agar Chat ID terdeteksi otomatis, lalu tekan Sinkronkan ulang pada grup ini.";
-      render();
-      return;
-    }
     await tgSyncChannel(added.id);
   });
   document.querySelectorAll<HTMLElement>("[data-tg-group-sync]").forEach((btn) => {
@@ -33084,10 +33067,10 @@ function bindImChannelEvents(): void {
       if (!found) return;
       imQrPollSeq += 1;
       modal.imEditing = normalizeImChannel(found);
-      modal.imWechatQr = null;
-      modal.imWechatQrStatus = null;
-      modal.imWechatQrPolling = false;
-      modal.error = undefined;
+      tgHomeState.imWechatQr = null;
+      tgHomeState.imWechatQrStatus = null;
+      tgHomeState.imWechatQrPolling = false;
+      tgHomeState.error = undefined;
       render();
     });
   });
@@ -33126,7 +33109,7 @@ function bindImChannelEvents(): void {
       try {
         const res = await invoke<ImChannelSaveResponse>("delete_im_channel", { channelId: cid });
         snapshot = res.snapshot;
-        if (modal === cur) {
+        if (tgHomeState === cur) {
           cur.imStatuses = res.statuses;
           if (cur.imEditing?.id === cid) cur.imEditing = null;
           cur.imMessage = t("已删除通道");
@@ -33134,7 +33117,7 @@ function bindImChannelEvents(): void {
       } catch (err) {
         if (modal === cur) cur.error = String(err);
       } finally {
-        if (modal === cur) {
+        if (tgHomeState === cur) {
           cur.imSaving = false;
           render();
         }
@@ -33146,9 +33129,9 @@ function bindImChannelEvents(): void {
     if (modal.kind !== "settings") return;
     imQrPollSeq += 1;
     modal.imEditing = null;
-    modal.imWechatQr = null;
-    modal.imWechatQrStatus = null;
-    modal.imWechatQrPolling = false;
+    tgHomeState.imWechatQr = null;
+    tgHomeState.imWechatQrStatus = null;
+    tgHomeState.imWechatQrPolling = false;
     render();
   });
 

@@ -3820,18 +3820,8 @@ async fn run_telegram_worker(
         st.last_error = None;
     });
 
-    // Webhook aktif membuat getUpdates gagal 409; hapus best-effort.
-    {
-        let call = telegram_api_call(
-            &client,
-            &bot_token,
-            "deleteWebhook",
-            json!({ "drop_pending_updates": false }),
-        );
-        tokio::select! {
-          _ = stop_rx.changed() => return,
-          _ = call => {}
-        }
+    // Webhook tidak dihapus diam-diam: tatanan bot yang sudah ada
+    // tidak diubah aplikasi.
     }
 
     let mut last_update_id = cfg.telegram_last_update_id;
@@ -4028,21 +4018,9 @@ async fn run_telegram_worker(
             }
             Err(failure) => {
                 let (label, message) = if failure.code == 409 {
-                    // Mungkin webhook dipasang lagi sesudah worker jalan; coba hapus
-                    // sekali lagi sebelum polling berikutnya.
-                    let call = telegram_api_call(
-                        &client,
-                        &bot_token,
-                        "deleteWebhook",
-                        json!({ "drop_pending_updates": false }),
-                    );
-                    tokio::select! {
-                      _ = stop_rx.changed() => break,
-                      _ = call => {}
-                    }
                     (
             "Konflik polling Telegram".to_string(),
-            "Bot Telegram sedang di-polling proses lain atau webhook masih aktif (409). Tutup aplikasi/proses lain yang memakai bot yang sama.".to_string(),
+            "Bot Telegram sedang di-polling proses lain atau webhook masih aktif (409). Aplikasi tidak menghapus webhook; tutup proses lain atau matikan webhook manual bila memang mau.".to_string(),
           )
                 } else {
                     (

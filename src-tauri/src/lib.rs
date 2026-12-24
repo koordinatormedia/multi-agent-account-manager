@@ -243,8 +243,8 @@ async fn export_account_cookies_text(
   mgr.export_account_cookies_text(&app, &provider_id, &uuid).await
 }
 
-/// Muse Talk: hubungkan bot+grup Telegram tersimpan, buat topik
-/// "Muse Talk Data" dan mailbox terpin. Hanya halaman manager; token
+/// Muse Talk: hubungkan baca-saja, tatanan grup manual tidak diubah.
+/// Hanya halaman manager; token
 /// bot tidak pernah dikembalikan/ditampilkan.
 #[tauri::command]
 async fn muse_talk_connect(
@@ -273,7 +273,7 @@ async fn muse_talk_test(
   mgr.muse_talk_test(&app, channel_id.as_deref()).await
 }
 
-/// Muse Talk: sinkronkan aturan+anggota ke mailbox terpin.
+/// Muse Talk: simpan aturan di aplikasi, grup tidak diubah.
 #[tauri::command]
 async fn muse_talk_sync_rules(
   app: AppHandle,
@@ -285,6 +285,20 @@ async fn muse_talk_sync_rules(
     return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
   }
   mgr.muse_talk_sync_rules(&app, channel_id.as_deref()).await
+}
+
+/// EKSPLISIT grup baru: buat topik + mailbox terpin.
+#[tauri::command]
+async fn muse_talk_create_mailbox_new_group(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  channel_id: Option<String>,
+) -> Result<MuseTalkStatus, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
+  }
+  mgr.muse_talk_create_mailbox_new_group(&app, channel_id.as_deref()).await
 }
 
 /// Muse Talk: teks instruksi untuk satu anggota Muse (tanpa token bot;
@@ -3850,6 +3864,7 @@ pub fn run() {
       muse_talk_create_member_bot,
       muse_talk_verify_members,
       muse_talk_sync_members,
+      muse_talk_create_mailbox_new_group,
       app_pin_status,
       set_app_pin,
       clear_app_pin,

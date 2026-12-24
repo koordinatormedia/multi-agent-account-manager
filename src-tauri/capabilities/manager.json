@@ -41,6 +41,7 @@
     "allow-muse-talk-create-member-bot",
     "allow-muse-talk-verify-members",
     "allow-muse-talk-sync-members",
+    "allow-muse-talk-create-mailbox-new-group",
     "allow-import-account-cookies",
     "allow-start-cue-browser-login",
     "allow-import-cue-token-or-cookies",

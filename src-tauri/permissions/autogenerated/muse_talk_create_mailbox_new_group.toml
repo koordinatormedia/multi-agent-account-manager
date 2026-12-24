@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-muse-talk-create-mailbox-new-group"
+description = "Enables the muse_talk_create_mailbox_new_group command without any pre-configured scope."
+commands.allow = ["muse_talk_create_mailbox_new_group"]
+
+[[permission]]
+identifier = "deny-muse-talk-create-mailbox-new-group"
+description = "Denies the muse_talk_create_mailbox_new_group command without any pre-configured scope."
+commands.deny = ["muse_talk_create_mailbox_new_group"]
