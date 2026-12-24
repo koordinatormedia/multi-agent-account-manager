@@ -1179,9 +1179,9 @@ impl SessionManager {
     app: &AppHandle,
     passphrase: String,
   ) -> Result<serde_json::Value, String> {
-    if passphrase.trim().is_empty() {
-      return Err("Isi kata sandi backup dulu.".to_string());
-    }
+    // Backup baru: kata sandi minimal 10 karakter. Restore backup
+    // lama tidak lewat sini dan tetap menerima kata sandi lama.
+    let passphrase = crate::sync_bundle::validate_new_backup_passphrase(&passphrase)?;
     // Backup harus bisa memulihkan keadaan penuh: riwayat, proxy,
     // dan konfigurasi aplikasi ikut (semuanya di dalam bundle
     // terenkripsi kata sandi pengguna).

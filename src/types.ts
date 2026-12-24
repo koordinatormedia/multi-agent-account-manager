@@ -103,6 +103,10 @@ export interface ImChannelConfig {
   museTalkCoordinatorBotId?: number | null;
   /** Akun koordinator di aplikasi yang terikat ke bot koordinator. */
   museTalkCoordinatorAccount?: AccountKey | null;
+  museTalkCoordinatorManualUnbound?: boolean;
+  pendingOwnerSenderId?: string;
+  pendingOwnerChatId?: string;
+  rejectedOwnerClaims?: string[];
 }
 
 /** Anggota Muse Talk dengan bot Telegramnya sendiri (v1.0.12). */
@@ -123,6 +127,7 @@ export interface MuseTalkMember {
   needsManualToken?: boolean;
   /** Bot masih ada di admin grup pada sinkron terakhir. */
   inGroup?: boolean;
+  manualUnbound?: boolean;
 }
 
 export interface ImChannelRuntimeStatus {
@@ -1101,7 +1106,7 @@ export interface ExportAccountCookiesTextResult {
   content: string;
 }
 
-/** Hasil invoke muse_talk_connect / muse_talk_test / muse_talk_sync_rules.
+/** Hasil invoke muse_talk_connect / muse_talk_sync_members.
  *  Tidak pernah memuat token bot. */
 export interface MuseTalkStatusResult {
   botUsername: string | null;

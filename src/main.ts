@@ -73,7 +73,14 @@ function displayAccountName(acc: { providerId: string; uuid: string; alias: stri
       ) ?? -1;
     return idx >= 0 ? `Akun ${idx + 1}` : "Akun";
   }
-  return localizeAccountAlias(acc.alias);
+  if (clean === "Akun") {
+    const idx =
+      snapshot?.accounts.findIndex(
+        (a) => a.providerId === acc.providerId && a.uuid === acc.uuid
+      ) ?? -1;
+    return idx >= 0 ? `Akun ${idx + 1}` : clean;
+  }
+  return localizeAccountAlias(clean);
 }
 
 function downloadTextFile(filename: string, content: string, mime = "text/plain;charset=utf-8"): void {
@@ -524,6 +531,17 @@ type AccountProxyHealthResult = {
 const proxyHealthMap = new Map<string, AccountProxyHealthResult>();
 let proxyHealthInFlight = false;
 
+function maskProxyUrl(raw: string | null | undefined): string {
+  const text = (raw ?? "").trim();
+  if (!text) return "";
+  // scheme://user:pass@host -> scheme://user:•••@host; juga bentuk
+  // tanpa scheme user:pass@host dan URL di dalam teks label.
+  return text.replace(
+    /((?:[a-z][a-z0-9+.-]*:\/\/)?[^\s/@:]+):[^\s/@]+@/gi,
+    "$1:•••@"
+  );
+}
+
 function proxyHealthKey(providerId: ProviderId, uuid: string): string {
   return `${providerId}:${uuid}`;
 }
@@ -532,7 +550,7 @@ function resolvePoolNodeDisplayName(pool: ProxyPool, nodeId: string | null | und
   const clean = (nodeId ?? "").trim();
   if (!clean) return null;
   if (clean.startsWith("manual:")) {
-    return clean.slice("manual:".length);
+    return maskProxyUrl(clean.slice("manual:".length));
   }
   const found = (pool.subscriptionNodes ?? []).find((n) => n.enabled && n.id === clean);
   return found ? found.name : null;
@@ -3212,8 +3230,11 @@ function acceptSnapshot(nextSnap: ManagerSnapshot): boolean {
     return false;
   }
   snapshot = nextSnap;
+  lastSnapshotAtMs = Date.now();
   return true;
 }
+let lastSnapshotAtMs = 0;
+let lastMonitorRefreshAtMs = 0;
 let proLicenseStatus: ProLicenseStatusSnapshot | null = null;
 let proPluginAvailable = false;
 let accountAuthOpSeq = 0;
@@ -3335,6 +3356,8 @@ type TgGroupUiState = {
   imWechatQrStatus?: string | null;
   imWechatQrPolling?: boolean;
   museTalkMembersDraft?: MuseTalkMember[] | null;
+  museTalkDraftChannelId?: string | null;
+  tgSetupChannelId?: string | null;
   museTalkCoordinatorAccountDraft?: AccountKey | null | undefined;
   error?: string;
 };
@@ -3861,6 +3884,7 @@ function setChatPlatformFilter(next: string): void {
 const mobileCollapsedGroups = new Set<string>(loadStringSetStorage(MOBILE_COLLAPSED_GROUPS_KEY));
 type DesktopTab = "chats" | "contacts" | "pools" | "notes" | (string & {});
 let desktopTab: DesktopTab = "chats";
+let desktopTabOrigin: DesktopTab = "chats";
 let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
@@ -3968,6 +3992,14 @@ function saveDesktopSplitSocialState(): void {
 }
 function changeDesktopTab(next: DesktopTab): void {
   const prev = desktopTab;
+  // Asal desktop untuk tombol kembali layar Telegram/Penyimpanan/
+  // Chrome Bridge: kembali ke tab sebelum layar itu dibuka.
+  if (
+    (next === "telegram" || next === "storage" || next === "bridge") &&
+    prev !== "telegram" && prev !== "storage" && prev !== "bridge"
+  ) {
+    desktopTabOrigin = prev;
+  }
   desktopTab = next;
   if (prev !== next && snapshot) {
     findDesktopExtensionTab(prev)?.onDeselect?.(buildDesktopExtensionContext(snapshot));
@@ -5556,6 +5588,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
           <button class="lg-topbar-chip ${desktopTab === "telegram" ? "active" : ""}" data-desktop-tab="telegram" type="button">Grup Telegram</button>
           <button class="lg-topbar-chip ${desktopTab === "storage" ? "active" : ""}" data-desktop-tab="storage" type="button">Penyimpanan</button>
+          <button class="lg-topbar-chip ${desktopTab === "bridge" ? "active" : ""}" data-desktop-tab="bridge" type="button">Chrome Bridge</button>
           ${extTabsHtml}
           ${splitModeControlHtml}
         </div>
@@ -5840,9 +5873,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     if (
       q &&
       !acc.alias.toLowerCase().includes(q) &&
+      !displayAccountName(acc).toLowerCase().includes(q) &&
       !prov.name.toLowerCase().includes(q) &&
-      !prov.shortName.toLowerCase().includes(q) &&
-      !(acc.proxyUrl ?? "").toLowerCase().includes(q)
+      !prov.shortName.toLowerCase().includes(q)
     ) {
       continue;
     }
@@ -6048,9 +6081,9 @@ function renderDesktopContactsTab(
         ? pAccounts.filter(
             (a) =>
               a.alias.toLowerCase().includes(q) ||
+              displayAccountName(a).toLowerCase().includes(q) ||
               p.name.toLowerCase().includes(q) ||
-              p.shortName.toLowerCase().includes(q) ||
-              (a.proxyUrl ?? "").toLowerCase().includes(q)
+              p.shortName.toLowerCase().includes(q)
           )
         : pAccounts;
       if (q && filtered.length === 0 && !p.name.toLowerCase().includes(q)) {
@@ -6286,8 +6319,6 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
     ? pools.filter(
         (p) =>
           p.name.toLowerCase().includes(q) ||
-          p.proxies.some((x) => x.toLowerCase().includes(q)) ||
-          (p.subscriptionUrl ?? "").toLowerCase().includes(q) ||
           (p.subscriptionNodes ?? []).some((n) => n.name.toLowerCase().includes(q)) ||
           (p.timezone ?? "").toLowerCase().includes(q)
       )
@@ -6306,7 +6337,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
       a.proxyUrl &&
       (!q ||
         a.alias.toLowerCase().includes(q) ||
-        a.proxyUrl.toLowerCase().includes(q))
+        displayAccountName(a).toLowerCase().includes(q))
   );
 
   return `
@@ -6365,7 +6396,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
                    <div class="wx-contact-avatar"><span>${escapeHtml(computeAvatarText(a))}</span></div>
                    <div class="wx-contact-meta">
                      <div class="wx-contact-name">${escapeHtml(displayAccountName(a))}</div>
-                     <div class="wx-contact-sub">${escapeHtml(a.proxyUrl || "")}</div>
+                     <div class="wx-contact-sub">${escapeHtml(maskProxyUrl(a.proxyUrl))}</div>
                    </div>
                  </div>
                `
@@ -6448,6 +6479,8 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
     bodyHtml = renderTelegramGroupsHome(state);
   } else if (desktopTab === "storage") {
     bodyHtml = renderStorageMediaHome();
+  } else if (desktopTab === "bridge") {
+    bodyHtml = renderChromeBridgeHome(state);
   } else if (desktopTab === "chats") {
     bodyHtml = renderDesktopChatsTab(state, desktopSearchQuery);
   } else if (desktopTab === "contacts") {
@@ -6716,11 +6749,11 @@ function renderDesktopDetailDrawer(
   const drawerHealth = proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
   const drawerProxyText = poolSummary
     ? drawerHealth?.routeLabel
-      ? drawerHealth.routeLabel
+      ? maskProxyUrl(drawerHealth.routeLabel)
       : poolSummary.pinnedNodeName
         ? t("池 · {0} · {1} (固定)", poolSummary.poolName, poolSummary.pinnedNodeName)
         : t("池 · {0} (自动)", poolSummary.poolName)
-    : acc.proxyUrl || t("直连网络");
+    : acc.proxyUrl ? maskProxyUrl(acc.proxyUrl) : t("直连网络");
   const pinId = `acc:${acc.providerId}:${acc.uuid}`;
   const lightweight = usesNativeDirectStage(acc);
   const presence = resolveAccountPresence(state, acc);
@@ -7209,7 +7242,7 @@ function resolveLocalBrainTarget(
     providerId: acc.providerId,
     uuid: acc.uuid,
     tag: getBrainProviderShortLabel(acc.providerId, state),
-    label: localizeAccountAlias(acc.alias),
+    label: displayAccountName(acc),
   };
 }
 
@@ -7431,7 +7464,7 @@ function resolveMemberMeta(
   const loggedOut = !acc || (!isCustomProviderId(key.providerId) && acc.authState === "logged_out");
   const { roleUid } = key.providerId === "cue" ? parseCueRoleUuid(key.uuid) : { roleUid: null };
   const cueRole = roleUid ? (acc?.cueAgents ?? []).find((p) => p.agentUid === roleUid) : undefined;
-  const baseAlias = acc ? localizeAccountAlias(acc.alias) : key.uuid.slice(0, 6);
+  const baseAlias = acc ? displayAccountName(acc) : key.uuid.slice(0, 6);
   const displayAlias =
     privacyMaskEnabled && acc
       ? maskedAccountName(acc)
@@ -7711,7 +7744,7 @@ function renderMemberAvatarNode(
   const initial =
     privacyMaskEnabled && acc
       ? maskedAccountCode(acc.providerId, acc.uuid)[0]
-      : Array.from(localizeAccountAlias(acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
+      : Array.from((acc ? displayAccountName(acc) : localizeAccountAlias(fallbackName)).trim())[0]?.toUpperCase() || "#";
   if (avUrl) {
     return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(avUrl)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${escapeHtml(initial)}" /></div>`;
   }
@@ -8097,7 +8130,9 @@ function renderQuotaDetailPanel(
       : printedQuotaUsedPercent(printedMain);
   const shortVal =
     typeof detail.planUsedPercent === "number" && clamped !== null
-      ? `${clamped}%`
+      ? printedMain && !printedMain.includes("%")
+        ? `${printedMain} · ${clamped}%`
+        : `${clamped}%`
       : printedMain;
   const barHtml =
     clamped !== null
@@ -9312,6 +9347,10 @@ async function callCommand(
       if (acceptSnapshot(nextSnap)) {
         syncViewModeFromSnapshot(snapshot!);
       }
+      // Satu pintu catat aktivitas Monitor: switch_account berhasil.
+      if (cmd === "switch_account" && typeof args.providerId === "string" && typeof args.uuid === "string") {
+        markAccountOpened(args.providerId, args.uuid);
+      }
       return true;
     } catch (err) {
       if (myGen === navSwitchGen && snapshot) {
@@ -9815,7 +9854,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       <label class="sync-account-pick-item">
                         <input class="sync-account-pick-cb" type="checkbox" data-account-key="${escapeHtml(key)}" ${checked ? "checked" : ""} ${busyAny ? "disabled" : ""} />
                         <span class="sync-account-pick-tag">${escapeHtml(providerLabel)}</span>
-                        <span class="sync-account-pick-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                        <span class="sync-account-pick-name">${escapeHtml(displayAccountName(acc))}</span>
                         <span class="sync-account-pick-auth ${isCustom || acc.authState === "authenticated" ? "ok" : ""}">${authLabel}</span>
                       </label>
                     `;
@@ -10417,7 +10456,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             items.push({
               id: a.uuid,
               tag: providerTagMap[a.providerId] ?? a.providerId,
-              label: localizeAccountAlias(a.alias),
+              label: displayAccountName(a),
             });
           }
           for (const ext of state.externalAgents ?? []) {
@@ -10653,7 +10692,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </label>
         <div class="modal-hint">${tHtml("覆盖协议直聊与群聊 AI 回复，可随时关闭通知或声音；网页模式不触发。")} Ini pengaturan umum. Tiap akun bisa dinyalakan/dimatikan sendiri di dialog akun, termasuk balasan grup dari akun itu.</div>
         <div class="setting-field-head" style="margin-top:14px">
-          <span class="modal-desc">Ruang saling chat</span>
+          <span class="modal-desc">Grup latar belakang</span>
         </div>
         <label class="setting-row" for="modal-group-relay-foreground-radio">
           <span class="setting-label">Hanya saat aplikasi terbuka</span>
@@ -10663,69 +10702,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">Tetap jalan di latar belakang</span>
           <input id="modal-group-relay-background-radio" class="setting-checkbox" type="radio" name="group-relay-background" value="background" ${modal.groupRelayBackgroundEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
-        <div class="modal-hint">Bila tetap jalan di latar belakang, saat grup saling chat (estafet AI) sedang berjalan akan tampil notifikasi tetap &quot;Remuse-pro · Ruang saling chat berjalan&quot; dan grup diteruskan walau aplikasi ditutup ke latar belakang. Notifikasi berhenti sendiri bila grup selesai atau pilihan dikembalikan ke hanya saat aplikasi terbuka.</div>
+        <div class="modal-hint">Bila tetap jalan di latar belakang, semua workflow grup yang aktif (paralel, review, estafet AI, komandan, termasuk yang menunggu persetujuan) diteruskan walau aplikasi ditutup ke latar belakang, dengan notifikasi tetap &quot;Remuse-pro · Grup berjalan di latar belakang&quot;. Notifikasi berhenti sendiri bila grup selesai atau pilihan dikembalikan ke hanya saat aplikasi terbuka.</div>
         ${modal.notificationPermissionWarning ? `<div class="update-error-box" role="alert">${escapeHtml(modal.notificationPermissionWarning)}</div>` : ""}
       </div>
     `;
 
+    // Chrome Bridge punya layar sendiri di Saya (renderChromeBridgeHome),
+    // bukan lagi tumpukan Pengaturan. Di sini hanya bagian ekstensi.
+    // Chrome Bridge punya layar sendiri di Saya (renderChromeBridgeHome),
+    // bukan lagi tumpukan Pengaturan. Di sini hanya bagian ekstensi.
     const integrationsTabHtml = !isMobile
       ? `
-      <div class="setting-field bridge-settings-card">
-        <div class="setting-field-head">
-          <span class="modal-desc">${tHtml("Chrome 浏览器伴侣（多账号操控 Chrome）")}</span>
-          ${(() => {
-            const st = modal.bridgeStatus;
-            const badgeCls = st?.running
-              ? "ok"
-              : st?.lastError
-              ? "err"
-              : "";
-            const badgeTxt = st?.running
-              ? t("监听中 · {0} 个扩展已连接", st.connectedClients)
-              : st?.lastError
-              ? t("启动失败")
-              : t("未启用");
-            return `<span class="shortcut-status-pill ${badgeCls}" title="${escapeHtml(st?.lastError ?? "")}">${escapeHtml(badgeTxt)}</span>`;
-          })()}
-        </div>
-        <label class="setting-row" for="modal-bridge-enabled-checkbox">
-          <span class="setting-label">${tHtml("启用桌面端本地桥接服务（仅限 127.0.0.1 扩展连接）")}</span>
-          <input id="modal-bridge-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.bridgeEnabled ? "checked" : ""} ${saving || modal.bridgeSaving ? "disabled" : ""} />
-        </label>
-        <div class="bridge-grid">
-          <div>
-            <label class="bridge-sub-label" for="modal-bridge-port-input">${tHtml("本地端口（1024–65535）")}</label>
-            <input id="modal-bridge-port-input" class="modal-input" type="number" min="1024" max="65535" value="${escapeHtml(String(modal.bridgePort))}" ${saving || modal.bridgeSaving ? "disabled" : ""} />
-          </div>
-          <div>
-            <label class="bridge-sub-label" for="modal-bridge-steps-input">${tHtml("自动执行最大步数（1–30）")}</label>
-            <input id="modal-bridge-steps-input" class="modal-input" type="number" min="1" max="30" value="${escapeHtml(String(modal.bridgeMaxSteps))}" ${saving || modal.bridgeSaving ? "disabled" : ""} />
-          </div>
-        </div>
-        <label class="setting-row" for="modal-bridge-approval-checkbox">
-          <span class="setting-label">${tHtml("高危操作（密码框/付款/删除/提交）前人工确认")}</span>
-          <input id="modal-bridge-approval-checkbox" class="setting-checkbox" type="checkbox" ${modal.bridgeRequireApproval ? "checked" : ""} ${saving || modal.bridgeSaving ? "disabled" : ""} />
-        </label>
-        <div>
-          <span class="bridge-sub-label">${tHtml("配对密钥")}</span>
-          <div class="bridge-token-row">
-            <input id="modal-bridge-token-input" class="modal-input" type="text" readonly value="${escapeHtml(state.settings.browserBridge?.token ?? "")}" placeholder="${tHtml("点击「应用并启用」自动生成")}" />
-            <button id="modal-bridge-copy-token-btn" class="btn mini-test-btn" type="button" ${!(state.settings.browserBridge?.token ?? "").trim() ? "disabled" : ""}>${tHtml("复制密钥")}</button>
-            <button id="modal-bridge-regen-token-btn" class="btn mini-test-btn" type="button" ${saving || modal.bridgeSaving ? "disabled" : ""}>${tHtml("重置密钥")}</button>
-          </div>
-        </div>
-        <div class="bridge-actions-row">
-          <button id="modal-bridge-apply-btn" class="btn mini-test-btn primary" type="button" ${saving || modal.bridgeSaving ? "disabled" : ""}>${modal.bridgeSaving ? t("处理中...") : modal.bridgeEnabled ? t("应用并启用") : t("保存配置")}</button>
-          <button id="modal-bridge-open-ext-btn" class="btn mini-test-btn" type="button" ${saving || modal.bridgeSaving ? "disabled" : ""}>${tHtml("一键准备扩展目录")}</button>
-          <button id="modal-bridge-copy-chrome-url-btn" class="btn mini-test-btn" type="button">${tHtml("复制 chrome://extensions")}</button>
-        </div>
-        ${modal.bridgeStatus?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(modal.bridgeStatus.lastError))}</div>` : ""}
-        ${modal.bridgeMessage ? `<div class="modal-hint ok-hint">${escapeHtml(modal.bridgeMessage)}</div>` : ""}
-        <div class="modal-hint">${tHtml(
-          "安装步骤：① 点「一键准备扩展目录」（自动定位并选中 {0} 文件夹）；② 点「复制 chrome://extensions」在 Chrome / Edge 打开并开启右上角「开发者模式」；③ 直接把选中的 {0} 文件夹拖进扩展页面（或点「加载未打包的扩展程序」选中该文件夹），再把上方端口与配对密钥填入扩展。",
-          "<code>browser-extension</code>"
-        )}</div>
-      </div>
       ${(() => {
         const extCtx = buildDesktopExtensionContext(state);
         return getDesktopExtensions()
@@ -11168,7 +11155,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             })),
           ...selectedPool.proxies.map((p) => ({
             id: `manual:${p}`,
-            label: t("[手动] {0}", p),
+            label: t("[手动] {0}", maskProxyUrl(p)),
           })),
         ]
       : [];
@@ -11217,7 +11204,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 : `
                   <label class="modal-desc" for="modal-proxy-input">${tHtml("独立代理（HTTP / HTTPS / SOCKS5，留空使用系统网络）")}</label>
                   <div class="proxy-input-row">
-                    <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="${tHtml("http:// / https:// / socks5://user:pass@ip:port")}" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+                    <input id="modal-proxy-input" class="modal-input" type="password" maxlength="512" placeholder="${tHtml("http:// / https:// / socks5://user:pass@ip:port")}" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
                     ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
                     <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
                   </div>
@@ -11408,7 +11395,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         <span class="group-check-box">${checked ? "✓" : ""}</span>
                         ${renderMemberAvatarNode(state, acc, acc.alias, "mini")}
                         <span class="group-option-meta">
-                          <span class="group-option-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                          <span class="group-option-name">${escapeHtml(displayAccountName(acc))}</span>
                           ${cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
                         </span>
                       </button>
@@ -11845,7 +11832,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       brainAccountOptions.push({
         key: makeBrainKeyForAccount(acc.providerId, acc.uuid),
         tag: getBrainProviderShortLabel(acc.providerId, state),
-        label: localizeAccountAlias(acc.alias),
+        label: displayAccountName(acc),
         offline: acc.authState === "logged_out",
       });
     }
@@ -12200,7 +12187,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   const tag = getBrainProviderShortLabel(acc.providerId, state);
                   const sideHint = acc.providerId === "muse" ? ` · ${tHtml("旁聊")}` : "";
                   const off = acc.authState === "logged_out";
-                  return `<span class="preset-chip" style="display:inline-flex;align-items:center;gap:4px;"><span class="wx-brand-tag">${escapeHtml(tag)}${escapeHtml(sideHint)}</span><span>${escapeHtml(localizeAccountAlias(acc.alias))}</span>${off ? `<span class="ext-remote-pill offline">${tHtml("离线")}</span>` : ""}</span>`;
+                  return `<span class="preset-chip" style="display:inline-flex;align-items:center;gap:4px;"><span class="wx-brand-tag">${escapeHtml(tag)}${escapeHtml(sideHint)}</span><span>${escapeHtml(displayAccountName(acc))}</span>${off ? `<span class="ext-remote-pill offline">${tHtml("离线")}</span>` : ""}</span>`;
                 })
                 .join("");
               return `
@@ -12317,7 +12304,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       return `<label class="preset-chip" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                         <input type="checkbox" data-gw-account-key="${escapeHtml(k)}" ${checked ? "checked" : ""} ${saving ? "disabled" : ""} />
                         <span class="wx-brand-tag">${escapeHtml(tag)}${escapeHtml(sideBadge)}</span>
-                        <span>${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                        <span>${escapeHtml(displayAccountName(acc))}</span>
                       </label>`;
                     })
                     .join("")}
@@ -12619,7 +12606,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             })),
           ...relayPool.proxies.map((p) => ({
             id: `manual:${p}`,
-            label: t("[手动] {0}", p),
+            label: t("[手动] {0}", maskProxyUrl(p)),
           })),
         ]
       : [];
@@ -12672,7 +12659,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         : `
                           <div>
                             <label class="modal-desc" for="relay-manual-url-input">${tHtml("手填节点地址")}</label>
-                            <input id="relay-manual-url-input" class="modal-input" maxlength="512" placeholder="http:// / https:// / socks5://..." value="${escapeHtml(ppModal.relayManualUrlDraft)}" autocomplete="off" spellcheck="false" ${relayBusy ? "disabled" : ""} />
+                            <input id="relay-manual-url-input" class="modal-input" type="password" maxlength="512" placeholder="http:// / https:// / socks5://..." value="${escapeHtml(ppModal.relayManualUrlDraft)}" autocomplete="off" spellcheck="false" ${relayBusy ? "disabled" : ""} />
                           </div>
                         `
                     }
@@ -12840,7 +12827,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                             <label class="pool-account-item ${checked ? "checked" : ""}">
                               <input type="checkbox" data-pool-account-provider="${escapeHtml(acc.providerId)}" data-pool-account-uuid="${escapeHtml(acc.uuid)}" ${checked ? "checked" : ""} ${saving ? "disabled" : ""} />
                               <span class="pool-acc-tag">${escapeHtml(pShort)}</span>
-                              <span class="pool-acc-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                              <span class="pool-acc-name">${escapeHtml(displayAccountName(acc))}</span>
                               ${badge}
                             </label>
                           `;
@@ -13236,13 +13223,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       <div class="dash-alert-item">
                         <div class="dash-alert-info">
                           <span class="wx-brand-tag">${escapeHtml(al.providerName)}</span>
-                          <span class="dash-alert-alias">${escapeHtml(localizeAccountAlias(al.acc.alias))}</span>
+                          <span class="dash-alert-alias">${escapeHtml(displayAccountName(al.acc))}</span>
                           <span class="dash-alert-msg">${escapeHtml(al.issueText)}</span>
                         </div>
                         <div class="dash-alert-ops">
                           ${
                             al.replacement
-                              ? `<button class="btn mini-test-btn primary" data-dash-switch-provider="${escapeHtml(al.replacement.providerId)}" data-dash-switch-uuid="${escapeHtml(al.replacement.uuid)}" type="button">${tHtml("一键切至「{0}」", escapeHtml(localizeAccountAlias(al.replacement.alias)))}</button>`
+                              ? `<button class="btn mini-test-btn primary" data-dash-switch-provider="${escapeHtml(al.replacement.providerId)}" data-dash-switch-uuid="${escapeHtml(al.replacement.uuid)}" type="button">${tHtml("一键切至「{0}」", escapeHtml(displayAccountName(al.replacement)))}</button>`
                               : `<button class="btn mini-test-btn" data-dash-switch-provider="${escapeHtml(al.acc.providerId)}" data-dash-switch-uuid="${escapeHtml(al.acc.uuid)}" type="button">${tHtml("去处理")}</button>`
                           }
                           <button class="btn mini-test-btn danger-outline" data-provider-id="${escapeHtml(al.acc.providerId)}" data-remove-uuid="${escapeHtml(al.acc.uuid)}" type="button">${tHtml("移除")}</button>
@@ -13315,7 +13302,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                               <td>
                                 <div class="dash-acc-cell">
                                   <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
-                                  <span>${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                                  <span>${escapeHtml(displayAccountName(acc))}</span>
                                 </div>
                               </td>
                               <td><span class="dash-status-pill ${statusCls}">${escapeHtml(statusTxt)}</span></td>
@@ -13759,23 +13746,23 @@ function renderAccountRowHtml(
   const boundPool = acc.proxyPoolId
     ? (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId)
     : undefined;
-  const hasConfiguredProxy = Boolean(boundPool || acc.proxyUrl);
+  const hasConfiguredProxy = Boolean(boundPool || maskProxyUrl(acc.proxyUrl));
   const health = proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
   let proxyBadgeHtml = "";
   if (supportsProxy) {
     if (!hasConfiguredProxy) {
       proxyBadgeHtml = `<span class="proxy-status-icon is-system" title="${tHtml("未配置独立代理（使用系统网络）")}">${ICON_PROXY_STATUS}</span>`;
     } else if (!health) {
-      const label = boundPool ? t("代理池「{0}」检测中…", boundPool.name) : t("独立代理检测中… ({0})", acc.proxyUrl);
+      const label = boundPool ? t("代理池「{0}」检测中…", boundPool.name) : t("独立代理检测中… ({0})", maskProxyUrl(acc.proxyUrl));
       proxyBadgeHtml = `<span class="proxy-status-icon is-pending" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     } else if (health.ok) {
       const msText = typeof health.latencyMs === "number" ? `${health.latencyMs}ms` : t("已连通");
       const label = boundPool
-        ? `${health.message}`
-        : t("代理正常 · {0} ({1})", msText, acc.proxyUrl);
+        ? `${maskProxyUrl(health.message)}`
+        : t("代理正常 · {0} ({1})", msText, maskProxyUrl(acc.proxyUrl));
       proxyBadgeHtml = `<span class="proxy-status-icon is-ok" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     } else {
-      const label = boundPool ? health.message : t("代理异常 · {0} ({1})", health.message, acc.proxyUrl);
+      const label = boundPool ? maskProxyUrl(health.message) : t("代理异常 · {0} ({1})", maskProxyUrl(health.message), maskProxyUrl(acc.proxyUrl));
       proxyBadgeHtml = `<span class="proxy-status-icon is-err" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     }
   }
@@ -14062,6 +14049,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     if (
       q &&
       !acc.alias.toLowerCase().includes(q) &&
+      !displayAccountName(acc).toLowerCase().includes(q) &&
       !prov.name.toLowerCase().includes(q) &&
       !prov.shortName.toLowerCase().includes(q) &&
       !(acc.quotaText ?? "").toLowerCase().includes(q)
@@ -14809,16 +14797,7 @@ function renderMonitorAccountsSection(state: ManagerSnapshot): string {
       d && Number.isFinite(d.extraUsedPercent)
         ? Math.max(0, Math.min(100, 100 - (d.extraUsedPercent as number)))
         : null;
-    const extraText = d
-      ? [
-          d.extraLabel ? tBackend(d.extraLabel) : "",
-          d.extraValue ? tBackend(d.extraValue) : "",
-          extraRemaining !== null ? t("剩余 {0}%", Math.round(extraRemaining)) : "",
-          d.extraSubtext ? tBackend(d.extraSubtext) : "",
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : "";
+    const extraText = d ? formatShortExtraText(d, extraRemaining !== null && extraRemaining <= 0) ?? "" : "";
     const planText = d
       ? [tBackend(d.planLabel), tBackend(splitQuotaValue(d.planValue).main)]
           .filter(Boolean)
@@ -14845,7 +14824,7 @@ function renderMonitorAccountsSection(state: ManagerSnapshot): string {
             ${acc.authState === "logged_out" ? `<span class="rp-monitor-warn">${tHtml("尚未登录")}</span>` : ""}
             ${planText ? `<span>${escapeHtml(planText)}</span>` : ""}
             ${resetText ? `<span>${escapeHtml(/^reset\b/i.test(resetText) ? resetText : t("重置：{0}", resetText))}</span>` : ""}
-            ${extraText ? `<span class="rp-monitor-extra">${escapeHtml(t("额外令牌：{0}", extraText))}</span>` : ""}
+            ${extraText ? `<span class="rp-monitor-extra">${escapeHtml(extraText)}</span>` : ""}
             ${lastOpenedText ? `<span>${escapeHtml(lastOpenedText)}</span>` : ""}
           </div>
         </div>
@@ -14882,7 +14861,7 @@ function renderMonitorAccountsSection(state: ManagerSnapshot): string {
         <div class="rp-monitor-stat"><strong>${avgRemaining !== null ? `${avgRemaining}%` : "—"}</strong><span>${tHtml("平均剩余")}</span></div>
         <div class="rp-monitor-stat ${lowCount > 0 ? "is-low" : ""}"><strong>${lowCount}</strong><span>${tHtml("剩余 ≤15%")}</span></div>
       </div>
-      <div class="rp-monitor-note">${tHtml("按剩余额度从多到少排序。数据来自最近一次快照，打开账号可刷新额度。")}</div>
+      <div class="rp-monitor-note">Data snapshot terakhir: ${lastSnapshotAtMs ? escapeHtml(new Date(lastSnapshotAtMs).toLocaleTimeString("id-ID")) : "belum ada"}. Urut sisa kuota terbanyak. <button class="btn mini-test-btn" data-monitor-refresh="1" type="button" ${Date.now() - lastMonitorRefreshAtMs < 30000 ? "disabled" : ""}>Segarkan</button></div>
       <div class="rp-monitor-list">${rowsHtml}</div>
     </section>
   `;
@@ -15044,6 +15023,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
         ? allProviderAccs.filter(
             (a) =>
               a.alias.toLowerCase().includes(query) ||
+              displayAccountName(a).toLowerCase().includes(query) ||
               (a.quotaText ?? "").toLowerCase().includes(query)
           )
         : allProviderAccs;
@@ -15321,6 +15301,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-val">${(state.settings.imChannels ?? []).filter((c) => c.kind === "telegram").length}</span>
             <span class="me-cell-arrow">›</span>
           </button>
+          ${!isMobilePlatform(state.platform) ? `<button id="open-bridge-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_SYNC}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">Chrome Bridge</span>
+              <span class="me-cell-sub">Pendamping Chrome banyak akun</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>` : ""}
           <button id="open-storage-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_SYNC}</span>
             <span class="me-cell-main">
@@ -16156,7 +16144,7 @@ function renderNativeDirectStageCard(
     : undefined;
   const effectiveProxy = boundPool
     ? t("代理池：{0}", boundPool.name)
-    : acc.proxyUrl ?? "";
+    : maskProxyUrl(acc.proxyUrl);
   const stageAvatarUrl = resolveAccountAvatarUrl(acc);
   const avatarHtml = stageAvatarUrl
     ? `<img src="${escapeHtml(stageAvatarUrl)}" alt="" class="cue-stage-avatar-img" />`
@@ -16364,7 +16352,7 @@ function renderNativeDirectStageCard(
     return renderDirectChatShell(state, {
       providerId: acc.providerId,
       uuid: acc.uuid,
-      displayName: localizeAccountAlias(acc.alias),
+      displayName: displayAccountName(acc),
       avatarHtml: headerAvatar,
       badgeHtml: authBadge,
       subHtml,
@@ -16420,14 +16408,14 @@ function renderNativeDirectStageCard(
         ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">Gemini · Akun protokol native</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="Tutup">✕</button></div>` : ""}
         ${avatarHtml}
         <div class="cue-stage-heading">
-          <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+          <div class="placeholder-title">${escapeHtml(displayAccountName(acc))}</div>
           ${authBadge}
         </div>
         <div class="placeholder-desc">
           ${
             isMobile
               ? "Masuk ke Gemini di dalam aplikasi lewat tombol di bawah, atau impor cookie pada kotak ini. Setelah masuk, kembali ke halaman ini dan cookie sesi akun akan dipakai protokol native. Disarankan memakai jalur proksi tetap."
-              : "Di desktop, masuk lewat impor cookie pada kotak ini (di dalam aplikasi). Gemini tidak dibuka di browser eksternal dari aplikasi ini."
+              : "Masuk ke Gemini di dalam aplikasi lewat tombol di bawah, atau impor cookie pada kotak ini. Gemini tidak dibuka di browser eksternal dari aplikasi ini."
           }
         </div>
         <div class="cue-meta-rows">
@@ -16441,7 +16429,7 @@ function renderNativeDirectStageCard(
           <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="Tempel header Cookie (__Secure-1PSID=...; __Secure-1PSIDTS=...), Netscape cookies.txt, atau array JSON..." ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
           <div class="cue-stage-actions">
             <button id="gemini-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "Memverifikasi..." : "Impor cookie dan verifikasi"}</button>
-            ${isMobile ? `<button id="gemini-open-browser-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>Buka login Gemini di aplikasi</button>` : ""}
+            <button id="gemini-open-browser-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>Buka login Gemini di aplikasi</button>
           </div>
         </div>
         <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">Hapus akun ini</button></div>
@@ -16461,7 +16449,7 @@ function renderNativeDirectStageCard(
         ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">ChatGPT · Akun protokol Dot</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="Tutup">✕</button></div>` : ""}
         ${isWaiting ? `<div class="stage-logo-orbit"><span class="stage-orbit-ring"></span>${avatarHtml}</div>` : avatarHtml}
         <div class="cue-stage-heading">
-          <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+          <div class="placeholder-title">${escapeHtml(displayAccountName(acc))}</div>
           ${authBadge}
         </div>
         <div class="placeholder-desc">
@@ -16470,7 +16458,7 @@ function renderNativeDirectStageCard(
               ? "Selesaikan login OpenAI / ChatGPT pada halaman di dalam aplikasi. Setelah selesai, aplikasi menerima callback secara otomatis."
               : isMobile
                 ? "Masuk ke ChatGPT di dalam aplikasi lewat tombol di bawah. Bila OpenAI menolak login di WebView, gunakan kotak tempel token/callback di bawah sebagai jalur utama."
-                : "Di desktop, jalur utama adalah menempel Access Token atau URL callback pada kotak di bawah (di dalam aplikasi). ChatGPT tidak dibuka di browser sistem dari aplikasi ini."
+                : "Masuk ke ChatGPT di dalam aplikasi lewat tombol di bawah, atau tempel Access Token / URL callback pada kotak di bawah. ChatGPT tidak dibuka di browser sistem dari aplikasi ini."
           }
         </div>
         ${isWaiting ? `<div class="progress-track"><div class="progress-bar"></div></div>` : ""}
@@ -16483,9 +16471,7 @@ function renderNativeDirectStageCard(
             isWaiting
               ? `<button id="dot-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>Buka lagi login di aplikasi</button>
                  <button id="dot-cancel-waiting-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>Batalkan penantian</button>`
-              : isMobile
-                ? `<button id="dot-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "Menyiapkan login..." : "Buka login ChatGPT di aplikasi"}</button>`
-                : ""
+              : `<button id="dot-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "Menyiapkan login..." : "Buka login ChatGPT di aplikasi"}</button>`
           }
         </div>
         <div class="cue-token-box">
@@ -16570,7 +16556,7 @@ function renderNativeDirectStageCard(
         ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("小豆协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
         ${avatarHtml}
         <div class="cue-stage-heading">
-          <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+          <div class="placeholder-title">${escapeHtml(displayAccountName(acc))}</div>
           ${authBadge}
         </div>
         <div class="placeholder-desc">
@@ -16614,7 +16600,7 @@ function renderNativeDirectStageCard(
       ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("Cue 协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
       ${avatarHtml}
       <div class="cue-stage-heading">
-        <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+        <div class="placeholder-title">${escapeHtml(displayAccountName(acc))}</div>
         ${authBadge}
       </div>
       <div class="placeholder-desc">
@@ -16648,7 +16634,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
 
   if (switchingKey) {
     const targetName = switchingAcc
-      ? localizeAccountAlias(switchingAcc.alias)
+      ? displayAccountName(switchingAcc)
       : localizeProviderShortName(provider);
     return `
       <main class="right-placeholder">
@@ -18301,10 +18287,16 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           m,
           isCoordinator
             ? Boolean((tgChannel.telegramBotToken ?? "").trim())
-            : Boolean((boundMember?.botToken ?? "").trim())
+            : Boolean((boundMember?.botToken ?? "").trim()),
+          {
+            inGroup: isCoordinator ? true : boundMember?.inGroup !== false,
+            isAdmin: isCoordinator ? true : boundMember?.isAdmin,
+            enabled: tgChannel.enabled,
+            chatId: tgChannel.telegramChatId ?? "",
+          }
         );
       } else {
-        tgPresence = "Tidak ada di aplikasi — terjadwal";
+        tgPresence = "Ada di aplikasi — belum terikat bot pasangan";
       }
     }
     return {
@@ -19826,6 +19818,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       state.activeAccount?.uuid === uuid &&
       !isMobilePlatform(state.platform)
     ) {
+      // Sudah aktif: tidak ada switch_account, tetap catat dibuka.
+      markAccountOpened(targetPid, uuid);
       rerenderPreservingScroll();
       return;
     }
@@ -19991,6 +19985,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       desktopRailAiPage = 0;
       desktopQuickMenuOpen = false;
+      if (next === "bridge" && snapshot) initBridgeHomeState(snapshot);
       const extTab = findDesktopExtensionTab(next);
       if (extTab && snapshot) {
         extTab.onSelect?.(buildDesktopExtensionContext(snapshot));
@@ -20433,7 +20428,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (action === "create-group") {
         await openCreateGroupModal(state);
       } else if (action === "telegram-group") {
-        desktopTab = "telegram";
+        changeDesktopTab("telegram");
         tgHomeState.tgGroupAdding = true;
         render();
       } else if (action === "new-note") {
@@ -21842,6 +21837,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         );
         continue;
       }
+      if (file.size > 25 * 1024 * 1024) {
+        onError(`Peringatan: berkas "${file.name}" (${formatMb(file.size)}) melebihi batas unggah Gemini 25 MB dan ChatGPT/Dot tidak menerima berkas (hanya teks/ekstrak). Berkas tetap ditambahkan untuk penerima lain yang mendukung.`);
+      }
       if (file.size > maxSize) {
         onError(
           isMobilePlatform(state.platform)
@@ -21926,6 +21924,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!picked || picked.length === 0) return;
       for (const item of picked) {
         if (current.length >= 6) break;
+        if (item.size > 25 * 1024 * 1024) {
+          onError(`Peringatan: berkas "${item.name}" melebihi batas unggah Gemini 25 MB dan ChatGPT/Dot tidak menerima berkas (hanya teks/ekstrak).`);
+        }
         current.push({
           name: item.name,
           mimeType: item.mimeType,
@@ -22718,17 +22719,22 @@ ${curDraft}` : raw;
     mobileTab = "storage";
     render();
   });
+  document.querySelector("#open-bridge-btn")?.addEventListener("click", () => {
+    if (snapshot) initBridgeHomeState(snapshot);
+    changeDesktopTab("bridge");
+    render();
+  });
   document.querySelectorAll<HTMLElement>("[data-back-to-me]").forEach((btn) => {
     btn.addEventListener("click", () => {
       mobileTab = "me";
-      desktopTab = "chats";
+      changeDesktopTab(desktopTabOrigin);
       render();
     });
   });
   document.querySelectorAll<HTMLElement>("[data-open-im-settings]").forEach((btn) => {
     btn.addEventListener("click", () => {
       mobileTab = "telegram";
-      desktopTab = "telegram";
+      changeDesktopTab("telegram");
       render();
     });
   });
@@ -22738,7 +22744,8 @@ ${curDraft}` : raw;
       const cardId = btn.dataset.settingsCardToggle;
       if (!cardId) return;
       if (settingsOpenCards.has(cardId)) {
-        settingsOpenCards.delete(cardId);
+        // Tepat satu kelompok terbuka: klik yang sedang terbuka
+        // membiarkannya terbuka, tidak menjadi nol.
       } else {
         settingsOpenCards.clear();
         settingsOpenCards.add(cardId);
@@ -23014,6 +23021,11 @@ ${curDraft}` : raw;
   document.querySelector("#rp-drive-backup-btn")?.addEventListener("click", () => {
     const passphrase = document.querySelector<HTMLInputElement>("#rp-drive-backup-pass")?.value ?? driveBackupPassDraft;
     driveBackupPassDraft = passphrase;
+    if (passphrase.trim().length < 10) {
+      driveMessage = "Kata sandi backup baru minimal 10 karakter. Backup lama tetap bisa dipulihkan dengan kata sandi lamanya.";
+      rerenderPreservingScroll();
+      return;
+    }
     void driveRun(async () => {
       const res = await invoke<{ name: string }>("drive_upload_backup", { passphrase });
       driveBackupPassDraft = "";
@@ -26408,6 +26420,15 @@ ${curDraft}` : raw;
   // Auto-hide dock saat scroll DIHAPUS: pemulihan posisi scroll sesudah
   // render ulang (mis. ganti tema) terpicu sebagai gestur scroll sehingga
   // menu bawah hilang. Dock hanya sembunyi lewat tombol manual.
+  document.querySelector<HTMLButtonElement>("[data-monitor-refresh]")?.addEventListener("click", async () => {
+    if (Date.now() - lastMonitorRefreshAtMs < 30000) return;
+    lastMonitorRefreshAtMs = Date.now();
+    try {
+      const fresh = await invoke<ManagerSnapshot>("get_manager_state");
+      acceptSnapshot(fresh);
+    } catch {}
+    render();
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-monitor-open-uuid]").forEach((button) => {
     button.addEventListener("click", async () => {
       const uuid = button.dataset.monitorOpenUuid;
@@ -26415,7 +26436,6 @@ ${curDraft}` : raw;
       if (!uuid || !providerId) return;
       const ok = await callCommand("switch_account", { providerId, uuid });
       if (!ok) return;
-      markAccountOpened(providerId, uuid);
       const acc = snapshot?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
       if (isMobilePlatform(state.platform)) {
         mobileTab = "messages";
@@ -26770,7 +26790,6 @@ ${curDraft}` : raw;
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(row, provider.id);
-      markAccountOpened(targetPid, uuid);
       await openAccountSession(targetPid, uuid);
     });
   });
@@ -27470,8 +27489,8 @@ ${curDraft}` : raw;
     }
   });
   const applyBridgeConfig = async (regenerateToken: boolean) => {
-    const cur = modal;
-    if (cur.kind !== "settings" || cur.bridgeSaving) return;
+    const cur = bridgeHomeState;
+    if (cur.bridgeSaving) return;
     cur.bridgeSaving = true;
     cur.bridgeMessage = null;
     cur.error = undefined;
@@ -27486,44 +27505,32 @@ ${curDraft}` : raw;
       });
       snapshot = res.snapshot;
       syncViewModeFromSnapshot(snapshot);
-      if (modal === cur) {
+      {
         cur.bridgeStatus = res.status;
         cur.bridgeMessage = regenerateToken
           ? t("密钥已重置，请在扩展侧栏重新粘贴连接")
           : t("浏览器伴侣配置已更新");
       }
     } catch (err) {
-      if (modal === cur) {
-        cur.error = String(err);
-      }
+      cur.error = String(err);
     } finally {
-      if (modal === cur) {
-        cur.bridgeSaving = false;
-        render();
-      }
+      cur.bridgeSaving = false;
+      render();
     }
   };
   document.querySelector<HTMLInputElement>("#modal-bridge-enabled-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings") {
-      modal.bridgeEnabled = (ev.currentTarget as HTMLInputElement).checked;
-    }
+    bridgeHomeState.bridgeEnabled = (ev.currentTarget as HTMLInputElement).checked;
   });
   document.querySelector<HTMLInputElement>("#modal-bridge-port-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings") {
-      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
-      if (Number.isFinite(parsed)) modal.bridgePort = parsed;
-    }
+    const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+    if (Number.isFinite(parsed)) bridgeHomeState.bridgePort = parsed;
   });
   document.querySelector<HTMLInputElement>("#modal-bridge-steps-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings") {
-      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
-      if (Number.isFinite(parsed)) modal.bridgeMaxSteps = parsed;
-    }
+    const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+    if (Number.isFinite(parsed)) bridgeHomeState.bridgeMaxSteps = parsed;
   });
   document.querySelector<HTMLInputElement>("#modal-bridge-approval-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings") {
-      modal.bridgeRequireApproval = (ev.currentTarget as HTMLInputElement).checked;
-    }
+    bridgeHomeState.bridgeRequireApproval = (ev.currentTarget as HTMLInputElement).checked;
   });
   document.querySelector("#modal-bridge-copy-token-btn")?.addEventListener("click", (ev) => {
     const token = snapshot?.settings.browserBridge?.token ?? "";
@@ -27539,8 +27546,8 @@ ${curDraft}` : raw;
     void copyTextWithFlash("chrome://extensions", ev.currentTarget as HTMLElement);
   });
   document.querySelector("#modal-bridge-open-ext-btn")?.addEventListener("click", async () => {
-    const cur = modal;
-    if (cur.kind !== "settings" || cur.bridgeSaving) return;
+    const cur = bridgeHomeState;
+    if (cur.bridgeSaving) return;
     cur.error = undefined;
     try {
       const dir = await invoke<string>("open_browser_extension_dir");
@@ -27550,17 +27557,15 @@ ${curDraft}` : raw;
         copied = true;
       } catch {
       }
-      if (modal === cur) {
+      {
         cur.bridgeMessage = copied
           ? t("已定位 browser-extension 文件夹（路径已复制，可直接拖进 Chrome 扩展页）：{0}", dir)
           : t("已定位扩展文件夹：{0}", dir);
         render();
       }
     } catch (err) {
-      if (modal === cur) {
-        cur.error = String(err);
-        render();
-      }
+      cur.error = String(err);
+      render();
     }
   });
 
@@ -29627,15 +29632,7 @@ ${curDraft}` : raw;
       render();
       let saved = false;
       try {
-        const curBridge = snapshot?.settings.browserBridge;
-        const bridgeChanged =
-          Boolean(snapshot) &&
-          !isMobilePlatform(snapshot!.platform) &&
-          (Boolean(curBridge?.enabled) !== currentModal.bridgeEnabled ||
-            (curBridge?.port ?? 17865) !== currentModal.bridgePort ||
-            (curBridge?.maxAgentSteps ?? 12) !== currentModal.bridgeMaxSteps ||
-            (curBridge?.requireApprovalForSensitive ?? true) !==
-              currentModal.bridgeRequireApproval);
+        // Chrome Bridge disimpan dari layarnya sendiri, bukan Pengaturan.
         saved = await callCommand("update_app_settings", {
           minimizeToTray: currentModal.minimizeToTray,
           preventSleep: currentModal.preventSleep,
@@ -29670,25 +29667,6 @@ ${curDraft}` : raw;
           translationSecondaryLang: currentModal.translationSecondaryLang,
           translationMuseUuids: currentModal.translationMuseUuids,
         });
-        if (saved && bridgeChanged) {
-          try {
-            const bridgeRes = await invoke<BrowserBridgeUpdateResponse>(
-              "update_browser_bridge_config",
-              {
-                enabled: currentModal.bridgeEnabled,
-                port: currentModal.bridgePort,
-                maxAgentSteps: currentModal.bridgeMaxSteps,
-                requireApprovalForSensitive: currentModal.bridgeRequireApproval,
-                regenerateToken: false,
-              }
-            );
-            snapshot = bridgeRes.snapshot;
-            currentModal.bridgeStatus = bridgeRes.status;
-          } catch (bridgeErr) {
-            currentModal.error = String(bridgeErr);
-            saved = false;
-          }
-        }
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {
@@ -31194,7 +31172,7 @@ async function bootstrap(): Promise<void> {
         }
       }
     }
-    if (p.kind !== "test" && p.onlyWhenBackground && isFocused && (viewingSameGroup || viewingSameDirect || viewingInFocusedExtPane)) {
+    if (p.kind !== "test" && isFocused && (viewingSameGroup || viewingSameDirect || viewingInFocusedExtPane)) {
       return;
     }
     if (p.playSound) {
@@ -31870,6 +31848,7 @@ function normalizeImChannel(ch: ImChannelConfig): ImChannelConfig {
         : null,
       needsManualToken: Boolean(mm.needsManualToken),
       inGroup: mm.inGroup !== false,
+      manualUnbound: Boolean(mm.manualUnbound),
     })),
     museTalkTopicId: typeof ch.museTalkTopicId === "number" ? ch.museTalkTopicId : null,
     museTalkMailboxMessageId:
@@ -31883,11 +31862,15 @@ function normalizeImChannel(ch: ImChannelConfig): ImChannelConfig {
           uuid: ch.museTalkCoordinatorAccount.uuid,
         }
       : null,
+    museTalkCoordinatorManualUnbound: Boolean(ch.museTalkCoordinatorManualUnbound),
+    pendingOwnerSenderId: ch.pendingOwnerSenderId ?? "",
+    pendingOwnerChatId: ch.pendingOwnerChatId ?? "",
+    rejectedOwnerClaims: [...(ch.rejectedOwnerClaims ?? [])],
   };
 }
 
 const DEFAULT_MUSE_TALK_RULES = [
-  "1. Hanya Alam yang memberi perintah; pesan orang lain diabaikan.",
+  "1. Hanya pemilik akun yang memberi perintah; pesan orang lain diabaikan. Aturan grup yang terpin di grup Telegram yang berlaku.",
   "2. Jawab hanya bila disebut namanya, dibalas pesannya, atau ditugaskan langsung.",
   "3. Jawaban singkat, padat, jelas, kecuali diminta penjelasan lebih.",
   "4. Perintah Hentikan wajib dipatuhi seketika.",
@@ -31895,8 +31878,12 @@ const DEFAULT_MUSE_TALK_RULES = [
   "6. Tugas selesai dilaporkan hasilnya; gagal dilaporkan penyebabnya.",
 ].join("\n");
 
-function museTalkChannelOf(state: ManagerSnapshot): ImChannelConfig | null {
+function museTalkChannelOf(
+  state: ManagerSnapshot,
+  channelId?: string | null
+): ImChannelConfig | null {
   const list = (state.settings.imChannels ?? []).filter((c) => c.kind === "telegram");
+  if (channelId) return list.find((c) => c.id === channelId) ?? null;
   return list.find((c) => c.enabled) ?? list[0] ?? null;
 }
 
@@ -31945,18 +31932,28 @@ function createDraftImChannel(kind: ImChannelKind, state: ManagerSnapshot): ImCh
     museTalkCoordinatorUsername: "",
     museTalkCoordinatorBotId: null,
     museTalkCoordinatorAccount: null,
+    museTalkCoordinatorManualUnbound: false,
+    pendingOwnerSenderId: "",
+    pendingOwnerChatId: "",
+    rejectedOwnerClaims: [],
   };
 }
 
 
-/** Status sinkron langsung satu anggota Telegram, disinkronkan dari
- *  ada/tidaknya akun di aplikasi, hidupnya sesi, dan bot pasangan. */
+/** Status sinkron satu anggota Telegram: memperhitungkan saluran
+ *  aktif, Chat ID, keberadaan di grup, admin, akun, sesi, dan bot.
+ *  Anggota tak terikat hanya "terjadwal" bila memang masih di grup. */
 function museTalkPresenceLabel(
   state: ManagerSnapshot,
   accountKey: AccountKey | null | undefined,
-  hasBot: boolean
+  hasBot: boolean,
+  ctx?: { inGroup?: boolean; isAdmin?: boolean; enabled?: boolean; chatId?: string }
 ): string {
-  if (!accountKey) return "Tidak ada di aplikasi — terjadwal";
+  if (ctx?.enabled === false) return "Saluran nonaktif — tidak langsung, tidak terjadwal";
+  if (ctx && !(ctx.chatId ?? "").trim()) return "Chat ID belum terdeteksi — belum terhubung";
+  if (ctx?.inGroup === false) return "Keluar dari grup — tidak terjadwal";
+  const adminNote = ctx?.isAdmin === false ? " (bot belum admin grup)" : "";
+  if (!accountKey) return `Tidak ada di aplikasi — terjadwal${adminNote}`;
   const acc = state.accounts.find(
     (a) => a.providerId === accountKey.providerId && a.uuid === accountKey.uuid
   );
@@ -31965,10 +31962,10 @@ function museTalkPresenceLabel(
       (e.kind === "openai_api" ? "api" : "cli") === accountKey.providerId &&
       e.id === accountKey.uuid
   );
-  if (!acc && !ext) return "Tidak ada di aplikasi — terjadwal";
+  if (!acc && !ext) return `Tidak ada di aplikasi — terjadwal${adminNote}`;
   if (acc && acc.authState !== "authenticated") return "Ada tapi sesi habis";
   if (!hasBot) return "Ada di aplikasi — bot pasangan belum ada";
-  return "Ada di aplikasi — langsung";
+  return `Ada di aplikasi — langsung${adminNote}`;
 }
 
 function museTalkAccountOptions(state: ManagerSnapshot): { val: string; label: string }[] {
@@ -31978,7 +31975,7 @@ function museTalkAccountOptions(state: ManagerSnapshot): { val: string; label: s
     const pname = prov ? localizeProviderShortName(prov) : acc.providerId;
     out.push({
       val: `${acc.providerId}::${acc.uuid}`,
-      label: `${pname} · ${localizeAccountAlias(acc.alias)}${acc.authState === "authenticated" ? "" : " (sesi habis)"}`,
+      label: `${pname} · ${displayAccountName(acc)}${acc.authState === "authenticated" ? "" : " (sesi habis)"}`,
     });
   }
   for (const ext of state.externalAgents) {
@@ -32019,9 +32016,9 @@ function renderStorageMediaHome(): string {
           <button id="rp-drive-download-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Unduh media dari Drive</button>
           <button id="rp-drive-disconnect-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Putus / ganti akun</button>
         </div>
-        <label class="setting-row"><span class="setting-label">Hapus media lokal sesudah unggah manual<small class="rp-setting-sub">Hanya saat tombol Unggah media ke Drive ditekan dan mode Google Drive; unggah otomatis tidak menghapus berkas lokal. Media yang dihapus bisa diunduh kembali dengan tombol Unduh.</small></span><input id="rp-drive-delete-local" class="setting-checkbox" type="checkbox" checked /></label>
+        <label class="setting-row"><span class="setting-label">Hapus media lokal sesudah unggah manual<small class="rp-setting-sub">Hanya saat tombol Unggah media ke Drive ditekan dan mode Google Drive; unggah otomatis tidak menghapus berkas lokal. Media yang dihapus bisa diunduh kembali dengan tombol Unduh.</small></span><input id="rp-drive-delete-local" class="setting-checkbox" type="checkbox" /></label>
         <div class="proxy-input-row">
-          <input id="rp-drive-backup-pass" class="modal-input" type="password" autocomplete="off" placeholder="Kata sandi backup .maam" value="${escapeHtml(driveBackupPassDraft)}" ${driveBusy?"disabled":""} />
+          <input id="rp-drive-backup-pass" class="modal-input" type="password" autocomplete="off" placeholder="Kata sandi backup .maam (backup baru minimal 10 karakter)" value="${escapeHtml(driveBackupPassDraft)}" ${driveBusy?"disabled":""} />
           <button id="rp-drive-backup-btn" class="btn mini-test-btn" type="button" ${driveBusy?"disabled":""}>Backup ke Drive</button>
         </div>` : `
         <div class="modal-hint">Cara menghubungkan: buat OAuth Client ID sendiri (tipe Desktop app) di Google Cloud Console, aktifkan Google Drive API, lalu tempel di bawah. Aplikasi ini tidak membawa Client ID bawaan. Login membuka browser sistem; di HP aplikasi dijaga tetap hidup selama login, jangan tutup paksa aplikasi.</div>
@@ -32063,8 +32060,18 @@ function renderTelegramGroupsSettingsCard(
       <option value="" ${!current ? "selected" : ""}>Tidak ada di aplikasi — terjadwal</option>
       ${accountOptions.map((o) => `<option value="${escapeHtml(o.val)}" ${current && `${current.providerId}::${current.uuid}` === o.val ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")}
     </select>`;
-  const presencePill = (key: AccountKey | null | undefined, hasBot: boolean): string => {
-    const label = museTalkPresenceLabel(state, key, hasBot);
+  const presencePill = (
+    key: AccountKey | null | undefined,
+    hasBot: boolean,
+    ch: ImChannelConfig,
+    mm?: MuseTalkMember
+  ): string => {
+    const label = museTalkPresenceLabel(state, key, hasBot, {
+      inGroup: mm ? mm.inGroup !== false : true,
+      isAdmin: mm ? mm.isAdmin : true,
+      enabled: ch.enabled,
+      chatId: ch.telegramChatId ?? "",
+    });
     return `<span class="shortcut-status-pill ${label.startsWith("Ada di aplikasi — langsung") ? "ok" : ""}">${escapeHtml(label)}</span>`;
   };
   const listHtml = groups.length
@@ -32080,7 +32087,7 @@ function renderTelegramGroupsSettingsCard(
                 <div class="im-channel-item-meta">
                   <strong>${escapeHtml(mm.name.trim() || `Anggota ${idx + 1}`)}</strong>
                   ${mm.botUsername ? `<span>@${escapeHtml(mm.botUsername.replace(/^@/, ""))}</span>` : ""}
-                  ${presencePill(mm.accountKey, Boolean((mm.botToken ?? "").trim()))}
+                  ${presencePill(mm.accountKey, Boolean((mm.botToken ?? "").trim()), ch, mm)}
                   ${mm.inGroup === false ? `<span class="shortcut-status-pill err">Keluar dari grup</span>` : ""}
                   ${mm.needsManualToken && !(mm.botToken ?? "").trim() ? `<span class="shortcut-status-pill err">Token perlu dimasukkan sekali manual di Muse Talk</span>` : ""}
                 </div>
@@ -32100,10 +32107,11 @@ function renderTelegramGroupsSettingsCard(
             <button class="btn mini-test-btn primary" data-tg-group-sync="${escapeHtml(ch.id)}" type="button" ${busy ? "disabled" : ""}>${m.tgGroupBusyId === ch.id ? "Menyinkronkan…" : "Sinkronkan ulang"}</button>
             <button class="btn mini-test-btn danger" data-tg-group-delete="${escapeHtml(ch.id)}" data-tg-group-name="${escapeHtml(appGroup?.name || ch.name)}" type="button" ${busy ? "disabled" : ""}>Hapus</button>
           </div>
+          ${(ch.pendingOwnerSenderId ?? "").trim() ? `<div class="modal-hint error-hint" role="alert">Ada klaim pemilik pertama dari ID Telegram ${escapeHtml((ch.pendingOwnerSenderId ?? "").trim())}. Belum diberi akses. Konfirmasi hanya bila itu memang pemilik akun.</div><div class="bridge-actions-row"><button class="btn mini-test-btn primary" data-tg-owner-accept="${escapeHtml(ch.id)}" type="button" ${busy ? "disabled" : ""}>Konfirmasi pemilik</button><button class="btn mini-test-btn danger" data-tg-owner-reject="${escapeHtml(ch.id)}" type="button" ${busy ? "disabled" : ""}>Tolak klaim</button></div>` : ""}
           <div class="modal-hint">${ch.museTalkCoordinatorUsername ? `Bot koordinator @${escapeHtml(ch.museTalkCoordinatorUsername.replace(/^@/, ""))} · ` : ""}${ch.telegramChatId ? `Chat ID ${escapeHtml(ch.telegramChatId)}` : "Chat ID belum terdeteksi: pastikan bot koordinator admin di grup itu, lalu Sinkronkan ulang."}</div>
           <div>
             ${accountSelect(`data-tg-group-coordinator-account="${escapeHtml(ch.id)}"`, ch.museTalkCoordinatorAccount, "Koordinator — akun pasangan di aplikasi")}
-            <div class="modal-hint">${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()))}</div>
+            <div class="modal-hint">${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()), ch)}</div>
           </div>
           <div class="setting-field-head"><strong>Anggota grup (${members.filter((mm) => mm.inGroup !== false).length})</strong></div>
           ${memberRows}
@@ -32143,6 +32151,112 @@ function renderTelegramGroupsSettingsCard(
 
 /** Menu sendiri Grup Telegram di layar awal: daftar grup, tombol +
  *  tambah grup, buka grup, sinkronkan ulang, hapus. */
+type BridgeUiState = {
+  bridgeEnabled: boolean;
+  bridgePort: number;
+  bridgeMaxSteps: number;
+  bridgeRequireApproval: boolean;
+  bridgeStatus?: BrowserBridgeStatus | null;
+  bridgeSaving?: boolean;
+  bridgeMessage?: string | null;
+  error?: string;
+};
+const bridgeHomeState: BridgeUiState = {
+  bridgeEnabled: false,
+  bridgePort: 17865,
+  bridgeMaxSteps: 12,
+  bridgeRequireApproval: true,
+  bridgeStatus: null,
+  bridgeSaving: false,
+  bridgeMessage: null,
+};
+function initBridgeHomeState(state: ManagerSnapshot): void {
+  const cfg = state.settings.browserBridge;
+  bridgeHomeState.bridgeEnabled = Boolean(cfg?.enabled);
+  bridgeHomeState.bridgePort = cfg?.port && cfg.port >= 1024 ? cfg.port : 17865;
+  bridgeHomeState.bridgeMaxSteps =
+    cfg?.maxAgentSteps && cfg.maxAgentSteps >= 1 ? cfg.maxAgentSteps : 12;
+  bridgeHomeState.bridgeRequireApproval = cfg?.requireApprovalForSensitive ?? true;
+  bridgeHomeState.bridgeMessage = null;
+  bridgeHomeState.error = undefined;
+  invoke<BrowserBridgeStatus>("get_browser_bridge_status")
+    .then((st) => {
+      bridgeHomeState.bridgeStatus = st;
+      if (desktopTab === "bridge") render();
+    })
+    .catch(() => {});
+}
+/** Layar sendiri Chrome Bridge (baris halaman Saya / chip desktop),
+ *  keluar dari Pengaturan. */
+function renderChromeBridgeHome(state: ManagerSnapshot): string {
+  const b = bridgeHomeState;
+  return `
+    <div class="tg-home">
+      <div class="tg-home-head">
+        <button class="btn mini-test-btn" data-back-to-me="1" type="button">‹ Kembali</button>
+        <h2>Chrome Bridge</h2>
+        <p>Pendamping Chrome untuk mengendalikan Chrome banyak akun dari aplikasi desktop.</p>
+      </div>
+      ${b.error ? `<div class="modal-hint err-hint" role="alert">${escapeHtml(tBackend(b.error))}</div>` : ""}
+      <div class="setting-field bridge-settings-card">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("Chrome 浏览器伴侣（多账号操控 Chrome）")}</span>
+      ${(() => {
+            const st = b.bridgeStatus;
+            const badgeCls = st?.running
+              ? "ok"
+              : st?.lastError
+              ? "err"
+              : "";
+            const badgeTxt = st?.running
+              ? t("监听中 · {0} 个扩展已连接", st.connectedClients)
+              : st?.lastError
+              ? t("启动失败")
+              : t("未启用");
+            return `<span class="shortcut-status-pill ${badgeCls}" title="${escapeHtml(st?.lastError ?? "")}">${escapeHtml(badgeTxt)}</span>`;
+          })()}
+        </div>
+        <label class="setting-row" for="modal-bridge-enabled-checkbox">
+          <span class="setting-label">${tHtml("启用桌面端本地桥接服务（仅限 127.0.0.1 扩展连接）")}</span>
+          <input id="modal-bridge-enabled-checkbox" class="setting-checkbox" type="checkbox" ${b.bridgeEnabled ? "checked" : ""} ${b.bridgeSaving ? "disabled" : ""} />
+        </label>
+        <div class="bridge-grid">
+          <div>
+            <label class="bridge-sub-label" for="modal-bridge-port-input">${tHtml("本地端口（1024–65535）")}</label>
+            <input id="modal-bridge-port-input" class="modal-input" type="number" min="1024" max="65535" value="${escapeHtml(String(b.bridgePort))}" ${b.bridgeSaving ? "disabled" : ""} />
+          </div>
+          <div>
+            <label class="bridge-sub-label" for="modal-bridge-steps-input">${tHtml("自动执行最大步数（1–30）")}</label>
+            <input id="modal-bridge-steps-input" class="modal-input" type="number" min="1" max="30" value="${escapeHtml(String(b.bridgeMaxSteps))}" ${b.bridgeSaving ? "disabled" : ""} />
+          </div>
+        </div>
+        <label class="setting-row" for="modal-bridge-approval-checkbox">
+          <span class="setting-label">${tHtml("高危操作（密码框/付款/删除/提交）前人工确认")}</span>
+          <input id="modal-bridge-approval-checkbox" class="setting-checkbox" type="checkbox" ${b.bridgeRequireApproval ? "checked" : ""} ${b.bridgeSaving ? "disabled" : ""} />
+        </label>
+        <div>
+          <span class="bridge-sub-label">${tHtml("配对密钥")}</span>
+          <div class="bridge-token-row">
+            <input id="modal-bridge-token-input" class="modal-input" type="text" readonly value="${escapeHtml(state.settings.browserBridge?.token ?? "")}" placeholder="${tHtml("点击「应用并启用」自动生成")}" />
+            <button id="modal-bridge-copy-token-btn" class="btn mini-test-btn" type="button" ${!(state.settings.browserBridge?.token ?? "").trim() ? "disabled" : ""}>${tHtml("复制密钥")}</button>
+            <button id="modal-bridge-regen-token-btn" class="btn mini-test-btn" type="button" ${b.bridgeSaving ? "disabled" : ""}>${tHtml("重置密钥")}</button>
+          </div>
+        </div>
+        <div class="bridge-actions-row">
+          <button id="modal-bridge-apply-btn" class="btn mini-test-btn primary" type="button" ${b.bridgeSaving ? "disabled" : ""}>${b.bridgeSaving ? t("处理中...") : b.bridgeEnabled ? t("应用并启用") : t("保存配置")}</button>
+          <button id="modal-bridge-open-ext-btn" class="btn mini-test-btn" type="button" ${b.bridgeSaving ? "disabled" : ""}>${tHtml("一键准备扩展目录")}</button>
+          <button id="modal-bridge-copy-chrome-url-btn" class="btn mini-test-btn" type="button">${tHtml("复制 chrome://extensions")}</button>
+        </div>
+        ${b.bridgeStatus?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(b.bridgeStatus.lastError))}</div>` : ""}
+        ${b.bridgeMessage ? `<div class="modal-hint ok-hint">${escapeHtml(b.bridgeMessage)}</div>` : ""}
+        <div class="modal-hint">${tHtml(
+          "安装步骤：① 点「一键准备扩展目录」（自动定位并选中 {0} 文件夹）；② 点「复制 chrome://extensions」在 Chrome / Edge 打开并开启右上角「开发者模式」；③ 直接把选中的 {0} 文件夹拖进扩展页面（或点「加载未打包的扩展程序」选中该文件夹），再把上方端口与配对密钥填入扩展。",
+          "<code>browser-extension</code>"
+        )}</div>
+      </div>
+    </div>`;
+}
+
 function renderTelegramGroupsHome(state: ManagerSnapshot): string {
   return `
     <div class="tg-home">
@@ -32177,7 +32291,7 @@ function renderImChannelsSettingsCard(
     const pname = prov ? localizeProviderShortName(prov) : acc.providerId;
     directOptions.push({
       val: `${acc.providerId}::${acc.uuid}`,
-      label: `${pname} · ${localizeAccountAlias(acc.alias)}`,
+      label: `${pname} · ${displayAccountName(acc)}`,
     });
   }
   for (const ext of state.externalAgents) {
@@ -32508,11 +32622,16 @@ function renderImChannelsSettingsCard(
       ${listHtml}
       ${editorHtml}
       ${(() => {
-        const mt = museTalkChannelOf(state);
+        const tgChannels = (state.settings.imChannels ?? []).filter(
+          (c) => c.kind === "telegram"
+        );
+        const mt = museTalkChannelOf(state, m.tgSetupChannelId ?? null) ??
+          museTalkChannelOf(state);
         const mtBusy = saving || Boolean(m.museTalkBusy);
         const membersDraft: MuseTalkMember[] =
-          m.museTalkMembersDraft ??
-          (mt?.museTalkMembers ?? []).map((mm) => ({ ...mm }));
+          m.museTalkDraftChannelId === (mt?.id ?? null) && m.museTalkMembersDraft
+            ? m.museTalkMembersDraft
+            : (mt?.museTalkMembers ?? []).map((mm) => ({ ...mm }));
         const coordinatorUsername = (mt?.museTalkCoordinatorUsername ?? "")
           .trim()
           .replace(/^@/, "");
@@ -32543,10 +32662,8 @@ function renderImChannelsSettingsCard(
           : !(mt.telegramBotToken ?? "").trim()
             ? "Saluran Telegram sudah ada tetapi token bot koordinator masih kosong. Tempel token bot koordinator dari @BotFather pada form saluran Telegram di atas, lalu Simpan dan Hubungkan."
             : !(mt.telegramChatId ?? "").trim()
-              ? "Token bot koordinator tersimpan. Chat ID grup belum terdeteksi: aktifkan saluran Telegram, masukkan bot koordinator ke grup Muse Talk sebagai admin, kirim satu pesan apa saja di grup itu, lalu tekan Simpan dan Hubungkan — Chat ID terdeteksi otomatis."
-              : mt.museTalkTopicId
-                ? `Terhubung ke grup Telegram (Chat ID ${mt.telegramChatId})${coordinatorUsername ? `, bot koordinator @${coordinatorUsername}` : ""}. Aplikasi menyesuaikan grup yang sudah ada, tatanannya tidak diubah.`
-                : `Chat ID grup terdeteksi (${mt.telegramChatId}). Tekan Simpan dan Hubungkan untuk membaca grup dan anggotanya, tanpa mengubah tatanan grup.`;
+              ? "Token bot koordinator tersimpan. Chat ID grup belum terdeteksi: aktifkan saluran Telegram, masukkan bot koordinator ke grup Muse Talk sebagai admin, lalu tekan Simpan dan Hubungkan — grup terdeteksi dan divalidasi otomatis, tanpa pesan pancingan."
+              : `Chat ID grup terdeteksi (${mt.telegramChatId})${coordinatorUsername ? `, bot koordinator @${coordinatorUsername}` : ""}. Tekan Simpan dan Hubungkan untuk membaca grup dan anggotanya; aplikasi menyesuaikan grup yang sudah ada, tatanannya tidak diubah, aturan terpin grup yang berlaku.`;
         const memberCards = membersDraft
           .map((mm, idx) => {
             const username = (mm.botUsername ?? "").trim().replace(/^@/, "");
@@ -32566,9 +32683,9 @@ function renderImChannelsSettingsCard(
             <div class="modal-hint">${escapeHtml(memberStatus(mm))}</div>
             ${mm.lastError?.trim() ? `<div class="modal-hint error-hint" role="alert">${escapeHtml(mm.lastError.trim())}</div>` : ""}
             <div class="bridge-actions-row">
-              <button class="btn mini-test-btn primary" data-muse-talk-create-bot="${idx}" type="button" ${mtBusy || !mt || hasBot || pending || !mm.name.trim() ? "disabled" : ""}>Buat bot otomatis</button>
+              <button class="btn mini-test-btn primary" data-muse-talk-create-bot="${idx}" data-muse-talk-channel="${escapeHtml(mt?.id ?? "")}" type="button" ${mtBusy || !mt || hasBot || pending || !mm.name.trim() ? "disabled" : ""}>Buat bot otomatis</button>
               <button class="btn mini-test-btn" data-muse-talk-join-group="${escapeHtml(username)}" type="button" ${mtBusy || !username ? "disabled" : ""}>Masukkan ke grup sebagai admin</button>
-              <button class="btn mini-test-btn" data-muse-talk-instruction="${escapeHtml(mm.name.trim())}" type="button" ${mtBusy || !mm.name.trim() ? "disabled" : ""}>Salin instruksi</button>
+              <button class="btn mini-test-btn" data-muse-talk-instruction="${escapeHtml(mm.name.trim())}" data-muse-talk-channel="${escapeHtml(mt?.id ?? "")}" type="button" ${mtBusy || !mm.name.trim() ? "disabled" : ""}>Salin instruksi</button>
             </div>
             <details>
               <summary class="modal-hint">Token bot (hanya bila ditandai perlu dimasukkan sekali manual)</summary>
@@ -32584,7 +32701,8 @@ function renderImChannelsSettingsCard(
         <div class="setting-field-head">
           <strong>MUSE TALK</strong>
         </div>
-        <div class="modal-hint">Muse-nya sendiri yang terjadwal langsung mengecek grup Telegram: santai ±15 menit sekali, ada tugas cek intens tiap 1–2 menit sampai selesai. Tanpa aplikasi dibuka, tanpa server perantara. Bot saluran Telegram di atas adalah <strong>bot koordinator Muse Talk</strong> (pesan tes dan manager pembuat bot anggota; grup manual tidak diubah); tiap Muse anggota punya botnya sendiri. Tidak ada pengaturan ganda.</div>
+        ${tgChannels.length > 1 ? `<div><label class="bridge-sub-label" for="modal-muse-talk-channel-select">Grup Telegram untuk setup bot anggota</label><select id="modal-muse-talk-channel-select" class="modal-input" ${mtBusy ? "disabled" : ""}>${tgChannels.map((c) => `<option value="${escapeHtml(c.id)}" ${mt && c.id === mt.id ? "selected" : ""}>${escapeHtml(c.name)}${c.telegramChatId ? ` · Chat ID ${escapeHtml(c.telegramChatId)}` : ""}</option>`).join("")}</select></div>` : ""}
+        <div class="modal-hint">Muse-nya sendiri yang terjadwal langsung mengecek grup Telegram: santai ±15 menit sekali, ada tugas cek intens tiap 1–2 menit sampai selesai. Tanpa aplikasi dibuka, tanpa server perantara. Bot saluran Telegram di atas adalah <strong>bot koordinator Muse Talk</strong> (manager pembuat bot anggota; grup manual tidak diubah); tiap Muse anggota punya botnya sendiri. Tidak ada pengaturan ganda.</div>
         <ol class="modal-hint" style="margin:0;padding-left:20px;display:grid;gap:6px">
           <li>Tambah dan sinkronkan grup di menu <strong>Grup Telegram</strong> (tombol +), bukan di sini. Bagian ini khusus setup bot anggota dan instruksi. Aturan grup tidak diatur dari aplikasi: aturan terpin di grup manual yang berlaku, aplikasi tidak memasukkan aturan versinya.</li>
           <li>Di menu Grup Telegram, anggota otomatis masuk dari admin grup, token managed bot diambil sendiri, grup aplikasi otomatis dibuat, dan akun pasangan dipilih di sana.</li>
@@ -32598,8 +32716,8 @@ function renderImChannelsSettingsCard(
         </div>
         ${memberCards || `<div class="modal-hint">Belum ada anggota terbaca. Isi token bot koordinator dan grup Telegram di atas sekali, lalu tekan Sinkronkan ulang — semua bot admin grup otomatis masuk.</div>`}
         <div class="bridge-actions-row">
-          <button id="modal-muse-talk-connect-btn" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan dan Hubungkan</button>
-          <button id="modal-muse-talk-verify-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Verifikasi anggota</button>
+          <button id="modal-muse-talk-connect-btn" data-muse-talk-channel="${escapeHtml(mt?.id ?? "")}" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan dan Hubungkan</button>
+          <button id="modal-muse-talk-verify-btn" data-muse-talk-channel="${escapeHtml(mt?.id ?? "")}" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Verifikasi anggota</button>
         </div>
       </div>`;
       })()}
@@ -32655,12 +32773,19 @@ function bindImChannelEvents(): void {
     render();
   };
 
-  const museTalkSavedChannel = (): ImChannelConfig | null =>
-    snapshot ? museTalkChannelOf(snapshot) : null;
+  const museTalkSavedChannel = (channelId?: string | null): ImChannelConfig | null =>
+    snapshot
+      ? museTalkChannelOf(snapshot, channelId ?? tgHomeState.tgSetupChannelId ?? null) ??
+        museTalkChannelOf(snapshot)
+      : null;
 
-  const museTalkMembersDraftOf = (): MuseTalkMember[] => {
-    if (!tgHomeState.museTalkMembersDraft) {
-      const saved = museTalkSavedChannel();
+  const museTalkMembersDraftOf = (channelId?: string | null): MuseTalkMember[] => {
+    const saved = museTalkSavedChannel(channelId);
+    if (
+      !tgHomeState.museTalkMembersDraft ||
+      tgHomeState.museTalkDraftChannelId !== (saved?.id ?? null)
+    ) {
+      tgHomeState.museTalkDraftChannelId = saved?.id ?? null;
       tgHomeState.museTalkMembersDraft = (saved?.museTalkMembers ?? []).map((mm) => ({
         ...mm,
       }));
@@ -32668,34 +32793,32 @@ function bindImChannelEvents(): void {
     return tgHomeState.museTalkMembersDraft;
   };
 
-  const museTalkDraftConfig = (): ImChannelConfig | null => {
-    const saved = museTalkSavedChannel();
+  const museTalkDraftConfig = (channelId?: string | null): ImChannelConfig | null => {
+    const saved = museTalkSavedChannel(channelId);
     if (!saved) return null;
     const cfg = normalizeImChannel(saved);
     cfg.museTalkEnabled = true;
-    if (tgHomeState.museTalkCoordinatorAccountDraft !== undefined) {
-      cfg.museTalkCoordinatorAccount = tgHomeState.museTalkCoordinatorAccountDraft;
-    }
     // Aturan grup tidak disentuh aplikasi; nilai tersimpan dibiarkan apa adanya.
-    const seen = new Set<string>();
-    cfg.museTalkMembers = museTalkMembersDraftOf()
+    // Nama sama dipertahankan (identitas bot_id); batas 20 tidak
+    // memotong diam-diam — backend menolak dengan pesan jelas.
+    cfg.museTalkMembers = museTalkMembersDraftOf(saved.id)
       .map((mm) => ({ ...mm, name: mm.name.trim().slice(0, 40) }))
-      .filter((mm) => {
-        if (!mm.name || seen.has(mm.name.toLowerCase())) return false;
-        seen.add(mm.name.toLowerCase());
-        return true;
-      })
-      .slice(0, 20);
+      .filter((mm) => Boolean(mm.name));
+    if (cfg.museTalkMembers.length > 20) {
+      throw new Error(
+        `Anggota Muse Talk ${cfg.museTalkMembers.length} melebihi batas 20. Hapus anggota yang tidak dipakai dulu; tidak ada anggota yang dibuang diam-diam.`
+      );
+    }
     return cfg;
   };
 
   const runMuseTalk = async (
     command:
       | "muse_talk_connect"
-      | "muse_talk_test"
       | "muse_talk_sync_members"
       | "muse_talk_verify_members",
-    saveFirst: boolean
+    saveFirst: boolean,
+    channelId?: string | null
   ) => {
     const cur = tgHomeState;
     if (cur.museTalkBusy || cur.imSaving) return;
@@ -32704,12 +32827,14 @@ function bindImChannelEvents(): void {
     render();
     try {
       if (saveFirst) {
-        const cfg = museTalkDraftConfig();
+        const cfg = museTalkDraftConfig(channelId);
         if (!cfg) throw new Error("Belum ada saluran Telegram tersimpan.");
         await saveImChannelFromSettings(cur, cfg, "", false);
         if (cur.error) throw new Error(cur.error);
       }
-      const res = await invoke<MuseTalkStatusResult>(command, { channelId: museTalkSavedChannel()?.id ?? null });
+      const res = await invoke<MuseTalkStatusResult>(command, {
+        channelId: museTalkSavedChannel(channelId)?.id ?? null,
+      });
       if (res?.snapshot) snapshot = res.snapshot;
       if (tgHomeState === cur) {
         cur.imMessage = res?.message ?? "Muse Talk selesai.";
@@ -32756,26 +32881,6 @@ function bindImChannelEvents(): void {
     };
   };
   document
-    .querySelectorAll<HTMLSelectElement>("[data-muse-talk-member-account]")
-    .forEach((sel) => {
-      sel.addEventListener("change", () => {
-        const idx = Number(sel.dataset.museTalkMemberAccount ?? "-1");
-        const draft = museTalkMembersDraftOf();
-        if (draft[idx]) draft[idx].accountKey = parseAccountOption(sel.value);
-        render();
-      });
-    });
-  document
-    .querySelector<HTMLSelectElement>("#modal-muse-talk-coordinator-account")
-    ?.addEventListener("change", (ev) => {
-      {
-        tgHomeState.museTalkCoordinatorAccountDraft = parseAccountOption(
-          (ev.currentTarget as HTMLSelectElement).value
-        );
-        render();
-      }
-    });
-  document
     .querySelector("#modal-muse-talk-add-member-btn")
     ?.addEventListener("click", () => {
       if (tgHomeState.museTalkBusy) return;
@@ -32802,19 +32907,20 @@ function bindImChannelEvents(): void {
         const cur = tgHomeState;
         if (cur.museTalkBusy || cur.imSaving) return;
         const idx = Number(btn.dataset.museTalkCreateBot ?? "-1");
-        const memberName = museTalkMembersDraftOf()[idx]?.name.trim() ?? "";
+        const channelId = btn.dataset.museTalkChannel || null;
+        const memberName = museTalkMembersDraftOf(channelId)[idx]?.name.trim() ?? "";
         if (!memberName) return;
         cur.museTalkBusy = true;
         cur.error = undefined;
         render();
         try {
-          const cfg = museTalkDraftConfig();
+          const cfg = museTalkDraftConfig(channelId);
           if (!cfg) throw new Error("Belum ada saluran Telegram tersimpan.");
           await saveImChannelFromSettings(cur, cfg, "", false);
           if (cur.error) throw new Error(cur.error);
           const res = await invoke<MuseTalkCreateBotResult>(
             "muse_talk_create_member_bot",
-            { memberName, channelId: museTalkSavedChannel()?.id ?? null }
+            { memberName, channelId: museTalkSavedChannel(channelId)?.id ?? null }
           );
           if (res?.snapshot) snapshot = res.snapshot;
           if (tgHomeState === cur) {
@@ -32850,22 +32956,17 @@ function bindImChannelEvents(): void {
         }).catch(() => {});
       });
     });
-  document
-    .querySelector<HTMLElement>("[data-muse-talk-open-group]")
-    ?.addEventListener("click", async (ev) => {
-      const gid = (ev.currentTarget as HTMLElement).dataset.museTalkOpenGroup;
-      if (!gid) return;
-      modal = { kind: "none" };
-      viewMode = "groups";
-      mobileGroupListOpen = false;
-      render();
-      await callCommand("select_group_chat", { groupId: gid });
-    });
-  document.querySelector("#modal-muse-talk-connect-btn")?.addEventListener("click", () => {
-    void runMuseTalk("muse_talk_connect", true);
+  document.querySelector<HTMLElement>("#modal-muse-talk-connect-btn")?.addEventListener("click", (ev) => {
+    void runMuseTalk("muse_talk_connect", true, (ev.currentTarget as HTMLElement).dataset.museTalkChannel || null);
   });
-  document.querySelector("#modal-muse-talk-verify-btn")?.addEventListener("click", () => {
-    void runMuseTalk("muse_talk_verify_members", true);
+  document.querySelector<HTMLElement>("#modal-muse-talk-verify-btn")?.addEventListener("click", (ev) => {
+    void runMuseTalk("muse_talk_verify_members", true, (ev.currentTarget as HTMLElement).dataset.museTalkChannel || null);
+  });
+  document.querySelector<HTMLSelectElement>("#modal-muse-talk-channel-select")?.addEventListener("change", (ev) => {
+    tgHomeState.tgSetupChannelId = (ev.currentTarget as HTMLSelectElement).value || null;
+    tgHomeState.museTalkMembersDraft = null;
+    tgHomeState.museTalkDraftChannelId = null;
+    render();
   });
   document
     .querySelectorAll<HTMLElement>("[data-muse-talk-instruction]")
@@ -32874,10 +32975,11 @@ function bindImChannelEvents(): void {
         const cur = tgHomeState;
         if (cur.museTalkBusy) return;
         const memberName = btn.dataset.museTalkInstruction ?? "";
+        const channelId = btn.dataset.museTalkChannel || null;
         cur.museTalkBusy = true;
         render();
         try {
-          const text = await invoke<string>("muse_talk_instruction", { memberName, channelId: museTalkSavedChannel()?.id ?? null });
+          const text = await invoke<string>("muse_talk_instruction", { memberName, channelId: museTalkSavedChannel(channelId)?.id ?? null });
           await navigator.clipboard.writeText(text);
           if (tgHomeState === cur) {
             cur.error = undefined;
@@ -32897,10 +32999,6 @@ function bindImChannelEvents(): void {
       });
     });
 
-
-  document.querySelector("#modal-muse-talk-sync-members-btn")?.addEventListener("click", () => {
-    void runMuseTalk("muse_talk_sync_members", true);
-  });
 
   // Menu Grup Telegram: + tambah grup, sinkron per grup, akun pasangan.
   const tgCur = (): TgGroupUiState => tgHomeState;
@@ -33033,7 +33131,10 @@ function bindImChannelEvents(): void {
       const idx = Number(sel.dataset.tgGroupMemberIdx ?? "-1");
       const key = parseAccountOption(sel.value);
       void tgSaveBinding(cid, (cfg) => {
-        if (cfg.museTalkMembers?.[idx]) cfg.museTalkMembers[idx].accountKey = key;
+        if (cfg.museTalkMembers?.[idx]) {
+          cfg.museTalkMembers[idx].accountKey = key;
+          cfg.museTalkMembers[idx].manualUnbound = !key;
+        }
       });
     });
   });
@@ -33043,6 +33144,34 @@ function bindImChannelEvents(): void {
       const key = parseAccountOption(sel.value);
       void tgSaveBinding(cid, (cfg) => {
         cfg.museTalkCoordinatorAccount = key;
+        cfg.museTalkCoordinatorManualUnbound = !key;
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-tg-owner-accept]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.dataset.tgOwnerAccept ?? "";
+      if (!cid) return;
+      void tgSaveBinding(cid, (cfg) => {
+        const sid = (cfg.pendingOwnerSenderId ?? "").trim();
+        if (sid && !cfg.allowedSenders.includes(sid)) cfg.allowedSenders = [...cfg.allowedSenders, sid];
+        cfg.pendingOwnerSenderId = "";
+        cfg.pendingOwnerChatId = "";
+      });
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-tg-owner-reject]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = btn.dataset.tgOwnerReject ?? "";
+      if (!cid) return;
+      void tgSaveBinding(cid, (cfg) => {
+        const sid = (cfg.pendingOwnerSenderId ?? "").trim();
+        const rejected = [...(cfg.rejectedOwnerClaims ?? [])];
+        if (sid && !rejected.includes(sid)) rejected.push(sid);
+        cfg.rejectedOwnerClaims = rejected;
+        cfg.pendingOwnerSenderId = "";
+        cfg.pendingOwnerChatId = "";
       });
     });
   });

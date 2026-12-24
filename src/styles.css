@@ -16381,7 +16381,7 @@ body.wx-split-dragging {
 /* Bar kuota mengikuti persen terpakai tercetak lewat --quota-pct
    (default 0% = kosong): 100% penuh hijau, selain itu proporsional.
    Track dibuat lebih gelap agar batas bar terbaca di tema terang/gelap. */
-.wx-quota-bar.full > i,.quota-bar-fill.full,.mini-quota-fill.full,.rp-monitor-bar.full i { background: #07a653 !important; }
+.wx-quota-bar.full > i,.quota-bar-fill.full,.mini-quota-fill.full,.rp-monitor-bar.full i { background: #d92d20 !important; }
 
 /* Pesan di luar layar tidak perlu layout/paint penuh saat grup aktif.
    Anak wadah tidak boleh menyusut (flex-shrink) karena estimasi

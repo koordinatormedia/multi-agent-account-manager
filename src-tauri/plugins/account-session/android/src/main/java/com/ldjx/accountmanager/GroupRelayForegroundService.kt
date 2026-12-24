@@ -15,7 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Foreground service "Ruang saling chat" (grup a2a_relay).
+ * Foreground service grup latar belakang (semua workflow, termasuk menunggu persetujuan).
  *
  * Hanya jalan bila pengguna memilih "Tetap jalan di latar belakang"
  * di Pengaturan > Notifikasi DAN ada grup a2a yang sedang aktif
@@ -100,7 +100,7 @@ class GroupRelayForegroundService : Service() {
             if (manager.getNotificationChannel(CHANNEL_ID) != null) return
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Ruang saling chat",
+                "Grup latar belakang",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
                 description =
@@ -128,7 +128,7 @@ class GroupRelayForegroundService : Service() {
             }
             return NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
-                .setContentTitle("Remuse-pro · Ruang saling chat berjalan")
+                .setContentTitle("Remuse-pro · Grup berjalan di latar belakang")
                 .setContentText(
                     "Grup AI tetap berjalan di latar belakang. Ketuk untuk membuka.",
                 )
