@@ -1696,6 +1696,9 @@ pub struct TelegramParsedUpdate {
     pub chat_id: String,
     pub chat_type: String,
     pub message: Option<InboundMessage>,
+    /// Bot pengirim pesan grup ini (anggota tidak wajib admin);
+    /// dicatat worker sebagai anggota yang terlihat.
+    pub sender_bot: Option<(i64, String, String)>,
 }
 
 /// Update managed_bot: bot anggota baru selesai dibuat di bawah bot
@@ -1853,11 +1856,22 @@ pub fn parse_telegram_updates(
                 text,
             })
         })();
+        let sender_bot = (|| {
+            let from = message.and_then(|m| m.get("from"))
+                .or_else(|| update.get("edited_message").and_then(|m| m.get("from")))
+                .or_else(|| update.get("chat_member").and_then(|m| m.get("new_chat_member")).and_then(|m| m.get("user")))?;
+            if from.get("is_bot").and_then(|v| v.as_bool()) != Some(true) { return None; }
+            let id = from.get("id")?.as_i64()?;
+            Some((id,
+                from.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().trim_start_matches('@').to_string(),
+                from.get("first_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string()))
+        })();
         out.push(TelegramParsedUpdate {
             update_id,
             chat_id,
             chat_type,
             message: parsed,
+            sender_bot,
         });
     }
     out
@@ -4025,6 +4039,22 @@ async fn run_telegram_worker(
                             claim_owner_ref,
                         )
                         .await;
+                    // Bot anggota yang mengirim pesan di grup ini
+                    // dicatat permanen sebagai anggota terlihat; bot
+                    // anggota tidak wajib admin.
+                    if cfg.muse_talk_enabled
+                        && (parsed.chat_type == "group" || parsed.chat_type == "supergroup")
+                    {
+                        if let Some((bid, buname, bname)) = &parsed.sender_bot {
+                            if cfg.muse_talk_coordinator_bot_id != Some(*bid)
+                                && mgr.muse_talk_record_seen_bot(
+                                    &channel_id, &parsed.chat_id, *bid, buname, bname,
+                                ).await
+                            {
+                                mgr.emit_current_snapshot(&app).await;
+                            }
+                        }
+                    }
                     if learned_chat_id {
                         known_chat_id = parsed.chat_id.clone();
                         cfg.telegram_chat_id = known_chat_id.clone();
@@ -4211,6 +4241,7 @@ mod tests {
             chat_id: "-1005907753082".to_string(),
             chat_type: "supergroup".to_string(),
             message: None,
+            sender_bot: None,
         };
         let (learn, claim) = telegram_learn_decision(&cfg, "", &bot_msg);
         assert_eq!(learn.as_deref(), Some("-1005907753082"));
@@ -4221,6 +4252,7 @@ mod tests {
             chat_id: "12345".to_string(),
             chat_type: "private".to_string(),
             message: None,
+            sender_bot: None,
         };
         assert_eq!(telegram_learn_decision(&cfg, "", &dm), (None, None));
         // Parse my_chat_member membawa chat grupnya.
@@ -4717,6 +4749,7 @@ mod tests {
                     reply_token: String::new(),
                     text: "halo".to_string(),
                 }),
+                sender_bot: None,
             }
         }
 

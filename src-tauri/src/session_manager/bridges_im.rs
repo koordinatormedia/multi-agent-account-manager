@@ -405,6 +405,8 @@ struct DiscoveredAdminBot {
     bot_id: i64,
     username: String,
     display_name: String,
+    is_admin: bool,
+    source: &'static str,
 }
 
 /// Saring daftar admin grup: hanya bot, koordinator sendiri dikeluarkan,
@@ -422,9 +424,73 @@ fn parse_admin_bots(admins: &serde_json::Value, coordinator_bot_id: Option<i64>)
             .trim().trim_start_matches('@').to_string();
         let display_name = user.get("first_name").and_then(|v| v.as_str()).unwrap_or("")
             .trim().chars().take(40).collect::<String>();
-        out.push(DiscoveredAdminBot { bot_id, username, display_name });
+        out.push(DiscoveredAdminBot { bot_id, username, display_name, is_admin: true, source: "admin grup" });
     }
     out
+}
+
+
+/// Bot anggota TIDAK wajib admin (bukti screenshot Alam: 2 admin =
+/// pemilik + koordinator, Anggota 1-6 anggota biasa). Bot API tidak
+/// punya daftar anggota grup; jalur penemuan yang benar-benar ada:
+/// pengirim bot pada pesan grup (message/edited_message, termasuk
+/// reply_to_message dan pinned_message di dalam pesan), bot pada
+/// update chat_member, pesan terpin dari getChat, dan admin grup
+/// sebagai tambahan. getChatMember/getManagedBotToken hanya bisa
+/// dipakai sesudah bot_id diketahui, jadi bukan jalur penemuan.
+pub(crate) fn parse_seen_bots_from_updates(
+    updates: &serde_json::Value,
+    chat_id: &str,
+    coordinator_bot_id: Option<i64>,
+) -> Vec<DiscoveredAdminBot> {
+    let mut out: Vec<DiscoveredAdminBot> = Vec::new();
+    let Some(list) = updates.as_array() else { return out };
+    let mut push_user = |user: &serde_json::Value, out: &mut Vec<DiscoveredAdminBot>| {
+        if user.get("is_bot").and_then(|v| v.as_bool()) != Some(true) { return; }
+        let Some(bot_id) = user.get("id").and_then(|v| v.as_i64()) else { return };
+        if coordinator_bot_id == Some(bot_id) { return; }
+        if out.iter().any(|b| b.bot_id == bot_id) { return; }
+        out.push(DiscoveredAdminBot {
+            bot_id,
+            username: user.get("username").and_then(|v| v.as_str()).unwrap_or("")
+                .trim().trim_start_matches('@').to_string(),
+            display_name: user.get("first_name").and_then(|v| v.as_str()).unwrap_or("")
+                .trim().chars().take(40).collect(),
+            is_admin: false,
+            source: "pesan grup",
+        });
+    };
+    for update in list {
+        for key in ["message", "edited_message"] {
+            let Some(msg) = update.get(key) else { continue };
+            let cid = msg.get("chat").and_then(|c| c.get("id")).and_then(|v| v.as_i64())
+                .map(|n| n.to_string()).unwrap_or_default();
+            if !chat_id.is_empty() && cid != chat_id { continue; }
+            if let Some(from) = msg.get("from") { push_user(from, &mut out); }
+            if let Some(from) = msg.get("reply_to_message").and_then(|m| m.get("from")) { push_user(from, &mut out); }
+            if let Some(from) = msg.get("pinned_message").and_then(|m| m.get("from")) { push_user(from, &mut out); }
+        }
+        if let Some(cm) = update.get("chat_member") {
+            let cid = cm.get("chat").and_then(|c| c.get("id")).and_then(|v| v.as_i64())
+                .map(|n| n.to_string()).unwrap_or_default();
+            if chat_id.is_empty() || cid == chat_id {
+                if let Some(user) = cm.get("new_chat_member").and_then(|m| m.get("user")) {
+                    push_user(user, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bot pengirim pesan terpin dari respons getChat (bila ada).
+fn parse_pinned_bot(chat: &serde_json::Value, coordinator_bot_id: Option<i64>) -> Vec<DiscoveredAdminBot> {
+    let wrapped = serde_json::json!([{ "message": chat.get("pinned_message").cloned().unwrap_or(serde_json::Value::Null) }]);
+    // pinned_message adalah Message utuh; bungkus sebagai message agar
+    // pengirimnya terbaca jalur yang sama. Chat id di dalamnya sama.
+    let cid = chat.get("id").and_then(|v| v.as_i64()).map(|n| n.to_string()).unwrap_or_default();
+    parse_seen_bots_from_updates(&wrapped, &cid, coordinator_bot_id)
+        .into_iter().map(|mut b| { b.source = "pesan terpin"; b }).collect()
 }
 
 /// Koordinator sendiri wajib administrator/creator di kandidat grup.
@@ -493,7 +559,7 @@ fn merge_discovered_members(
                 if m.name.trim().is_empty() {
                     m.name = if bot.display_name.is_empty() { format!("@{}", bot.username) } else { bot.display_name.clone() };
                 }
-                m.is_admin = true;
+                m.is_admin = bot.is_admin || m.is_admin;
                 m.in_group = true;
             }
             None => {
@@ -513,7 +579,7 @@ fn merge_discovered_members(
                     name,
                     bot_id: Some(bot.bot_id),
                     bot_username: bot.username.clone(),
-                    is_admin: true,
+                    is_admin: bot.is_admin,
                     in_group: true,
                     ..Default::default()
                 });
@@ -521,23 +587,11 @@ fn merge_discovered_members(
             }
         }
     }
-    let mut left = 0usize;
-    for m in members.iter_mut() {
-        let still = m.bot_id.is_some_and(|id| discovered.iter().any(|b| b.bot_id == id))
-            || (!m.bot_username.trim().is_empty() && discovered.iter().any(|b| {
-                b.username.eq_ignore_ascii_case(m.bot_username.trim().trim_start_matches('@'))
-            }));
-        // Anggota manual yang belum punya bot belum bisa dinilai dari
-        // daftar admin; jangan tandai keluar.
-        if m.bot_id.is_none() && m.bot_username.trim().is_empty() { continue; }
-        if still {
-            m.in_group = true;
-        } else if m.in_group {
-            m.in_group = false;
-            m.is_admin = false;
-            left += 1;
-        }
-    }
+    // Ketidakhadiran di daftar admin/pesan terakhir BUKAN bukti bot
+    // keluar grup: anggota biasa tidak ada di daftar admin dan bot
+    // yang sedang diam tidak mengirim pesan. Anggota yang pernah
+    // terlihat tetap tampil; keluar hanya dari update chat_member.
+    let left = 0usize;
     (added, left, skipped_over_limit)
 }
 
@@ -1576,7 +1630,7 @@ impl SessionManager {
                     return fail(
             channel,
             format!(
-              "{name} (@{username}): Group Privacy Mode masih menyala sesudah pengaturan diterapkan. Tekan Verifikasi anggota lagi; bila bot sudah terlanjur masuk grup, keluarkan lalu masukkan lagi sebagai admin."
+              "{name} (@{username}): Group Privacy Mode masih menyala sesudah pengaturan diterapkan. Tekan Verifikasi anggota lagi; bila bot sudah terlanjur masuk grup, keluarkan lalu masukkan lagi ke grup."
             ),
           );
                 }
@@ -1657,20 +1711,22 @@ impl SessionManager {
                             "{name} (@{username}): terverifikasi, pengaturan aktif, admin grup."
                         );
                     }
+                    // Anggota biasa itu sah: bot anggota tidak wajib
+                    // admin dan tatanan grup manual tidak diubah.
                     channel.muse_talk_members[member_index].is_admin = false;
-                    return fail(
-            channel,
-            format!(
-              "{name} (@{username}): pengaturan bot aktif, tetapi bot belum admin di grup Muse Talk. Tekan Masukkan ke grup sebagai admin pada kartu {name}, pilih grupnya, lalu Verifikasi anggota lagi."
-            ),
-          );
+                    channel.muse_talk_members[member_index].in_group =
+                        status == "member" || status == "restricted";
+                    channel.muse_talk_members[member_index].last_error = String::new();
+                    return format!(
+                        "{name} (@{username}): terverifikasi, pengaturan aktif, anggota grup (tidak perlu admin)."
+                    );
                 }
                 Err(_) => {
                     channel.muse_talk_members[member_index].is_admin = false;
                     return fail(
             channel,
             format!(
-              "{name} (@{username}): pengaturan bot aktif, tetapi bot belum masuk grup Muse Talk. Tekan Masukkan ke grup sebagai admin pada kartu {name}, pilih grupnya, lalu Verifikasi anggota lagi."
+              "{name} (@{username}): pengaturan bot aktif, tetapi bot belum terbaca sebagai anggota grup Muse Talk."
             ),
           );
                 }
@@ -2153,7 +2209,30 @@ impl SessionManager {
         .await
         .map_err(|e| format!("Daftar admin grup tidak terbaca: {e}. Pastikan bot koordinator admin di grup itu, lalu Sinkronkan ulang."))?;
         let admin_total = admins.as_array().map(|a| a.len()).unwrap_or(0);
-        let discovered = parse_admin_bots(&admins, channel.muse_talk_coordinator_bot_id);
+        let mut discovered = parse_admin_bots(&admins, channel.muse_talk_coordinator_bot_id);
+        let admin_bots = discovered.len();
+        // Bot anggota tidak wajib admin: cari juga dari pesan grup yang
+        // masih di antrean update dan pesan terpin. Yang sudah pernah
+        // terlihat worker tersimpan permanen di daftar anggota, jadi
+        // pesan lama yang terkonsumsi bukan satu-satunya jalan.
+        let updates = crate::im_channel::telegram_bot_api(
+            client, &coordinator_token, "getUpdates",
+            serde_json::json!({ "limit": 100, "timeout": 0,
+                "allowed_updates": ["message", "edited_message", "chat_member", "my_chat_member", "managed_bot"] }),
+        ).await.unwrap_or(serde_json::Value::Null);
+        let mut seen_bots = 0usize;
+        for bot in parse_seen_bots_from_updates(&updates, &chat_id, channel.muse_talk_coordinator_bot_id) {
+            if !discovered.iter().any(|b| b.bot_id == bot.bot_id) { seen_bots += 1; discovered.push(bot); }
+        }
+        let mut pinned_bots = 0usize;
+        if let Ok(chat) = crate::im_channel::telegram_bot_api(
+            client, &coordinator_token, "getChat",
+            serde_json::json!({ "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id) }),
+        ).await {
+            for bot in parse_pinned_bot(&chat, channel.muse_talk_coordinator_bot_id) {
+                if !discovered.iter().any(|b| b.bot_id == bot.bot_id) { pinned_bots += 1; discovered.push(bot); }
+            }
+        }
         let discovered_total = discovered.len();
         let (added, left, skipped) = merge_discovered_members(&mut channel.muse_talk_members, &discovered);
         // Ambil token otomatis untuk anggota sinkron yang belum punya
@@ -2190,8 +2269,9 @@ impl SessionManager {
         if left > 0 { parts.push(format!("{left} tidak ada lagi di grup, ditandai keluar")); }
         if !skipped.is_empty() { parts.push(format!("{} bot anggota tidak masuk daftar karena batas 20 anggota: {}", skipped.len(), skipped.join(", "))); }
         if manual > 0 { parts.push(format!("{manual} bot bukan managed bot, tokennya perlu dimasukkan sekali manual")); }
-        if discovered_total == 0 {
-            parts.push("tidak ada bot anggota di daftar admin grup ini; periksa apakah grup yang terbaca sudah benar dan bot anggota sudah admin".to_string());
+        parts.push(format!("bot anggota ditemukan dari admin grup {admin_bots}, pesan grup {seen_bots}, pesan terpin {pinned_bots}; bot anggota tidak perlu jadi admin"));
+        if total == 0 {
+            parts.push("belum ada bot anggota yang terlihat di grup ini; sesudah aplikasi terhubung, tiap anggota cukup mengirim satu pesan di grup Telegram itu lalu tekan Sinkronkan ulang, sesudah itu anggota tersimpan permanen dan tidak perlu memancing lagi".to_string());
         }
         Ok(format!("{}).", parts.join(", ")))
     }
@@ -2389,6 +2469,49 @@ impl SessionManager {
             locked.persist_or_notify(MessageWrites::Unchanged);
         }
         (learned_chat_id, owner_whitelisted)
+    }
+
+    /// Catat permanen bot pengirim yang terlihat worker di grup
+    /// Telegram saluran ini. Bot anggota tidak wajib admin; inilah
+    /// jalan penemuan utamanya. Hanya grup yang sama dengan Chat ID
+    /// tersimpan (atau grup pertama saluran Muse Talk yang Chat ID-nya
+    /// masih kosong), bukan koordinator sendiri. Mengembalikan true
+    /// bila anggota baru masuk daftar.
+    pub(crate) async fn muse_talk_record_seen_bot(
+        &self,
+        channel_id: &str,
+        chat_id: &str,
+        bot_id: i64,
+        username: &str,
+        display_name: &str,
+    ) -> bool {
+        let mut locked = self.inner.lock().await;
+        let Some(ch) = locked.store.settings.im_channels.iter_mut().find(|c| c.id == channel_id) else {
+            return false;
+        };
+        if !ch.muse_talk_enabled || ch.muse_talk_coordinator_bot_id == Some(bot_id) {
+            return false;
+        }
+        let stored = ch.telegram_chat_id.trim().to_string();
+        if !stored.is_empty() && stored != chat_id.trim() {
+            return false;
+        }
+        if stored.is_empty() {
+            ch.telegram_chat_id = chat_id.trim().to_string();
+        }
+        let discovered = vec![DiscoveredAdminBot {
+            bot_id,
+            username: username.trim().trim_start_matches('@').to_string(),
+            display_name: display_name.trim().chars().take(40).collect(),
+            is_admin: false,
+            source: "pesan grup",
+        }];
+        let (added, _, _) = merge_discovered_members(&mut ch.muse_talk_members, &discovered);
+        if added > 0 {
+            locked.persist_or_notify(MessageWrites::Unchanged);
+            return true;
+        }
+        false
     }
 
     /// Cerminkan satu teks grup ke kanal IM yang terikat ke grup itu.
@@ -3399,7 +3522,7 @@ mod telegram_channel_state_tests {
     use super::{
         apply_telegram_cursor_update, ensure_muse_talk_app_group, merge_existing_im_channel_state,
         apply_managed_token_error, apply_managed_token_result, coordinator_is_group_admin,
-        merge_discovered_members, muse_talk_auto_match_accounts, muse_talk_bound_accounts,
+        merge_discovered_members, muse_talk_auto_match_accounts, muse_talk_bound_accounts, parse_seen_bots_from_updates,
         muse_talk_instruction_text, parse_admin_bots, pick_group_candidate, telegram_coordinator_token_taken,
         telegram_group_chat_id_taken, DiscoveredAdminBot,
         sanitize_muse_talk_members, suggest_muse_talk_bot_username, validate_muse_talk_member_bots,
@@ -3728,6 +3851,52 @@ mod telegram_channel_state_tests {
     }
 
 
+
+    #[test]
+    fn screenshot_scenario_non_admin_members_found_from_group_messages() {
+        // Persis screenshot Alam v1.0.19: grup ArsipNuswantoro,
+        // 2 admin (pemilik manusia + koordinator), Anggota 1-6 bot
+        // anggota biasa yang mengirim pesan di grup.
+        let admins = serde_json::json!([
+            {"status":"creator","user":{"id":1,"is_bot":false,"first_name":"Pemilik"}},
+            {"status":"administrator","user":{"id":100,"is_bot":true,"first_name":"Koordinator","username":"ArsipNuswantoroKoordinatorBot"}}
+        ]);
+        assert!(parse_admin_bots(&admins, Some(100)).is_empty());
+        let mut updates = Vec::new();
+        for n in 1..=6i64 {
+            updates.push(serde_json::json!({
+                "update_id": n,
+                "message": {
+                    "chat": {"id": -1005907753082i64, "type": "supergroup", "title": "ArsipNuswantoro"},
+                    "from": {"id": 100 + n, "is_bot": true,
+                             "first_name": format!("Anggota {n}"),
+                             "username": format!("ArsipNuswantoroAnggota{n}Bot")},
+                    "text": "siap"
+                }
+            }));
+        }
+        // Pesan koordinator dan manusia tidak jadi anggota.
+        updates.push(serde_json::json!({"update_id": 7, "message": {
+            "chat": {"id": -1005907753082i64, "type": "supergroup"},
+            "from": {"id": 100, "is_bot": true, "first_name": "Koordinator", "username": "ArsipNuswantoroKoordinatorBot"},
+            "text": "tugas"}}));
+        updates.push(serde_json::json!({"update_id": 8, "message": {
+            "chat": {"id": -1005907753082i64, "type": "supergroup"},
+            "from": {"id": 1, "is_bot": false, "first_name": "Pemilik"}, "text": "halo"}}));
+        let seen = parse_seen_bots_from_updates(
+            &serde_json::Value::Array(updates), "-1005907753082", Some(100));
+        assert_eq!(seen.len(), 6);
+        assert!(seen.iter().all(|b| !b.is_admin && b.source == "pesan grup"));
+        let mut members: Vec<MuseTalkMember> = Vec::new();
+        let (added, _, _) = merge_discovered_members(&mut members, &seen);
+        assert_eq!(added, 6);
+        assert_eq!(members.iter().filter(|m| m.in_group).count(), 6);
+        // Sinkron berikutnya tanpa pesan baru: anggota tetap tampil.
+        let (added2, left2, _) = merge_discovered_members(&mut members, &[]);
+        assert_eq!((added2, left2), (0, 0));
+        assert_eq!(members.iter().filter(|m| m.in_group).count(), 6);
+    }
+
     #[test]
     fn admin_bots_filtered_coordinator_and_humans_out() {
         let admins = serde_json::json!([
@@ -3766,20 +3935,21 @@ mod telegram_channel_state_tests {
             ..Default::default()
         }];
         let discovered = vec![
-            DiscoveredAdminBot { bot_id: 222, username: "Anggota1Bot".into(), display_name: "Anggota 1".into() },
-            DiscoveredAdminBot { bot_id: 333, username: "Anggota2Bot".into(), display_name: "Anggota 2".into() },
+            DiscoveredAdminBot { bot_id: 222, username: "Anggota1Bot".into(), display_name: "Anggota 1".into(), is_admin: true, source: "admin grup" },
+            DiscoveredAdminBot { bot_id: 333, username: "Anggota2Bot".into(), display_name: "Anggota 2".into(), is_admin: true, source: "admin grup" },
         ];
         let (added, left, _skipped) = merge_discovered_members(&mut members, &discovered);
-        assert_eq!((added, left), (1, 1));
+        assert_eq!((added, left), (1, 0));
         assert_eq!(members.len(), 3);
         // Ikatan + nama + token lama dipertahankan.
         assert_eq!(members[0].name, "Nama Sendiri");
         assert_eq!(members[0].account_key, Some(key));
         assert!(members[0].in_group && members[0].is_admin);
-        // Baru otomatis masuk, yang keluar ditandai tanpa dihapus.
+        // Baru otomatis masuk; yang tidak terlihat kali ini tetap
+        // tampil (anggota biasa tidak ada di daftar admin).
         assert_eq!(members[2].name, "Anggota 2");
         assert!(members[2].in_group);
-        assert!(!members[1].in_group && !members[1].is_admin);
+        assert!(members[1].in_group);
         // Sinkron ulang tidak menggandakan.
         let (added2, left2, _) = merge_discovered_members(&mut members, &discovered);
         assert_eq!((added2, left2), (0, 0));
@@ -4055,7 +4225,7 @@ mod telegram_channel_state_tests {
         let mut full: Vec<MuseTalkMember> = (0..20).map(|i| MuseTalkMember {
             name: format!("Anggota {i}"), bot_id: Some(i), in_group: true, ..Default::default()
         }).collect();
-        let discovered = vec![super::DiscoveredAdminBot { bot_id: 999, username: "LebihBot".into(), display_name: "Lebih".into() }];
+        let discovered = vec![super::DiscoveredAdminBot { bot_id: 999, username: "LebihBot".into(), display_name: "Lebih".into(), is_admin: true, source: "admin grup" }];
         let (added, _, skipped) = merge_discovered_members(&mut full, &discovered);
         assert_eq!(added, 0);
         assert_eq!(skipped, vec!["@LebihBot".to_string()]);

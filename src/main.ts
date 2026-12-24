@@ -32094,7 +32094,7 @@ function renderTelegramGroupsSettingsCard(
               </div>
               ${accountSelect(`data-tg-group-member-account="${escapeHtml(ch.id)}" data-tg-group-member-idx="${idx}"`, mm.accountKey, "Akun pasangan di aplikasi")}
             </div>`).join("")
-          : `<div class="modal-hint">Anggota belum terbaca. Tekan Sinkronkan ulang — semua bot admin grup otomatis masuk.</div>`;
+          : `<div class="modal-hint">Anggota belum terbaca. Bot anggota tidak perlu jadi admin: sesudah terhubung, tiap anggota cukup mengirim satu pesan di grup Telegram itu, lalu tekan Sinkronkan ulang. Sesudah itu anggota tersimpan permanen.</div>`;
         return `
         <div class="im-channel-editor">
           <div class="setting-field-head">
@@ -32684,7 +32684,7 @@ function renderImChannelsSettingsCard(
             ${mm.lastError?.trim() ? `<div class="modal-hint error-hint" role="alert">${escapeHtml(mm.lastError.trim())}</div>` : ""}
             <div class="bridge-actions-row">
               <button class="btn mini-test-btn primary" data-muse-talk-create-bot="${idx}" data-muse-talk-channel="${escapeHtml(mt?.id ?? "")}" type="button" ${mtBusy || !mt || hasBot || pending || !mm.name.trim() ? "disabled" : ""}>Buat bot otomatis</button>
-              <button class="btn mini-test-btn" data-muse-talk-join-group="${escapeHtml(username)}" type="button" ${mtBusy || !username ? "disabled" : ""}>Masukkan ke grup sebagai admin</button>
+              <button class="btn mini-test-btn" data-muse-talk-join-group="${escapeHtml(username)}" type="button" ${mtBusy || !username ? "disabled" : ""}>Masukkan ke grup</button>
               <button class="btn mini-test-btn" data-muse-talk-instruction="${escapeHtml(mm.name.trim())}" data-muse-talk-channel="${escapeHtml(mt?.id ?? "")}" type="button" ${mtBusy || !mm.name.trim() ? "disabled" : ""}>Salin instruksi</button>
             </div>
             <details>
@@ -32714,7 +32714,7 @@ function renderImChannelsSettingsCard(
           <strong>Anggota Muse (otomatis dari admin grup, maks 20)</strong>
           <button id="modal-muse-talk-add-member-btn" class="btn mini-test-btn" type="button" ${mtBusy || membersDraft.length >= 20 ? "disabled" : ""}>Tambah anggota</button>
         </div>
-        ${memberCards || `<div class="modal-hint">Belum ada anggota terbaca. Isi token bot koordinator dan grup Telegram di atas sekali, lalu tekan Sinkronkan ulang — semua bot admin grup otomatis masuk.</div>`}
+        ${memberCards || `<div class="modal-hint">Belum ada anggota terbaca. Isi token bot koordinator dan grup Telegram di atas sekali, lalu tekan Sinkronkan ulang — bot anggota yang terlihat di grup otomatis masuk, tidak perlu jadi admin.</div>`}
         <div class="bridge-actions-row">
           <button id="modal-muse-talk-connect-btn" data-muse-talk-channel="${escapeHtml(mt?.id ?? "")}" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan dan Hubungkan</button>
           <button id="modal-muse-talk-verify-btn" data-muse-talk-channel="${escapeHtml(mt?.id ?? "")}" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Verifikasi anggota</button>
