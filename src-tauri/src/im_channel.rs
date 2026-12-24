@@ -2382,7 +2382,8 @@ impl ImChannelRuntime {
             // anggota dikirim memakai bot pasangannya sendiri tanpa
             // label nama; selain itu bot koordinator berlabel.
             let bound_token = telegram_bound_bot_token(cfg, sender);
-            let target_text = if bound_token.is_some() {
+            let has_bound_token = bound_token.is_some();
+            let target_text = if has_bound_token {
               strip_mirror_sender_label(text)
             } else {
               text.to_string()
@@ -2426,7 +2427,7 @@ impl ImChannelRuntime {
             };
             // Cadangan: bila bot pasangan gagal, koordinator mengirim
             // berlabel nama asli agar pesan tidak hilang.
-            let fallback = if bound_token.is_some()
+            let fallback = if has_bound_token
                 && !cfg.telegram_bot_token.trim().is_empty()
                 && !chat_id.is_empty()
             {
@@ -4704,6 +4705,7 @@ mod tests {
             TelegramParsedUpdate {
                 update_id: 1,
                 chat_id: chat_id.to_string(),
+                chat_type: if chat_id.starts_with('-') { "supergroup".to_string() } else { "private".to_string() },
                 message: Some(InboundMessage {
                     channel_id: "ch1".to_string(),
                     channel_name: "Telegram".to_string(),

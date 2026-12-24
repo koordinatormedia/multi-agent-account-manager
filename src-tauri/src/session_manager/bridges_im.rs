@@ -721,50 +721,103 @@ fn muse_talk_auto_match_accounts(
         }
     }
     let free: Vec<&(AccountKey, String)> = candidates.iter().filter(|(k, _)| !used.contains(k)).collect();
-    let name_match = |slot: &Slot, alias: &str| -> bool {
+    // Skor kecocokan: persis (3) > nomor AkunN<->AnggotaN (2) >
+    // nama terkandung di username bot (1). Tanpa skor, alias grup
+    // seperti "Arsip" cocok ke SEMUA username bot (semuanya memuat
+    // nama grup) sehingga tidak ada pasangan yang unik dan tidak
+    // ada yang terikat sama sekali.
+    let score = |slot: &Slot, alias: &str| -> u8 {
         let a = norm(alias);
-        if a.len() < 3 { return false; }
-        slot.ids.iter().map(|v| norm(v)).filter(|v| !v.is_empty())
-            .any(|id| id == a || id.contains(&a))
-    };
-    // Pasangan nomor AkunN <-> AnggotaN hanya bila nama tidak cocok
-    // (nama aplikasi Alam Akun1/Akun2/Akun4, anggota Anggota 1-6).
-    let matches = |slot: &Slot, alias: &str| -> bool {
-        name_match(slot, alias)
-            || (slot.number.is_some() && trailing_number(alias.trim()) == slot.number)
+        if a.len() < 3 { return 0; }
+        let mut best = 0u8;
+        for id in slot.ids.iter().map(|v| norm(v)).filter(|v| !v.is_empty()) {
+            if id == a { best = best.max(3); }
+            else if id.contains(&a) { best = best.max(1); }
+        }
+        if slot.number.is_some() && trailing_number(alias.trim()) == slot.number {
+            best = best.max(2);
+        }
+        best
     };
     let mut matched = 0usize;
-    // Ulangi sampai tidak ada pasangan unik baru (mengikat satu
-    // pasangan bisa membuat pasangan lain menjadi unik).
     loop {
-        let mut progress = false;
+        // Pasangan terbaik yang unik dua arah pada skor tertingginya.
+        let mut best_pair: Option<(u8, usize, AccountKey)> = None;
         for si in 0..slots.len() {
-            let slot = slots[si].clone();
-            let hits: Vec<AccountKey> = free.iter()
-                .filter(|(k, alias)| !used.contains(k) && matches(&slot, alias))
-                .map(|(k, _)| k.clone()).collect();
-            if hits.len() != 1 { continue; }
-            let key = &hits[0];
-            // Unik dari sisi akun: tidak ada slot lain yang cocok.
-            let slot_hits = slots.iter().enumerate()
-                .filter(|(oi, other)| {
-                    *oi != si && free.iter().any(|(k, alias)| k == key && matches(other, alias))
-                })
-                .count();
-            if slot_hits > 0 { continue; }
-            used.push(key.clone());
-            match slot.member {
-                None => channel.muse_talk_coordinator_account = Some(key.clone()),
-                Some(i) => channel.muse_talk_members[i].account_key = Some(key.clone()),
+            let slot = &slots[si];
+            let mut hits: Vec<(u8, AccountKey)> = free.iter()
+                .filter(|(k, _)| !used.contains(k))
+                .map(|(k, alias)| (score(slot, alias), k.clone()))
+                .filter(|(sc, _)| *sc > 0)
+                .collect();
+            if hits.is_empty() { continue; }
+            hits.sort_by(|x, y| y.0.cmp(&x.0));
+            let top = hits[0].0;
+            if hits.iter().filter(|(sc, _)| *sc == top).count() != 1 { continue; }
+            let key = hits[0].1.clone();
+            // Unik dari sisi akun pada skor yang sama atau lebih
+            // tinggi; slot koordinator menang atas slot anggota untuk
+            // kecocokan nama grup (skor 1), karena nama akun grup
+            // adalah akun koordinatornya.
+            let rival = slots.iter().enumerate().any(|(oi, other)| {
+                if oi == si { return false; }
+                let alias = free.iter().find(|(k, _)| *k == key).map(|(_, a)| a.as_str()).unwrap_or("");
+                let osc = score(other, alias);
+                osc > top || (osc == top && !(slot.member.is_none() && other.member.is_some()))
+            });
+            if rival { continue; }
+            if best_pair.as_ref().map(|(bsc, _, _)| top > *bsc).unwrap_or(true) {
+                best_pair = Some((top, si, key));
             }
-            slots.remove(si);
-            matched += 1;
-            progress = true;
-            break;
         }
-        if !progress { break; }
+        let Some((_, si, key)) = best_pair else { break };
+        let slot = slots.remove(si);
+        used.push(key.clone());
+        match slot.member {
+            None => channel.muse_talk_coordinator_account = Some(key),
+            Some(i) => channel.muse_talk_members[i].account_key = Some(key),
+        }
+        matched += 1;
     }
     matched
+}
+
+/// Token koordinator sudah dipakai saluran Telegram LAIN? Satu bot
+/// koordinator hanya untuk satu grup; saluran itu sendiri dan token
+/// kosong tidak dihitung dobel.
+fn telegram_coordinator_token_taken(
+    channels: &[crate::storage::ImChannelConfig],
+    own_id: &str,
+    token: &str,
+) -> bool {
+    let token = token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    channels.iter().any(|c| {
+        c.id != own_id
+            && c.kind == crate::storage::ImChannelKind::Telegram
+            && c.telegram_bot_token.trim() == token
+    })
+}
+
+/// Chat ID grup sudah dipakai saluran Telegram LAIN? Satu grup hanya
+/// satu pintu sinkron; saluran itu sendiri dan Chat ID kosong (belum
+/// terdeteksi) tidak dihitung dobel.
+fn telegram_group_chat_id_taken(
+    channels: &[crate::storage::ImChannelConfig],
+    own_id: &str,
+    chat_id: &str,
+) -> bool {
+    let chat_id = chat_id.trim();
+    if chat_id.is_empty() {
+        return false;
+    }
+    channels.iter().any(|c| {
+        c.id != own_id
+            && c.kind == crate::storage::ImChannelKind::Telegram
+            && c.telegram_chat_id.trim() == chat_id
+    })
 }
 
 /// Buat grup aplikasi hasil sinkron Muse Talk, atau pakai yang sudah
@@ -776,6 +829,7 @@ fn ensure_muse_talk_app_group(
     telegram_chat_id: &str,
     group_name: &str,
     members: Vec<AccountKey>,
+    previous_bound: &[AccountKey],
     coordinator: Option<AccountKey>,
     now_ms: u64,
     new_id: String,
@@ -791,8 +845,9 @@ fn ensure_muse_talk_app_group(
         .find(|g| g.telegram_chat_id.as_deref() == Some(telegram_chat_id))
     {
         g.name = name;
-        // Anggota manual grup aplikasi tidak dihapus sinkron: gabung
-        // anggota lama + akun terikat hasil sinkron.
+        // Ikatan lama yang sudah lepas dibuang, tetapi anggota manual
+        // grup aplikasi (tidak pernah terikat sinkron) tidak dihapus.
+        g.members.retain(|k| members.contains(k) || !previous_bound.contains(k));
         for k in members {
             if !g.members.contains(&k) { g.members.push(k); }
         }
@@ -1666,6 +1721,10 @@ impl SessionManager {
                 .map(|a| (AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() }, a.alias.clone()))
                 .chain(locked.store.external_agents.iter().map(|e| (e.account_key(), e.name.clone())))
                 .collect();
+            let previous_bound: Vec<AccountKey> = locked.store.settings.im_channels.iter()
+                .find(|c| c.id == channel.id)
+                .map(|stored| muse_talk_bound_accounts(stored, |_| true))
+                .unwrap_or_default();
             muse_talk_auto_match_accounts(channel, &candidates);
             let members = muse_talk_bound_accounts(channel, |key| {
                 locked.store.accounts.iter().any(|a| {
@@ -1686,6 +1745,7 @@ impl SessionManager {
                 &chat_id,
                 group_name,
                 members,
+                &previous_bound,
                 coordinator,
                 now_ms(),
                 Uuid::new_v4().hyphenated().to_string(),
@@ -3340,7 +3400,8 @@ mod telegram_channel_state_tests {
         apply_telegram_cursor_update, ensure_muse_talk_app_group, merge_existing_im_channel_state,
         apply_managed_token_error, apply_managed_token_result, coordinator_is_group_admin,
         merge_discovered_members, muse_talk_auto_match_accounts, muse_talk_bound_accounts,
-        muse_talk_instruction_text, pick_group_candidate, telegram_coordinator_token_taken,
+        muse_talk_instruction_text, parse_admin_bots, pick_group_candidate, telegram_coordinator_token_taken,
+        telegram_group_chat_id_taken, DiscoveredAdminBot,
         sanitize_muse_talk_members, suggest_muse_talk_bot_username, validate_muse_talk_member_bots,
     };
     use crate::storage::{ImChannelConfig, MuseTalkMember};
@@ -3863,6 +3924,7 @@ mod telegram_channel_state_tests {
             "-100111",
             "ArsipNuswantoro",
             members,
+            &[],
             Some(key("koord")),
             1000,
             "grup-1".into(),
@@ -3887,6 +3949,7 @@ mod telegram_channel_state_tests {
             "-100111",
             "ArsipNuswantoro",
             members2,
+            &[key("koord"), key("u1")],
             Some(key("koord")),
             2000,
             "grup-2".into(),
@@ -3904,6 +3967,7 @@ mod telegram_channel_state_tests {
             "-100222",
             "Grup Lain",
             vec![],
+            &[],
             None,
             3000,
             "grup-3".into(),

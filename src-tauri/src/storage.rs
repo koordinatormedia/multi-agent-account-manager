@@ -4139,8 +4139,8 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_cue_role_uuid, migrate_from_value, parse_cue_role_uuid, GroupWorkflowMode,
-        STORE_VERSION,
+        format_cue_role_uuid, migrate_from_value, parse_cue_role_uuid, AccountApprovalMode,
+        EffectiveApprovalMode, GroupReplyTask, GroupWorkflowMode, STORE_VERSION,
     };
     use serde_json::json;
 
