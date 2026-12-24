@@ -3317,7 +3317,26 @@ let optimisticSwitching: AccountKey | null = null;
 let busy = false;
 let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
-type MobileTab = "messages" | "contacts" | "monitor" | "me";
+type MobileTab = "messages" | "telegram" | "contacts" | "monitor" | "me";
+/** Keadaan UI menu Grup Telegram di layar awal; datanya satu tempat
+ *  (saluran Telegram di snapshot), sama dengan kartu di Pengaturan. */
+type TgGroupUiState = {
+  imSaving?: boolean;
+  museTalkBusy?: boolean;
+  tgGroupAdding?: boolean;
+  tgGroupTokenDraft?: string;
+  tgGroupChatIdDraft?: string;
+  tgGroupBusyId?: string | null;
+  tgGroupMessage?: string | null;
+  imStatuses?: ImChannelRuntimeStatus[];
+  imMessage?: string | null;
+  imEditing?: ImChannelConfig | null;
+  imWechatQr?: ImWechatQrStartResult | null;
+  imWechatQrStatus?: string | null;
+  imWechatQrPolling?: boolean;
+  error?: string;
+};
+const tgHomeState: TgGroupUiState = {};
 let mobileTab: MobileTab = "messages";
 let mobileQuickMenuOpen = false;
 let mobileContactQuery = "";
@@ -5530,6 +5549,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         ${renderAppLogoSvg("glass-topbar-brand-img")}
         <span class="glass-topbar-title">Remuse-pro</span>
         <div class="lg-topbar-nav-chips">
+          <button class="lg-topbar-chip ${desktopTab === "telegram" ? "active" : ""}" data-desktop-tab="telegram" type="button">Grup Telegram</button>
           <button class="lg-topbar-chip ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" type="button">${tHtml("通讯录")}</button>
           <button class="lg-topbar-chip ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" type="button">${tHtml("代理池")}</button>
           <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
@@ -6417,6 +6437,8 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
   let bodyHtml = "";
   if (extTab && extCtx) {
     bodyHtml = extTab.renderList(extCtx);
+  } else if (desktopTab === "telegram") {
+    bodyHtml = renderTelegramGroupsHome(state);
   } else if (desktopTab === "chats") {
     bodyHtml = renderDesktopChatsTab(state, desktopSearchQuery);
   } else if (desktopTab === "contacts") {
@@ -18911,6 +18933,8 @@ function render(): void {
       const mobileBodyHtml =
         mobileTab === "messages"
           ? renderMobileMessagesTab(snapshot)
+          : mobileTab === "telegram"
+            ? renderTelegramGroupsHome(snapshot)
           : mobileTab === "me"
             ? renderMobileMeTab(snapshot)
             : mobileTab === "monitor"
@@ -18931,6 +18955,10 @@ function render(): void {
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
               <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("消息")}</span>
+            </button>
+            <button class="mobile-nav-item ${mobileTab === "telegram" ? "active" : ""}" data-mobile-tab="telegram" type="button">
+              <span class="mobile-nav-icon">${ICON_GROUP}</span>
+              <span class="mobile-nav-label">Telegram</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "contacts" ? "active" : ""}" data-mobile-tab="contacts" type="button">
               <span class="mobile-nav-icon">${ICON_CONTACTS}</span>
@@ -32003,7 +32031,7 @@ function museTalkAccountOptions(state: ManagerSnapshot): { val: string; label: s
  *  akun pasangan, buka grup, dan sinkronkan ulang per grup. Data grup
  *  disimpan satu tempat (saluran Telegram), menu ini pintunya. */
 function renderTelegramGroupsSettingsCard(
-  m: Extract<ModalMode, { kind: "settings" }>,
+  m: TgGroupUiState,
   state: ManagerSnapshot
 ): string {
   const groups = (state.settings.imChannels ?? []).filter((c) => c.kind === "telegram");
@@ -32098,6 +32126,20 @@ function renderTelegramGroupsSettingsCard(
       ${addHtml}
       ${listHtml}
       ${m.tgGroupMessage ? `<div class="modal-hint ok-hint">${escapeHtml(m.tgGroupMessage)}</div>` : ""}
+    </div>`;
+}
+
+/** Menu sendiri Grup Telegram di layar awal: daftar grup, tombol +
+ *  tambah grup, buka grup, sinkronkan ulang, hapus. */
+function renderTelegramGroupsHome(state: ManagerSnapshot): string {
+  return `
+    <div class="tg-home">
+      <div class="tg-home-head">
+        <h2>Grup Telegram</h2>
+        <p>Tekan + untuk tambah grup, sisanya otomatis.</p>
+      </div>
+      ${tgHomeState.error ? `<div class="modal-hint err-hint">${escapeHtml(tgHomeState.error)}</div>` : ""}
+      ${renderTelegramGroupsSettingsCard(tgHomeState, state)}
     </div>`;
 }
 
@@ -32559,7 +32601,7 @@ function renderImChannelsSettingsCard(
 }
 
 async function saveImChannelFromSettings(
-  cur: Extract<ModalMode, { kind: "settings" }>,
+  cur: TgGroupUiState,
   cfg: ImChannelConfig,
   noticeMsg: string,
   closeEditor: boolean
@@ -32582,8 +32624,7 @@ async function saveImChannelFromSettings(
         cur.imWechatQrPolling = false;
       }
       window.setTimeout(() => {
-        if (modal !== cur || modal.kind !== "settings") return;
-        void refreshImChannelStatuses(cur);
+        if (modal.kind === "settings" && modal === cur) void refreshImChannelStatuses(modal);
       }, 500);
     }
   } catch (err) {
@@ -32880,9 +32921,10 @@ function bindImChannelEvents(): void {
   });
 
   // Menu Grup Telegram: + tambah grup, sinkron per grup, akun pasangan.
+  const tgCur = (): TgGroupUiState => (modal.kind === "settings" ? modal : tgHomeState);
   const tgSyncChannel = async (channelId: string): Promise<void> => {
-    const cur = modal;
-    if (cur.kind !== "settings" || cur.museTalkBusy || cur.imSaving) return;
+    const cur = tgCur();
+    if (cur.museTalkBusy || cur.imSaving) return;
     cur.museTalkBusy = true;
     cur.tgGroupBusyId = channelId;
     cur.error = undefined;
@@ -32890,38 +32932,35 @@ function bindImChannelEvents(): void {
     try {
       const res = await invoke<MuseTalkStatusResult>("muse_talk_sync_members", { channelId });
       if (res?.snapshot) snapshot = res.snapshot;
-      if (modal === cur) cur.tgGroupMessage = res?.message ?? "Grup Telegram tersinkron.";
+      cur.tgGroupMessage = res?.message ?? "Grup Telegram tersinkron.";
     } catch (err) {
-      if (modal === cur) cur.error = String(err);
+      cur.error = String(err);
     } finally {
-      if (modal === cur) {
-        cur.museTalkBusy = false;
-        cur.tgGroupBusyId = null;
-        render();
-      }
+      cur.museTalkBusy = false;
+      cur.tgGroupBusyId = null;
+      render();
     }
   };
   document.querySelector("#modal-tg-group-add-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings") return;
-    modal.tgGroupAdding = true;
+    tgCur().tgGroupAdding = true;
     render();
   });
   document.querySelector("#modal-tg-group-add-cancel-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings") return;
-    modal.tgGroupAdding = false;
-    modal.tgGroupTokenDraft = "";
-    modal.tgGroupChatIdDraft = "";
+    const cur = tgCur();
+    cur.tgGroupAdding = false;
+    cur.tgGroupTokenDraft = "";
+    cur.tgGroupChatIdDraft = "";
     render();
   });
   document.querySelector<HTMLInputElement>("#modal-tg-group-token-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings") modal.tgGroupTokenDraft = (ev.currentTarget as HTMLInputElement).value;
+    tgCur().tgGroupTokenDraft = (ev.currentTarget as HTMLInputElement).value;
   });
   document.querySelector<HTMLInputElement>("#modal-tg-group-chat-id-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings") modal.tgGroupChatIdDraft = (ev.currentTarget as HTMLInputElement).value;
+    tgCur().tgGroupChatIdDraft = (ev.currentTarget as HTMLInputElement).value;
   });
   document.querySelector("#modal-tg-group-add-sync-btn")?.addEventListener("click", async () => {
-    const cur = modal;
-    if (cur.kind !== "settings" || !snapshot || cur.imSaving || cur.museTalkBusy) return;
+    const cur = tgCur();
+    if (!snapshot || cur.imSaving || cur.museTalkBusy) return;
     const token = (cur.tgGroupTokenDraft ?? "").trim();
     const chatId = (cur.tgGroupChatIdDraft ?? "").trim();
     if (!token) {
@@ -32968,6 +33007,8 @@ function bindImChannelEvents(): void {
       const gid = btn.dataset.tgGroupOpen;
       if (!gid) return;
       modal = { kind: "none" };
+      mobileTab = "messages";
+      desktopTab = "chats";
       viewMode = "groups";
       mobileGroupListOpen = false;
       render();
@@ -32976,8 +33017,8 @@ function bindImChannelEvents(): void {
   });
   document.querySelectorAll<HTMLElement>("[data-tg-group-delete]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const cur = modal;
-      if (cur.kind !== "settings" || cur.imSaving || cur.museTalkBusy) return;
+      const cur = tgCur();
+      if (cur.imSaving || cur.museTalkBusy) return;
       const cid = btn.dataset.tgGroupDelete ?? "";
       const name = btn.dataset.tgGroupName ?? "Grup Telegram";
       if (!cid) return;
@@ -32988,20 +33029,18 @@ function bindImChannelEvents(): void {
       try {
         const res = await invoke<ImChannelSaveResponse>("delete_im_channel", { channelId: cid });
         snapshot = res.snapshot;
-        if (modal === cur) {
-          cur.imStatuses = res.statuses;
-          cur.tgGroupMessage = `Grup Telegram "${name}" sudah dihapus.`;
-        }
+        cur.imStatuses = res.statuses;
+        cur.tgGroupMessage = `Grup Telegram "${name}" sudah dihapus.`;
       } catch (err) {
-        if (modal === cur) cur.error = String(err);
+        cur.error = String(err);
       } finally {
-        if (modal === cur) { cur.imSaving = false; render(); }
+        cur.imSaving = false; render();
       }
     });
   });
   const tgSaveBinding = async (channelId: string, mutate: (cfg: ImChannelConfig) => void): Promise<void> => {
-    const cur = modal;
-    if (cur.kind !== "settings" || !snapshot || cur.imSaving || cur.museTalkBusy) return;
+    const cur = tgCur();
+    if (!snapshot || cur.imSaving || cur.museTalkBusy) return;
     const found = (snapshot.settings.imChannels ?? []).find((c) => c.id === channelId);
     if (!found) return;
     const cfg = normalizeImChannel(found);

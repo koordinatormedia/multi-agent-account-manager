@@ -7,7 +7,7 @@ const fe = new Set();
 for (const re of [
   /invoke(?:<[^>]*>)?\(\s*"([a-z0-9_]+)"/g,
   /runMuseTalk\(\s*"([a-z0-9_]+)"/g,
-  /\|\s*"((?:muse_talk|im_channel|group_chat|telegram)[a-z0-9_]*)"/g,
+  /\|\s*"((?:muse_talk|im_channel|group_chat|telegram)_[a-z0-9_]+)"/g,
 ]) {
   for (const m of main.matchAll(re)) fe.add(m[1]);
 }

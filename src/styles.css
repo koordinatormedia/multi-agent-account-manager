@@ -16424,3 +16424,8 @@ body.wx-split-dragging {
 .chat-new-message-pill:hover { background: var(--card-hover); }
 .chat-new-message-pill:active { background: var(--primary-soft); }
 .chat-new-message-pill[hidden] { display: none; }
+
+/* Menu sendiri Grup Telegram di layar awal */
+.tg-home { padding: 16px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+.tg-home-head h2 { margin: 0; font-size: 20px; }
+.tg-home-head p { margin: 4px 0 0; opacity: .75; }
