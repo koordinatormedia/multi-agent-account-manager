@@ -12590,8 +12590,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
-          <div class="modal-title">${tHtml("删除群聊「{0}」", escapeHtml(modal.group.name))}</div>
-          <div class="modal-desc">${tHtml("将删除该群聊及本地群聊记录。各成员账号与原生网页历史不受影响。")}</div>
+          <div class="modal-title">Hapus grup "${escapeHtml(modal.group.name)}"?</div>
+          <div class="modal-desc">Grup ini dan riwayatnya di aplikasi dihapus. Akun anggota tidak dihapus.</div>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn danger" type="button">${tHtml("确认删除")}</button>
@@ -15071,7 +15071,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                                 </div>
                               ` : ""}
                               <button class="action-icon-btn" data-edit-group-id="${escapeHtml(g.id)}" title="${tHtml("编辑群成员与名称")}" type="button">${ICON_EDIT}</button>
-                              <button class="action-icon-btn danger" data-delete-group-id="${escapeHtml(g.id)}" title="${tHtml("删除群聊")}" type="button">${ICON_TRASH}</button>
+                              <button class="action-icon-btn danger" data-delete-group-id="${escapeHtml(g.id)}" title="Hapus grup" type="button">${ICON_TRASH} Hapus</button>
                             </div>
                           </div>
                         `;
@@ -32050,17 +32050,22 @@ function renderTelegramGroupsSettingsCard(
             <strong>${escapeHtml(appGroup?.name || ch.name)}</strong>
             <span class="shortcut-status-pill ${ch.enabled ? "ok" : ""}">${ch.enabled ? "Aktif" : "Nonaktif"}</span>
           </div>
-          <div class="modal-hint">${ch.museTalkCoordinatorUsername ? `Bot koordinator @${escapeHtml(ch.museTalkCoordinatorUsername.replace(/^@/, ""))} · ` : ""}${ch.telegramChatId ? `Chat ID ${escapeHtml(ch.telegramChatId)}` : "Chat ID belum terdeteksi: kirim satu pesan di grup Telegram itu, lalu Sinkronkan ulang."}${appGroup ? ` · Grup aplikasi: ${escapeHtml(appGroup.name)} (${appGroup.members.length} akun terikat)` : " · Grup aplikasi belum dibuat, Sinkronkan ulang membuatnya otomatis."}</div>
-          <div>
-            ${accountSelect(`data-tg-group-coordinator-account="${escapeHtml(ch.id)}"`, ch.museTalkCoordinatorAccount, "Akun koordinator di aplikasi")}
-            <div class="modal-hint">${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()))}</div>
-          </div>
-          <div class="setting-field-head"><strong>Anggota (${members.filter((mm) => mm.inGroup !== false).length})</strong></div>
-          ${memberRows}
+          <div class="modal-hint">${members.filter((mm) => mm.inGroup !== false).length} anggota${appGroup ? ` · grup aplikasi siap (${appGroup.members.length} akun langsung)` : " · tekan Sinkronkan ulang, grup aplikasi dibuat otomatis"}</div>
           <div class="bridge-actions-row">
             ${appGroup ? `<button class="btn mini-test-btn primary" data-tg-group-open="${escapeHtml(appGroup.id)}" type="button">Buka grup</button>` : ""}
             <button class="btn mini-test-btn primary" data-tg-group-sync="${escapeHtml(ch.id)}" type="button" ${busy ? "disabled" : ""}>${m.tgGroupBusyId === ch.id ? "Menyinkronkan…" : "Sinkronkan ulang"}</button>
+            <button class="btn mini-test-btn danger" data-tg-group-delete="${escapeHtml(ch.id)}" data-tg-group-name="${escapeHtml(appGroup?.name || ch.name)}" type="button" ${busy ? "disabled" : ""}>Hapus</button>
           </div>
+          <details>
+            <summary class="modal-hint">Lanjutan</summary>
+            <div class="modal-hint">${ch.museTalkCoordinatorUsername ? `Bot koordinator @${escapeHtml(ch.museTalkCoordinatorUsername.replace(/^@/, ""))} · ` : ""}${ch.telegramChatId ? `Chat ID ${escapeHtml(ch.telegramChatId)}` : "Chat ID belum terdeteksi: kirim satu pesan di grup Telegram itu, lalu Sinkronkan ulang."}</div>
+            <div>
+              ${accountSelect(`data-tg-group-coordinator-account="${escapeHtml(ch.id)}"`, ch.museTalkCoordinatorAccount, "Akun koordinator di aplikasi")}
+              <div class="modal-hint">${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()))}</div>
+            </div>
+            <div class="setting-field-head"><strong>Anggota (${members.filter((mm) => mm.inGroup !== false).length})</strong></div>
+            ${memberRows}
+          </details>
         </div>`;
       }).join("")
     : `<div class="modal-hint">Belum ada grup Telegram. Tekan + di atas, masukkan token bot koordinator dan grupnya sekali, lalu Sinkronkan — anggota otomatis masuk dan grup aplikasi otomatis dibuat.</div>`;
@@ -32072,11 +32077,12 @@ function renderTelegramGroupsSettingsCard(
           <label class="bridge-sub-label" for="modal-tg-group-token-input">Token bot koordinator</label>
           <input id="modal-tg-group-token-input" class="modal-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Token bot koordinator dari @BotFather" value="${escapeHtml(m.tgGroupTokenDraft ?? "")}" ${busy ? "disabled" : ""} />
         </div>
-        <div>
-          <label class="bridge-sub-label" for="modal-tg-group-chat-id-input">Chat ID grup (boleh kosong)</label>
+        <div class="modal-hint">Bot koordinator harus admin di grup Telegram itu. Tekan Sinkronkan, sisanya otomatis: grup terdeteksi, anggota masuk, grup aplikasi dibuat, akun pasangan dicocokkan dari nama.</div>
+        <details>
+          <summary class="modal-hint">Lanjutan</summary>
+          <label class="bridge-sub-label" for="modal-tg-group-chat-id-input">Chat ID grup (boleh kosong, terdeteksi otomatis)</label>
           <input id="modal-tg-group-chat-id-input" class="modal-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Kosongkan: kirim satu pesan di grup, terdeteksi otomatis" value="${escapeHtml(m.tgGroupChatIdDraft ?? "")}" ${busy ? "disabled" : ""} />
-        </div>
-        <div class="modal-hint">Bot koordinator harus admin di grup Telegram itu. Sesudah Sinkronkan, semua bot admin otomatis jadi anggota, token managed bot diambil sendiri, dan grup aplikasi otomatis dibuat.</div>
+        </details>
         <div class="bridge-actions-row">
           <button id="modal-tg-group-add-sync-btn" class="btn mini-test-btn primary" type="button" ${busy ? "disabled" : ""}>Sinkronkan</button>
           <button id="modal-tg-group-add-cancel-btn" class="btn mini-test-btn" type="button" ${busy ? "disabled" : ""}>Batal</button>
@@ -32966,6 +32972,31 @@ function bindImChannelEvents(): void {
       mobileGroupListOpen = false;
       render();
       await callCommand("select_group_chat", { groupId: gid });
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-tg-group-delete]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "settings" || cur.imSaving || cur.museTalkBusy) return;
+      const cid = btn.dataset.tgGroupDelete ?? "";
+      const name = btn.dataset.tgGroupName ?? "Grup Telegram";
+      if (!cid) return;
+      if (!window.confirm(`Hapus "${name}"? Sinkron Telegram dan grup aplikasi hasil sinkronnya dihapus. Grup Telegram aslinya, akun, dan bot tidak dihapus.`)) return;
+      cur.imSaving = true;
+      cur.error = undefined;
+      render();
+      try {
+        const res = await invoke<ImChannelSaveResponse>("delete_im_channel", { channelId: cid });
+        snapshot = res.snapshot;
+        if (modal === cur) {
+          cur.imStatuses = res.statuses;
+          cur.tgGroupMessage = `Grup Telegram "${name}" sudah dihapus.`;
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = String(err);
+      } finally {
+        if (modal === cur) { cur.imSaving = false; render(); }
+      }
     });
   });
   const tgSaveBinding = async (channelId: string, mutate: (cfg: ImChannelConfig) => void): Promise<void> => {

@@ -662,6 +662,57 @@ fn muse_talk_bound_accounts(
     out
 }
 
+/// Cocokkan akun pasangan otomatis dari nama: alias akun aplikasi yang
+/// namanya cocok dengan nama/username bot diikat sendiri, sisanya tetap
+/// terjadwal. Ikatan yang sudah ada tidak diubah, satu akun tidak
+/// diikat ke dua bot, dan kecocokan ambigu tidak dipaksakan.
+fn muse_talk_auto_match_accounts(
+    channel: &mut crate::storage::ImChannelConfig,
+    candidates: &[(AccountKey, String)],
+) -> usize {
+    fn norm(v: &str) -> String {
+        v.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+    }
+    let mut used: Vec<AccountKey> = Vec::new();
+    if let Some(k) = &channel.muse_talk_coordinator_account { used.push(k.clone()); }
+    for m in &channel.muse_talk_members {
+        if let Some(k) = &m.account_key { if !used.contains(k) { used.push(k.clone()); } }
+    }
+    let find = |identifiers: &[String], used: &[AccountKey]| -> Option<AccountKey> {
+        let ids: Vec<String> = identifiers.iter().map(|v| norm(v)).filter(|v| !v.is_empty()).collect();
+        let mut hits: Vec<AccountKey> = Vec::new();
+        for (key, alias) in candidates {
+            if used.contains(key) { continue; }
+            let a = norm(alias);
+            if a.len() < 3 { continue; }
+            if ids.iter().any(|id| id == &a || id.contains(&a)) && !hits.contains(key) {
+                hits.push(key.clone());
+            }
+        }
+        if hits.len() == 1 { hits.into_iter().next() } else { None }
+    };
+    let mut matched = 0usize;
+    if channel.muse_talk_coordinator_account.is_none() {
+        let ids = vec![channel.muse_talk_coordinator_username.clone(), "koordinator".to_string()];
+        if let Some(k) = find(&ids, &used) {
+            used.push(k.clone());
+            channel.muse_talk_coordinator_account = Some(k);
+            matched += 1;
+        }
+    }
+    for i in 0..channel.muse_talk_members.len() {
+        let m = &channel.muse_talk_members[i];
+        if !m.in_group || m.account_key.is_some() { continue; }
+        let ids = vec![m.name.clone(), m.bot_username.clone()];
+        if let Some(k) = find(&ids, &used) {
+            used.push(k.clone());
+            channel.muse_talk_members[i].account_key = Some(k);
+            matched += 1;
+        }
+    }
+    matched
+}
+
 /// Buat grup aplikasi hasil sinkron Muse Talk, atau pakai yang sudah
 /// ada untuk Chat ID Telegram yang sama. Anggota diperbarui mengikuti
 /// ikatan terbaru; riwayat pesan dan isi grup lain tidak disentuh.
@@ -1561,6 +1612,12 @@ impl SessionManager {
         }
         let (group_id, created, member_count, final_name) = {
             let mut locked = self.inner.lock().await;
+            // Akun pasangan dicocokkan otomatis dari nama akun aplikasi.
+            let candidates: Vec<(AccountKey, String)> = locked.store.accounts.iter()
+                .map(|a| (AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() }, a.alias.clone()))
+                .chain(locked.store.external_agents.iter().map(|e| (e.account_key(), e.name.clone())))
+                .collect();
+            muse_talk_auto_match_accounts(channel, &candidates);
             let members = muse_talk_bound_accounts(channel, |key| {
                 locked.store.accounts.iter().any(|a| {
                     a.provider_id == key.provider_id && a.uuid == key.uuid
@@ -3101,14 +3158,29 @@ impl SessionManager {
         let trimmed = channel_id.trim().to_string();
         let (all_channels, snap) = {
             let mut locked = self.inner.lock().await;
-            let before = locked.store.settings.im_channels.len();
-            locked
-                .store
-                .settings
-                .im_channels
-                .retain(|c| c.id != trimmed);
-            if locked.store.settings.im_channels.len() == before {
+            let removed = locked.store.settings.im_channels.iter()
+                .find(|c| c.id == trimmed).cloned();
+            let Some(removed) = removed else {
                 return Err("Kanal pesan eksternal tidak ditemukan".to_string());
+            };
+            locked.store.settings.im_channels.retain(|c| c.id != trimmed);
+            // Hapus Grup Telegram sekalian menghapus grup aplikasi hasil
+            // sinkronnya. Grup Telegram aslinya, akun, dan bot tidak
+            // disentuh. Sesudah dihapus tidak muncul lagi kecuali
+            // ditambah lagi manual.
+            if removed.kind == crate::storage::ImChannelKind::Telegram {
+                let chat_id = removed.telegram_chat_id.trim().to_string();
+                locked.store.group_chats.retain(|g| {
+                    !( (!chat_id.is_empty() && g.telegram_chat_id.as_deref() == Some(chat_id.as_str()))
+                        || (removed.target_group_id.as_deref() == Some(g.id.as_str())
+                            && g.telegram_chat_id.is_some()) )
+                });
+                if let Some(active) = &locked.active_group_id {
+                    if !locked.store.group_chats.iter().any(|g| &g.id == active) {
+                        locked.active_group_id =
+                            locked.store.group_chats.first().map(|g| g.id.clone());
+                    }
+                }
             }
             locked.persist_metadata()?;
             self.mark_store_dirty();
@@ -3705,6 +3777,32 @@ mod telegram_channel_state_tests {
         apply_managed_token_result(&mut m, Some("token-baru".to_string()));
         assert!(!m.needs_manual_token);
         assert_eq!(m.bot_token, "token-baru");
+    }
+
+    #[test]
+    fn auto_match_accounts_by_name_no_double_no_ambiguous() {
+        let key = |u: &str| crate::storage::AccountKey {
+            provider_id: crate::providers::ProviderId::muse(),
+            uuid: u.to_string(),
+        };
+        let mut channel = telegram_cfg();
+        channel.muse_talk_coordinator_username = "ArsipKoordinatorBot".into();
+        channel.muse_talk_members = vec![
+            MuseTalkMember { name: "Anggota 1".into(), bot_username: "ArsipAnggota1Bot".into(), in_group: true, ..Default::default() },
+            MuseTalkMember { name: "Anggota 2".into(), bot_username: "ArsipAnggota2Bot".into(), in_group: true, ..Default::default() },
+        ];
+        let candidates = vec![
+            (key("koord"), "Arsip".to_string()),
+            (key("u1"), "Anggota 1".to_string()),
+        ];
+        // Koordinator cocok dari username, Anggota 1 dari nama,
+        // Anggota 2 tidak ada akunnya: tetap terjadwal.
+        assert_eq!(muse_talk_auto_match_accounts(&mut channel, &candidates), 2);
+        assert_eq!(channel.muse_talk_coordinator_account, Some(key("koord")));
+        assert_eq!(channel.muse_talk_members[0].account_key, Some(key("u1")));
+        assert_eq!(channel.muse_talk_members[1].account_key, None);
+        // Jalan lagi: tidak berubah, tidak dobel.
+        assert_eq!(muse_talk_auto_match_accounts(&mut channel, &candidates), 0);
     }
 
     #[test]
