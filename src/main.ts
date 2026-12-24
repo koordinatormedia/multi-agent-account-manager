@@ -15352,7 +15352,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_SETTINGS}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("应用设置")}</span>
-              <span class="me-cell-sub">${supportsPool ? t("自动审批 · 协议直连 · 代理池") : t("自动审批 · 协议直连")}</span>
+              <span class="me-cell-sub">${"Tampilan · Bahasa · Notifikasi · Privasi"}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -22727,7 +22727,9 @@ ${curDraft}` : raw;
   });
   document.querySelectorAll<HTMLElement>("[data-open-im-settings]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      void openSettingsModal("integrations");
+      mobileTab = "telegram";
+      desktopTab = "telegram";
+      render();
     });
   });
 
@@ -31997,22 +31999,11 @@ function renderStorageMediaHome(): string {
   return `
     <div class="tg-home">
       <div class="tg-home-head">
-        <button class="btn mini-test-btn" data-back-to-me="1" type="button">‹ Saya</button>
+        <button class="btn mini-test-btn" data-back-to-me="1" type="button">‹ Kembali</button>
         <h2>Penyimpanan media</h2>
         <p>Pilih Lokal atau Google Drive, hubungkan/putuskan Drive, bersihkan cache.</p>
       </div>
       
-      <div class="setting-field">
-        <div class="setting-field-head"><span class="modal-desc">Cache &amp; data lama</span>
-        <button id="rp-storage-refresh-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>Hitung ukuran</button></div>
-        <div class="modal-hint">${storageReport ? `Cache media ${formatStorageBytes(storageReport.mediaCacheBytes)} (${storageReport.mediaCacheCount} file, ${formatStorageBytes(storageReport.unreferencedBytes)} tidak terpakai) · log ${formatStorageBytes(storageReport.logBytes)} · pesan grup ${storageReport.groupMessageCount} (${storageReport.oldGroupMessageCount} lebih dari 90 hari).` : "Ketuk Hitung ukuran untuk melihat pemakaian penyimpanan. Akun, sesi login, dan profil tidak pernah dihapus dari sini."}</div>
-        <label class="setting-row"><span class="setting-label">Cache media tidak terpakai<small class="rp-setting-sub">Aman: file yang tidak lagi dirujuk pesan mana pun.</small></span><input id="rp-clean-unref" class="setting-checkbox" type="checkbox" checked /></label>
-        <label class="setting-row"><span class="setting-label">Log diagnostik</span><input id="rp-clean-logs" class="setting-checkbox" type="checkbox" checked /></label>
-        <label class="setting-row"><span class="setting-label">Semua cache media<small class="rp-setting-sub">Peringatan: gambar/video lama di grup tidak bisa ditampilkan lagi.</small></span><input id="rp-clean-all-media" class="setting-checkbox" type="checkbox" /></label>
-        <label class="setting-row"><span class="setting-label">Pesan grup lebih dari 90 hari<small class="rp-setting-sub">Peringatan: riwayat lama terhapus permanen. Backup dulu bila perlu.</small></span><input id="rp-clean-old-msgs" class="setting-checkbox" type="checkbox" /></label>
-        <div class="preset-chips"><button id="rp-storage-clean-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>${storageBusy?"Membersihkan…":"Bersihkan yang dipilih"}</button></div>
-        ${storageMessage?`<div class="modal-hint" role="status">${escapeHtml(storageMessage)}</div>`:""}
-      </div>
       <div class="setting-field">
         <div class="setting-field-head"><span class="modal-desc">Penyimpanan media</span></div>
         <div class="preset-chips" role="radiogroup" aria-label="Penyimpanan media">
@@ -32039,7 +32030,18 @@ function renderStorageMediaHome(): string {
         <div class="preset-chips"><button id="rp-drive-connect-btn" class="btn mini-test-btn primary" type="button" ${driveBusy?"disabled":""}>${driveBusy?"Menunggu login Google…":"Hubungkan Google Drive"}</button></div>`}
         ${(driveMessage || driveStatus?.configError || driveStatus?.lastConnectError || driveStatus?.autoUploadError)?`<div class="modal-hint" role="status">${escapeHtml(driveMessage || driveStatus?.configError || driveStatus?.lastConnectError || (driveStatus?.autoUploadError ? `Unggah otomatis terakhir gagal: ${driveStatus.autoUploadError} Akan dicoba lagi saat media grup berikutnya masuk atau aplikasi dibuka lagi.` : ""))}</div>`:""}
       </div>
-    </div>`;
+    <div class="setting-field">
+        <div class="setting-field-head"><span class="modal-desc">Cache &amp; data lama</span>
+        <button id="rp-storage-refresh-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>Hitung ukuran</button></div>
+        <div class="modal-hint">${storageReport ? `Cache media ${formatStorageBytes(storageReport.mediaCacheBytes)} (${storageReport.mediaCacheCount} file, ${formatStorageBytes(storageReport.unreferencedBytes)} tidak terpakai) · log ${formatStorageBytes(storageReport.logBytes)} · pesan grup ${storageReport.groupMessageCount} (${storageReport.oldGroupMessageCount} lebih dari 90 hari).` : "Ketuk Hitung ukuran untuk melihat pemakaian penyimpanan. Akun, sesi login, dan profil tidak pernah dihapus dari sini."}</div>
+        <label class="setting-row"><span class="setting-label">Cache media tidak terpakai<small class="rp-setting-sub">Aman: file yang tidak lagi dirujuk pesan mana pun.</small></span><input id="rp-clean-unref" class="setting-checkbox" type="checkbox" checked /></label>
+        <label class="setting-row"><span class="setting-label">Log diagnostik</span><input id="rp-clean-logs" class="setting-checkbox" type="checkbox" checked /></label>
+        <label class="setting-row"><span class="setting-label">Semua cache media<small class="rp-setting-sub">Peringatan: gambar/video lama di grup tidak bisa ditampilkan lagi.</small></span><input id="rp-clean-all-media" class="setting-checkbox" type="checkbox" /></label>
+        <label class="setting-row"><span class="setting-label">Pesan grup lebih dari 90 hari<small class="rp-setting-sub">Peringatan: riwayat lama terhapus permanen. Backup dulu bila perlu.</small></span><input id="rp-clean-old-msgs" class="setting-checkbox" type="checkbox" /></label>
+        <div class="preset-chips"><button id="rp-storage-clean-btn" class="btn mini-test-btn" type="button" ${storageBusy?"disabled":""}>${storageBusy?"Membersihkan…":"Bersihkan yang dipilih"}</button></div>
+        ${storageMessage?`<div class="modal-hint" role="status">${escapeHtml(storageMessage)}</div>`:""}
+      </div>
+      </div>`;
 }
 
 function renderTelegramGroupsSettingsCard(
@@ -32097,7 +32099,7 @@ function renderTelegramGroupsSettingsCard(
             <button class="btn mini-test-btn danger" data-tg-group-delete="${escapeHtml(ch.id)}" data-tg-group-name="${escapeHtml(appGroup?.name || ch.name)}" type="button" ${busy ? "disabled" : ""}>Hapus</button>
           </div>
           <div class="modal-hint">Koordinator ${presencePill(ch.museTalkCoordinatorAccount, Boolean((ch.telegramBotToken ?? "").trim()))}</div>
-          ${members.filter((mm) => mm.inGroup !== false).map((mm, idx) => `<div class="modal-hint">${escapeHtml(mm.name.trim() || `Anggota ${idx + 1}`)} ${presencePill(mm.accountKey, Boolean((mm.botToken ?? "").trim()))}</div>`).join("")}
+          ${members.map((mm, idx) => ({ mm, idx })).filter(({ mm }) => mm.inGroup !== false).map(({ mm, idx }) => `<div class="modal-hint">${escapeHtml(mm.name.trim() || `Anggota ${idx + 1}`)} ${presencePill(mm.accountKey, Boolean((mm.botToken ?? "").trim()))}</div>`).join("")}
           <details>
             <summary class="modal-hint">Lanjutan</summary>
             <div class="modal-hint">${ch.museTalkCoordinatorUsername ? `Bot koordinator @${escapeHtml(ch.museTalkCoordinatorUsername.replace(/^@/, ""))} · ` : ""}${ch.telegramChatId ? `Chat ID ${escapeHtml(ch.telegramChatId)}` : "Chat ID belum terdeteksi: kirim satu pesan di grup Telegram itu, lalu Sinkronkan ulang."}</div>
@@ -32149,7 +32151,7 @@ function renderTelegramGroupsHome(state: ManagerSnapshot): string {
   return `
     <div class="tg-home">
       <div class="tg-home-head">
-        <button class="btn mini-test-btn" data-back-to-me="1" type="button">‹ Saya</button>
+        <button class="btn mini-test-btn" data-back-to-me="1" type="button">‹ Kembali</button>
         <h2>Grup Telegram</h2>
         <p>Tekan + untuk tambah grup, sisanya otomatis. Grup manual yang sudah jalan tidak diubah tatanannya; aplikasi menyesuaikan.</p>
       </div>
@@ -32602,7 +32604,6 @@ function renderImChannelsSettingsCard(
         <div class="bridge-actions-row">
           <button id="modal-muse-talk-connect-btn" class="btn mini-test-btn primary" type="button" ${mtBusy || !mt ? "disabled" : ""}>Simpan dan Hubungkan</button>
           <button id="modal-muse-talk-verify-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Verifikasi anggota</button>
-          <button id="modal-muse-talk-test-btn" class="btn mini-test-btn" type="button" ${mtBusy || !mt ? "disabled" : ""}>Kirim pesan tes</button>
         </div>
       </div>`;
       })()}
@@ -32870,9 +32871,6 @@ function bindImChannelEvents(): void {
   document.querySelector("#modal-muse-talk-verify-btn")?.addEventListener("click", () => {
     void runMuseTalk("muse_talk_verify_members", true);
   });
-  document.querySelector("#modal-muse-talk-test-btn")?.addEventListener("click", () => {
-    void runMuseTalk("muse_talk_test", false);
-  });
   document
     .querySelectorAll<HTMLElement>("[data-muse-talk-instruction]")
     .forEach((btn) => {
@@ -33062,11 +33060,11 @@ function bindImChannelEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-im-edit-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (modal.kind !== "settings" || !snapshot) return;
+      if (!snapshot) return;
       const found = (snapshot.settings.imChannels ?? []).find((c) => c.id === btn.dataset.imEditId);
       if (!found) return;
       imQrPollSeq += 1;
-      modal.imEditing = normalizeImChannel(found);
+      tgHomeState.imEditing = normalizeImChannel(found);
       tgHomeState.imWechatQr = null;
       tgHomeState.imWechatQrStatus = null;
       tgHomeState.imWechatQrPolling = false;
@@ -33077,30 +33075,30 @@ function bindImChannelEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-im-toggle-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (modal.kind !== "settings" || !snapshot || modal.imSaving) return;
+      if (!snapshot || tgHomeState.imSaving) return;
       const found = (snapshot.settings.imChannels ?? []).find((c) => c.id === btn.dataset.imToggleId);
       if (!found) return;
       const next = { ...normalizeImChannel(found), enabled: !found.enabled };
-      void saveImChannelFromSettings(modal, next, t("已保存通道「{0}」", next.name), false);
+      void saveImChannelFromSettings(tgHomeState, next, t("已保存通道「{0}」", next.name), false);
     });
   });
 
   document.querySelectorAll<HTMLElement>("[data-im-allow-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (modal.kind !== "settings" || !snapshot || modal.imSaving) return;
+      if (!snapshot || tgHomeState.imSaving) return;
       const found = (snapshot.settings.imChannels ?? []).find((c) => c.id === btn.dataset.imAllowId);
       const sid = btn.dataset.imAllowSender ?? "";
       if (!found || !sid) return;
       const nextList = Array.from(new Set([...found.allowedSenders, sid]));
       const next = { ...normalizeImChannel(found), allowedSenders: nextList };
-      void saveImChannelFromSettings(modal, next, t("已将 {0} 加入白名单并保存", sid), false);
+      void saveImChannelFromSettings(tgHomeState, next, t("已将 {0} 加入白名单并保存", sid), false);
     });
   });
 
   document.querySelectorAll<HTMLElement>("[data-im-del-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const cur = modal;
-      if (cur.kind !== "settings" || cur.imSaving) return;
+      const cur = tgHomeState;
+      if (cur.imSaving) return;
       const cid = btn.dataset.imDelId ?? "";
       if (!cid) return;
       cur.imSaving = true;
@@ -33109,7 +33107,7 @@ function bindImChannelEvents(): void {
       try {
         const res = await invoke<ImChannelSaveResponse>("delete_im_channel", { channelId: cid });
         snapshot = res.snapshot;
-        if (tgHomeState === cur) {
+        if (true) {
           cur.imStatuses = res.statuses;
           if (cur.imEditing?.id === cid) cur.imEditing = null;
           cur.imMessage = t("已删除通道");
@@ -33117,7 +33115,7 @@ function bindImChannelEvents(): void {
       } catch (err) {
         if (modal === cur) cur.error = String(err);
       } finally {
-        if (tgHomeState === cur) {
+        if (true) {
           cur.imSaving = false;
           render();
         }
@@ -33126,9 +33124,9 @@ function bindImChannelEvents(): void {
   });
 
   document.querySelector("#modal-im-cancel-edit-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings") return;
+    if (false) return;
     imQrPollSeq += 1;
-    modal.imEditing = null;
+    tgHomeState.imEditing = null;
     tgHomeState.imWechatQr = null;
     tgHomeState.imWechatQrStatus = null;
     tgHomeState.imWechatQrPolling = false;
@@ -33136,29 +33134,29 @@ function bindImChannelEvents(): void {
   });
 
   document.querySelector<HTMLInputElement>("#modal-im-name-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.name = (ev.currentTarget as HTMLInputElement).value;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.name = (ev.currentTarget as HTMLInputElement).value;
     }
   });
   document.querySelector<HTMLSelectElement>("#modal-im-reply-mode-select")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.replyMode = (ev.currentTarget as HTMLSelectElement).value as ImChannelReplyMode;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.replyMode = (ev.currentTarget as HTMLSelectElement).value as ImChannelReplyMode;
     }
   });
   document.querySelector<HTMLSelectElement>("#modal-im-target-kind-select")?.addEventListener("change", (ev) => {
-    if (modal.kind !== "settings" || !modal.imEditing || !snapshot) return;
+    if (!tgHomeState.imEditing || !snapshot) return;
     const tk = (ev.currentTarget as HTMLSelectElement).value as ImChannelTargetKind;
-    modal.imEditing.targetKind = tk;
-    if (tk === "group" && !modal.imEditing.targetGroupId && snapshot.groupChats[0]) {
-      modal.imEditing.targetGroupId = snapshot.groupChats[0].id;
+    tgHomeState.imEditing.targetKind = tk;
+    if (tk === "group" && !tgHomeState.imEditing.targetGroupId && snapshot.groupChats[0]) {
+      tgHomeState.imEditing.targetGroupId = snapshot.groupChats[0].id;
     }
-    if (tk === "direct" && !modal.imEditing.targetAccount) {
+    if (tk === "direct" && !tgHomeState.imEditing.targetAccount) {
       const firstAcc = snapshot.accounts[0];
       const firstExt = snapshot.externalAgents[0];
       if (firstAcc) {
-        modal.imEditing.targetAccount = { providerId: firstAcc.providerId, uuid: firstAcc.uuid };
+        tgHomeState.imEditing.targetAccount = { providerId: firstAcc.providerId, uuid: firstAcc.uuid };
       } else if (firstExt) {
-        modal.imEditing.targetAccount = {
+        tgHomeState.imEditing.targetAccount = {
           providerId: firstExt.kind === "openai_api" ? "api" : "cli",
           uuid: firstExt.id,
         };
@@ -33167,69 +33165,69 @@ function bindImChannelEvents(): void {
     render();
   });
   document.querySelector<HTMLSelectElement>("#modal-im-target-select")?.addEventListener("change", (ev) => {
-    if (modal.kind !== "settings" || !modal.imEditing) return;
+    if (!tgHomeState.imEditing) return;
     const val = (ev.currentTarget as HTMLSelectElement).value;
-    if (modal.imEditing.targetKind === "group") {
-      modal.imEditing.targetGroupId = val || null;
+    if (tgHomeState.imEditing.targetKind === "group") {
+      tgHomeState.imEditing.targetGroupId = val || null;
     } else if (val.includes("::")) {
       const idx = val.indexOf("::");
-      modal.imEditing.targetAccount = {
+      tgHomeState.imEditing.targetAccount = {
         providerId: val.slice(0, idx),
         uuid: val.slice(idx + 2),
       };
     }
   });
   document.querySelector<HTMLInputElement>("#modal-im-enabled-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.enabled = (ev.currentTarget as HTMLInputElement).checked;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.enabled = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
   document.querySelector<HTMLInputElement>("#modal-im-allow-all-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.allowAllSenders = (ev.currentTarget as HTMLInputElement).checked;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.allowAllSenders = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
   document.querySelector<HTMLTextAreaElement>("#modal-im-whitelist-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.allowedSenders = parseWhitelistInput(
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.allowedSenders = parseWhitelistInput(
         (ev.currentTarget as HTMLTextAreaElement).value
       );
     }
   });
   document.querySelector<HTMLInputElement>("#modal-im-wx-url-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.wechatBaseUrl = (ev.currentTarget as HTMLInputElement).value;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.wechatBaseUrl = (ev.currentTarget as HTMLInputElement).value;
     }
   });
   document.querySelector<HTMLInputElement>("#modal-im-qq-appid-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.qqAppId = (ev.currentTarget as HTMLInputElement).value;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.qqAppId = (ev.currentTarget as HTMLInputElement).value;
     }
   });
   document.querySelector<HTMLInputElement>("#modal-im-qq-secret-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.qqClientSecret = (ev.currentTarget as HTMLInputElement).value;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.qqClientSecret = (ev.currentTarget as HTMLInputElement).value;
     }
   });
   document.querySelector<HTMLInputElement>("#modal-im-qq-sandbox-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.qqSandbox = (ev.currentTarget as HTMLInputElement).checked;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.qqSandbox = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
   document.querySelector<HTMLInputElement>("#modal-im-telegram-token-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.telegramBotToken = (ev.currentTarget as HTMLInputElement).value;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.telegramBotToken = (ev.currentTarget as HTMLInputElement).value;
     }
   });
   document.querySelector<HTMLInputElement>("#modal-im-telegram-chat-id-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings" && modal.imEditing) {
-      modal.imEditing.telegramChatId = (ev.currentTarget as HTMLInputElement).value;
+    if (tgHomeState.imEditing) {
+      tgHomeState.imEditing.telegramChatId = (ev.currentTarget as HTMLInputElement).value;
     }
   });
 
   document.querySelector("#modal-im-wx-qr-btn")?.addEventListener("click", async () => {
-    const cur = modal;
-    if (cur.kind !== "settings" || !cur.imEditing || cur.imWechatQrPolling) return;
+    const cur = tgHomeState;
+    if (!cur.imEditing || cur.imWechatQrPolling) return;
     const seq = ++imQrPollSeq;
     cur.imWechatQrPolling = true;
     cur.error = undefined;
@@ -33294,31 +33292,31 @@ function bindImChannelEvents(): void {
   });
 
   document.querySelector("#modal-im-save-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings" || !modal.imEditing || modal.imSaving) return;
+    if (!tgHomeState.imEditing || tgHomeState.imSaving) return;
     const wlEl = document.querySelector<HTMLTextAreaElement>("#modal-im-whitelist-input");
     if (wlEl) {
-      modal.imEditing.allowedSenders = parseWhitelistInput(wlEl.value);
+      tgHomeState.imEditing.allowedSenders = parseWhitelistInput(wlEl.value);
     }
     const telegramTokenEl = document.querySelector<HTMLInputElement>(
       "#modal-im-telegram-token-input"
     );
     if (telegramTokenEl) {
-      modal.imEditing.telegramBotToken = telegramTokenEl.value.trim();
+      tgHomeState.imEditing.telegramBotToken = telegramTokenEl.value.trim();
     }
     const telegramChatIdEl = document.querySelector<HTMLInputElement>(
       "#modal-im-telegram-chat-id-input"
     );
     if (telegramChatIdEl) {
-      modal.imEditing.telegramChatId = telegramChatIdEl.value.trim();
+      tgHomeState.imEditing.telegramChatId = telegramChatIdEl.value.trim();
     }
-    modal.imEditing.telegramBotToken = (modal.imEditing.telegramBotToken ?? "").trim();
-    modal.imEditing.telegramChatId = (modal.imEditing.telegramChatId ?? "").trim();
-    if (typeof modal.imEditing.telegramLastUpdateId !== "number") {
-      modal.imEditing.telegramLastUpdateId = 0;
+    tgHomeState.imEditing.telegramBotToken = (tgHomeState.imEditing.telegramBotToken ?? "").trim();
+    tgHomeState.imEditing.telegramChatId = (tgHomeState.imEditing.telegramChatId ?? "").trim();
+    if (typeof tgHomeState.imEditing.telegramLastUpdateId !== "number") {
+      tgHomeState.imEditing.telegramLastUpdateId = 0;
     }
-    const ed = { ...modal.imEditing, allowedSenders: [...modal.imEditing.allowedSenders] };
+    const ed = { ...tgHomeState.imEditing, allowedSenders: [...tgHomeState.imEditing.allowedSenders] };
     if (ed.enabled && ed.kind === "telegram" && !ed.telegramBotToken.trim()) {
-      modal.error = "Isi token bot Telegram dari @BotFather dulu sebelum mengaktifkan saluran ini.";
+      tgHomeState.error = "Isi token bot Telegram dari @BotFather dulu sebelum mengaktifkan saluran ini.";
       render();
       return;
     }
@@ -33328,7 +33326,7 @@ function bindImChannelEvents(): void {
       !/^-?\d+$/.test(ed.telegramChatId.trim()) &&
       !ed.telegramChatId.trim().startsWith("@")
     ) {
-      modal.error =
+      tgHomeState.error =
         "Chat ID Telegram tidak valid — harus berupa angka (negatif untuk grup, biasanya diawali -100), @username kanal, atau dikosongkan untuk deteksi otomatis dari pesan pertama.";
       render();
       return;
@@ -33352,7 +33350,7 @@ function bindImChannelEvents(): void {
               )
             );
       if (targetMissing) {
-        modal.error =
+        tgHomeState.error =
           ed.targetKind === "group"
             ? "Pilih grup tujuan dulu sebelum mengaktifkan saluran ini — grup yang dipilih belum ada atau sudah terhapus."
             : "Pilih akun tujuan dulu sebelum mengaktifkan saluran ini — akun yang dipilih belum ada atau sudah terhapus.";
@@ -33361,11 +33359,11 @@ function bindImChannelEvents(): void {
       }
     }
     if (ed.enabled && ed.kind === "wechat_ilink" && !ed.wechatBotToken.trim()) {
-      modal.error = t("请先扫描微信二维码完成绑定");
+      tgHomeState.error = t("请先扫描微信二维码完成绑定");
       render();
       return;
     }
-    void saveImChannelFromSettings(modal, ed, t("已保存通道「{0}」", ed.name), true);
+    void saveImChannelFromSettings(tgHomeState, ed, t("已保存通道「{0}」", ed.name), true);
   });
 }
 
