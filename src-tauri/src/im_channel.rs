@@ -3822,7 +3822,6 @@ async fn run_telegram_worker(
 
     // Webhook tidak dihapus diam-diam: tatanan bot yang sudah ada
     // tidak diubah aplikasi.
-    }
 
     let mut last_update_id = cfg.telegram_last_update_id;
     let mut known_chat_id = cfg.telegram_chat_id.trim().to_string();
