@@ -490,7 +490,20 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
         .filter(|t| *t > 0.0)
         .zip(topup_bal)
         .map(|(t, b)| (((t - b) / t) * 100.0).round().clamp(0.0, 100.0) as u8);
-      let val = topup_val.or_else(|| used_pct.map(|p| format!("已使用 {p}%")));
+      let fmt_num = |n: f64| {
+        if n.fract() == 0.0 { format!("{}", n as i64) } else { format!("{n:.2}").trim_end_matches('0').trim_end_matches('.').to_string() }
+      };
+      let numbers = match (topup_bal, topup_tot) {
+        (Some(b), Some(t)) if t > 0.0 => Some(format!("{} / {}", fmt_num(b), fmt_num(t))),
+        (Some(b), _) => Some(fmt_num(b)),
+        _ => None,
+      };
+      let val = match (topup_val, numbers) {
+        (Some(label), Some(nums)) if !label.contains(&nums) => Some(format!("{label} · {nums}")),
+        (Some(label), _) => Some(label),
+        (None, Some(nums)) => Some(nums),
+        (None, None) => used_pct.map(|p| format!("已使用 {p}%")),
+      };
       (Some(label), val, Some("从不过期".to_string()), used_pct)
     } else {
       (None, None, None, None)
@@ -8165,7 +8178,7 @@ mod tests {
     assert_eq!(detail.plan_label, "Plus");
     assert_eq!(detail.plan_used_percent, Some(42));
     assert_eq!(detail.extra_label.as_deref(), Some("额外的使用额度"));
-    assert_eq!(detail.extra_value.as_deref(), Some("已使用 70%"));
+    assert_eq!(detail.extra_value.as_deref(), Some("30 / 100"));
     assert_eq!(detail.extra_used_percent, Some(70));
     assert_eq!(
       extract_muse_sub_action_id_from_script("createServerReference)(\"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\",\"x\",\"fetchSubscriptionAction\")").as_deref(),

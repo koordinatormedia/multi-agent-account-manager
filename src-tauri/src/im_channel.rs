@@ -2359,6 +2359,7 @@ impl ImChannelRuntime {
             sink: Option<OutboundSink>,
             setup_error: Option<String>,
             text: String,
+            fallback: Option<(OutboundSink, String)>,
         }
         let targets: Vec<MirrorTarget> = {
             let Ok(map) = self.last_sinks.lock() else {
@@ -2423,6 +2424,29 @@ impl ImChannelRuntime {
                 ),
               }
             };
+            // Cadangan: bila bot pasangan gagal, koordinator mengirim
+            // berlabel nama asli agar pesan tidak hilang.
+            let fallback = if bound_token.is_some()
+                && !cfg.telegram_bot_token.trim().is_empty()
+                && !chat_id.is_empty()
+            {
+                crate::platform::new_reqwest_client_builder()
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .ok()
+                    .map(|client| {
+                        (
+                            OutboundSink::Telegram {
+                                client,
+                                bot_token: cfg.telegram_bot_token.trim().to_string(),
+                                chat_id: chat_id.clone(),
+                            },
+                            text.to_string(),
+                        )
+                    })
+            } else {
+                None
+            };
             return MirrorTarget {
               channel_id: cfg.id.clone(),
               kind: cfg.kind,
@@ -2430,6 +2454,7 @@ impl ImChannelRuntime {
               sink,
               setup_error,
               text: target_text,
+              fallback,
             };
           }
           MirrorTarget {
@@ -2439,18 +2464,23 @@ impl ImChannelRuntime {
             sink: map.get(&cfg.id).cloned(),
             setup_error: None,
             text: text.to_string(),
+            fallback: None,
           }
         })
         .collect()
         };
         for target in targets {
-            let result = match (target.sink, target.setup_error) {
+            let mut result = match (target.sink, target.setup_error) {
                 (Some(sink), _) => sink.send_mirror(&target.text, media).await,
                 (None, Some(err)) => Err(err),
-                // Kanal non-Telegram tanpa sink pesan masuk memang belum bisa
-                // dicerminkan; perilaku lama dipertahankan.
                 (None, None) => continue,
             };
+            if result.is_err() {
+                if let Some((fallback_sink, fallback_text)) = target.fallback {
+                    // Agregat cadangan berlabel lewat koordinator.
+                    result = fallback_sink.send_mirror(&fallback_text, media).await;
+                }
+            }
             if let Err(err) = &result {
                 eprintln!(
                     "[im_channel] Gagal mencerminkan pesan grup ke kanal IM ({group_id}): {err}"
@@ -2572,11 +2602,15 @@ async fn handle_inbound_message(
     }
 
     if !is_sender_allowed(&cfg, &msg.sender_id) {
-        let reject = format!(
-      "Akses belum diizinkan (ID pengirim kamu: {}).\nTambahkan ID itu ke daftar putih di aplikasi Remuse-pro (Pengaturan → Kanal pesan eksternal).",
-      msg.sender_id
-    );
-        let _ = sink.send_text(&reject).await;
+        // Di grup tidak membalas penolakan (spam grup, termasuk klaim
+        // pending/ditolak); penjelasan hanya lewat DM.
+        if !msg.is_group_peer {
+            let reject = format!(
+                "Akses belum diizinkan (ID pengirim kamu: {}).\nKonfirmasi klaim pemilik di aplikasi Remuse-pro (menu Grup Telegram) atau tambahkan ID itu ke daftar putih.",
+                msg.sender_id
+            );
+            let _ = sink.send_text(&reject).await;
+        }
         return;
     }
 
@@ -2857,7 +2891,10 @@ async fn handle_inbound_message(
                     let (mention_all, mut picked) =
                         resolve_im_group_mentions(&msg.text, &members);
                     // Sinkron langsung: @username bot anggota mengarah
-                    // ke akun pasangan bot itu di aplikasi.
+                    // ke akun pasangan bot itu di aplikasi. Mention bot
+                    // terjadwal/tak terikat tidak membuat semua akun
+                    // aplikasi menjawab.
+                    let mut mentioned_member_bot = false;
                     for member in &cfg.muse_talk_members {
                         let username =
                             member.bot_username.trim().trim_start_matches('@');
@@ -2870,6 +2907,7 @@ async fn handle_inbound_message(
                             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '@' || c == '_'))
                             .any(|tok| tok.eq_ignore_ascii_case(&needle));
                         if mentioned {
+                            mentioned_member_bot = true;
                             if let Some(key) = &member.account_key {
                                 if members.iter().any(|(_, k, ..)| k == key)
                                     && !picked.contains(key)
@@ -2879,13 +2917,23 @@ async fn handle_inbound_message(
                             }
                         }
                     }
-                    if mention_all || picked.is_empty() {
+                    if mention_all {
+                        Some(None)
+                    } else if picked.is_empty() && mentioned_member_bot {
+                        // Hanya bot terjadwal yang disebut: akun
+                        // aplikasi diam, anggota terjadwal menjawab.
                         None
+                    } else if picked.is_empty() {
+                        Some(None)
                     } else {
-                        Some(picked)
+                        Some(Some(picked))
                     }
                 }
-                Err(_) => None,
+                Err(_) => Some(None),
+            };
+            let Some(target_members) = target_members else {
+                cancel_fwd.abort();
+                return;
             };
             mgr.dispatch_im_inbound_to_group(
                 &app,
@@ -3614,7 +3662,7 @@ async fn telegram_api_call(
 }
 
 /// Panggilan Bot API Telegram untuk Muse Talk (getMe/getChat/
-/// createForumTopic/sendMessage/pinChatMessage/editMessageText).
+/// sendMessage dan baca admin grup; tanpa menulis tatanan grup).
 /// Error tidak pernah memuat token bot.
 pub async fn telegram_bot_api(
     client: &reqwest::Client,
@@ -3881,6 +3929,29 @@ async fn run_telegram_worker(
         if *stop_rx.borrow() || runtime.generation.load(Ordering::SeqCst) != gen_id {
             break;
         }
+        // Baca ulang konfigurasi tiap putaran: Chat ID hasil
+        // sinkron/hubungkan, whitelist, dan anggota terbaru langsung
+        // berlaku tanpa restart worker. Token berubah = worker baru
+        // dari sync_channels, worker lama berhenti.
+        if let Some(fresh) = mgr.get_im_channel_config(&channel_id).await {
+            if fresh.telegram_bot_token.trim() != bot_token.trim() || !fresh.enabled {
+                break;
+            }
+            let fresh_chat = fresh.telegram_chat_id.trim().to_string();
+            if fresh_chat != known_chat_id {
+                known_chat_id = fresh_chat;
+                request_telegram_destination_validation(
+                    &runtime, gen_id, &channel_id, &client, &bot_token,
+                    &known_chat_id, &stop_rx,
+                    &mut destination_validation_chat,
+                    &mut destination_validation_at, true,
+                );
+            }
+            if fresh.telegram_last_update_id > last_update_id {
+                last_update_id = fresh.telegram_last_update_id;
+            }
+            cfg = fresh;
+        }
 
         let call = telegram_api_call(
             &client,
@@ -4120,6 +4191,10 @@ mod tests {
             muse_talk_coordinator_username: String::new(),
             muse_talk_coordinator_bot_id: None,
             muse_talk_coordinator_account: None,
+            muse_talk_coordinator_manual_unbound: false,
+            pending_owner_sender_id: String::new(),
+            pending_owner_chat_id: String::new(),
+            rejected_owner_claims: Vec::new(),
         }
     }
 

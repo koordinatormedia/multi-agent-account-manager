@@ -2806,7 +2806,8 @@ pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Op
 
   let rate_limit = extra_dot_bucket
     .and_then(|b| b.get("rate_limit"))
-    .filter(|v| v.is_object());
+    .filter(|v| v.is_object())
+    .or_else(|| val.get("rate_limit").filter(|v| v.is_object()));
 
   let bucket_blocked = rate_limit
     .map(|rl| {
@@ -2926,7 +2927,7 @@ pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Op
           Some("Credits".to_string()),
           Some(e_val),
           Some(cn.clone()),
-          Some(0),
+          None,
           None,
           p_used,
         )
@@ -3000,7 +3001,7 @@ pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Op
         extra_label: credits_note.as_ref().map(|_| "Credits".to_string()),
         extra_value: credits_note.clone(),
         extra_subtext: None,
-        extra_used_percent: credits_note.as_ref().map(|_| 0),
+        extra_used_percent: None,
       }),
     });
   }
@@ -5046,5 +5047,33 @@ mod tests {
       extract_download_url_from_json(&serde_json::json!({ "data": { "signedUrl": "https://cdn.test/b.png" } })),
       Some("https://cdn.test/b.png".to_string())
     );
+  }
+
+  #[test]
+  fn wham_usage_falls_back_to_main_rate_limit_and_credits_percent_none() {
+    // Tanpa bucket Aeon/Dot/Orbit: rate_limit utama dipakai.
+    let val = serde_json::json!({
+      "plan_type": "plus",
+      "rate_limit": {
+        "primary_window": { "used_percent": 42, "limit_window_seconds": 18000 },
+        "secondary_window": { "used_percent": 10, "limit_window_seconds": 604800 }
+      },
+      "credits": { "has_credits": true, "balance": "5.00" }
+    });
+    let snap = parse_dot_wham_usage(&val, None).expect("snapshot");
+    let detail = snap.detail.expect("detail");
+    assert_eq!(detail.plan_used_percent, Some(42));
+    // Credits tanpa persen nyata tidak boleh jadi 0 palsu bila tidak
+    // ada jendela kedua; di sini extra adalah jendela kedua.
+    assert_eq!(detail.extra_used_percent, Some(10));
+
+    let credits_only = serde_json::json!({
+      "plan_type": "plus",
+      "credits": { "has_credits": true, "balance": "5.00" }
+    });
+    let snap2 = parse_dot_wham_usage(&credits_only, None).expect("credits snapshot");
+    let detail2 = snap2.detail.expect("credits detail");
+    assert_eq!(detail2.extra_used_percent, None);
+    assert_eq!(detail2.plan_used_percent, None);
   }
 }

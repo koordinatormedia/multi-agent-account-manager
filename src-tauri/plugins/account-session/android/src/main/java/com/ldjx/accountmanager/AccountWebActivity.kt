@@ -490,7 +490,13 @@ class AccountWebActivity : AppCompatActivity() {
                     if (typeof topupTot === 'number' && topupTot > 0 && typeof topupBal === 'number') {
                       extraUsedPercent = Math.max(0, Math.min(100, Math.round(((topupTot - topupBal) / topupTot) * 100)));
                     }
-                    extraValue = topupVal || (extraUsedPercent !== null ? ('已使用 ' + extraUsedPercent + '%') : null);
+                    const fmtNum = (n) => Number.isInteger(n) ? String(n) : String(Math.round(n * 100) / 100);
+        const numbers = (typeof topupBal === 'number' && typeof topupTot === 'number' && topupTot > 0)
+          ? (fmtNum(topupBal) + ' / ' + fmtNum(topupTot))
+          : (typeof topupBal === 'number' ? fmtNum(topupBal) : '');
+        extraValue = topupVal && numbers && !topupVal.includes(numbers)
+          ? (topupVal + ' · ' + numbers)
+          : (topupVal || numbers || (extraUsedPercent !== null ? ('已使用 ' + extraUsedPercent + '%') : null));
                     extraSubtext = '从不过期';
                   }
                   return {

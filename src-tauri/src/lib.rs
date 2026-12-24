@@ -259,48 +259,6 @@ async fn muse_talk_connect(
   mgr.muse_talk_connect(&app, channel_id.as_deref()).await
 }
 
-/// Muse Talk: kirim pesan tes ke General grup Telegram tersimpan.
-#[tauri::command]
-async fn muse_talk_test(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  channel_id: Option<String>,
-) -> Result<MuseTalkStatus, String> {
-  if webview.label() != "manager" {
-    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
-  }
-  mgr.muse_talk_test(&app, channel_id.as_deref()).await
-}
-
-/// Muse Talk: simpan aturan di aplikasi, grup tidak diubah.
-#[tauri::command]
-async fn muse_talk_sync_rules(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  channel_id: Option<String>,
-) -> Result<MuseTalkStatus, String> {
-  if webview.label() != "manager" {
-    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
-  }
-  mgr.muse_talk_sync_rules(&app, channel_id.as_deref()).await
-}
-
-/// EKSPLISIT grup baru: buat topik + mailbox terpin.
-#[tauri::command]
-async fn muse_talk_create_mailbox_new_group(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  channel_id: Option<String>,
-) -> Result<MuseTalkStatus, String> {
-  if webview.label() != "manager" {
-    return Err("Hanya halaman utama yang bisa melakukan aksi grup ini".to_string());
-  }
-  mgr.muse_talk_create_mailbox_new_group(&app, channel_id.as_deref()).await
-}
-
 /// Muse Talk: teks instruksi untuk satu anggota Muse (tanpa token bot;
 /// token diberikan Alam lewat jalur aman terpisah).
 #[tauri::command]
@@ -3858,13 +3816,10 @@ pub fn run() {
       copy_account_cookie,
       export_account_cookies_text,
       muse_talk_connect,
-      muse_talk_test,
-      muse_talk_sync_rules,
       muse_talk_instruction,
       muse_talk_create_member_bot,
       muse_talk_verify_members,
       muse_talk_sync_members,
-      muse_talk_create_mailbox_new_group,
       app_pin_status,
       set_app_pin,
       clear_app_pin,

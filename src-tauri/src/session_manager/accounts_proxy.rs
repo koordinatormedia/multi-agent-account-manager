@@ -254,7 +254,7 @@ impl SessionManager {
         },
         cookie_expires_at_ms: None,
         cookie_session_only: false,
-        lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
+        lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot() || provider_id.is_gemini(),
         notifications_enabled: None,
         approval_mode: Default::default(),
         cue_agents: Vec::new(),
@@ -338,7 +338,7 @@ impl SessionManager {
 
       if created_key.provider_id.is_cue() {
         let _ = self.refresh_cue_account_status(app, &created_key.uuid).await;
-      } else if created_key.provider_id.is_xiaodou() || created_key.provider_id.is_dot() {
+      } else if created_key.provider_id.is_xiaodou() || created_key.provider_id.is_dot() || created_key.provider_id.is_gemini() {
         let _ = self
           .refresh_lightweight_account_status(app, created_key.clone(), false)
           .await;
@@ -2341,7 +2341,7 @@ impl SessionManager {
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
       }
-      if provider_id.is_xiaodou() || provider_id.is_dot() {
+      if provider_id.is_xiaodou() || provider_id.is_dot() || provider_id.is_gemini() {
         let snap = self.refresh_lightweight_account_status(app, key, true).await?;
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
