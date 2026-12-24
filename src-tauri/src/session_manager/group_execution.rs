@@ -204,7 +204,9 @@ impl SessionManager {
     self
       .append_group_attachment_system_note(app, group_id, user_msg_id, &attachment_notices)
       .await;
-    let doc_block_opt = if !user_uploads.is_empty() {
+    // Ekstrak teks hanya untuk penerima yang tidak menerima berkas;
+    // Muse/Gemini/Hark menerima berkasnya, ekstrak akan dobel.
+    let doc_block_opt = if !user_uploads.is_empty() && !provider_receives_files {
       crate::doc_extract::format_extracted_documents_block(&user_uploads)
     } else {
       None

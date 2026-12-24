@@ -790,9 +790,18 @@ impl SessionManager {
               resolved_id,
               None,
               st.avatar_url,
+              Some("Kuota tidak disediakan penyedia".to_string()),
               None,
-              None,
-              None,
+              Some(crate::storage::QuotaDetail {
+                plan_label: "Gemini".to_string(),
+                plan_value: "Kuota tidak disediakan penyedia".to_string(),
+                plan_subtext: Some("Penyedia tidak memberi angka kuota untuk akun ini".to_string()),
+                plan_used_percent: None,
+                extra_label: None,
+                extra_value: None,
+                extra_subtext: None,
+                extra_used_percent: None,
+              }),
             )
             .await;
           let mut locked = self.inner.lock().await;
@@ -2097,7 +2106,14 @@ impl SessionManager {
       };
     }
 
-    let doc_block_opt = crate::doc_extract::format_extracted_documents_block(attachments);
+    let provider_receives_files = target_key.provider_id.is_muse()
+      || target_key.provider_id.is_gemini()
+      || target_key.provider_id.is_hark();
+    let doc_block_opt = if provider_receives_files {
+      None
+    } else {
+      crate::doc_extract::format_extracted_documents_block(attachments)
+    };
     let effective_prompt_owned: String;
     let prompt_for_proto: &str = if let Some(doc_block) = doc_block_opt {
       effective_prompt_owned = if prompt_to_send.trim().is_empty() {

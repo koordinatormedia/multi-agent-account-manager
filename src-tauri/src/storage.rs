@@ -415,6 +415,10 @@ pub struct MuseTalkMember {
     /// Default true agar data lama tidak langsung ditandai keluar.
     #[serde(default = "default_true")]
     pub in_group: bool,
+    /// Pasangan akun dilepas manual oleh pemilik: pencocokan otomatis
+    /// tidak boleh mengikat lagi sampai pemilik memilih akun sendiri.
+    #[serde(default)]
+    pub manual_unbound: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -484,6 +488,19 @@ pub struct ImChannelConfig {
     /// saluran ini. None = koordinator tidak ada di aplikasi.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muse_talk_coordinator_account: Option<AccountKey>,
+    /// Koordinator dilepas manual: auto-match tidak mengikat lagi.
+    #[serde(default)]
+    pub muse_talk_coordinator_manual_unbound: bool,
+    /// Klaim pemilik pertama yang menunggu konfirmasi di aplikasi
+    /// (belum whitelist, belum memproses perintah).
+    #[serde(default)]
+    pub pending_owner_sender_id: String,
+    #[serde(default)]
+    pub pending_owner_chat_id: String,
+    /// Pengirim yang klaimnya ditolak pemilik: tidak memicu balasan
+    /// penolakan berulang di grup.
+    #[serde(default)]
+    pub rejected_owner_claims: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

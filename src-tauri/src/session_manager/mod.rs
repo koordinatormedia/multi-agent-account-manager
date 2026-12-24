@@ -1227,13 +1227,13 @@ impl SessionManager {
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     // Migrasi nama bawaan lama -> "Akun N" sesuai urutan daftar.
     for (idx, acc) in loaded.store.accounts.iter_mut().enumerate() {
-      if acc.auto_alias && (acc.alias.trim().is_empty() || acc.alias == "待登录账号") {
+      if acc.auto_alias && (acc.alias.trim().is_empty() || acc.alias == "待登录账号" || acc.alias == "已登录账号" || acc.alias == "Akun") {
         acc.alias = format!("Akun {}", idx + 1);
         startup_store_dirty = true;
       }
     }
     for acc in &mut loaded.store.accounts {
-      if acc.provider_id.is_dot() && !acc.lightweight_chat {
+      if (acc.provider_id.is_dot() || acc.provider_id.is_gemini()) && !acc.lightweight_chat {
         acc.lightweight_chat = true;
         startup_store_dirty = true;
       }
@@ -2275,15 +2275,15 @@ impl SessionManager {
       static FGS_LAST_SPAWN_MS: AtomicU64 = AtomicU64::new(0);
       let desired = snap.settings.group_relay_background_enabled
         && snap.group_chats.iter().any(|g| {
-          g.workflow_mode == GroupWorkflowMode::A2aRelay
-            && g.messages.iter().any(|m| {
-              matches!(
-                m.status,
-                GroupReplyStatus::Queued
-                  | GroupReplyStatus::Sending
-                  | GroupReplyStatus::Streaming
-              )
-            })
+          g.messages.iter().any(|m| {
+            matches!(
+              m.status,
+              GroupReplyStatus::Queued
+                | GroupReplyStatus::Sending
+                | GroupReplyStatus::Streaming
+                | GroupReplyStatus::WaitingApproval
+            )
+          })
         });
       let desired_code = u64::from(desired);
       let prev_desired = FGS_LAST_DESIRED.swap(desired_code, Ordering::SeqCst);
@@ -2421,13 +2421,12 @@ impl SessionManager {
     // Popup & suara mati (umum atau per akun): payload tetap dikirim agar
     // badge belum dibaca di frontend tetap terhitung, tanpa bunyi/popup.
     // Pengecualian: tes notifikasi tidak lewat fungsi ini.
-    if only_when_background
-      && cfg!(desktop)
-      && self.main_window_focused.load(Ordering::SeqCst)
-      && is_same_chat
-    {
-      return;
-    }
+    // Chat/grup sama sedang dibuka: tanpa popup sistem & suara di
+    // desktop maupun mobile; payload tetap dikirim untuk badge.
+    let suppress_popup_sound = is_same_chat
+      && (!cfg!(desktop) || self.main_window_focused.load(Ordering::SeqCst));
+    let show_popup = show_popup && !suppress_popup_sound;
+    let play_sound = play_sound && !suppress_popup_sound;
 
     #[cfg(desktop)]
     let window_focused = self.main_window_focused.load(Ordering::SeqCst);
@@ -3463,7 +3462,7 @@ impl SessionManager {
           .filter(|a| {
             a.auth_state == AuthState::Authenticated
               && (a.provider_id.is_cue()
-                || ((a.provider_id.is_xiaodou() || a.provider_id.is_dot()) && a.lightweight_chat))
+                || ((a.provider_id.is_xiaodou() || a.provider_id.is_dot() || a.provider_id.is_gemini()) && a.lightweight_chat))
           })
           .map(|a| AccountKey {
             provider_id: a.provider_id.clone(),

@@ -5244,7 +5244,8 @@ impl SessionManager {
     if target.auto_alias {
       if let Some(raw_id) = identity_opt {
         let cleaned = raw_id.trim();
-        if !cleaned.is_empty() && cleaned.len() <= 80 {
+        let generic = matches!(cleaned, "待登录账号" | "已登录账号" | "Akun" | "内置大脑");
+        if !generic && !cleaned.is_empty() && cleaned.len() <= 80 {
           if target.alias != cleaned {
             target.alias = cleaned.to_string();
             alias_updated = Some(cleaned.to_string());
@@ -5259,9 +5260,12 @@ impl SessionManager {
             .alias
             .strip_prefix("Akun ")
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-          let should_apply_soft = target.alias == "待登录账号"
-            || is_auto_numbered
-            || (cleaned != "已登录账号" && target.alias != cleaned);
+          let generic = matches!(cleaned, "待登录账号" | "已登录账号" | "Akun" | "内置大脑");
+          // Placeholder generik tidak menimpa Akun N; identitas lunak
+          // juga tidak mengganti nama bernomor yang konsisten.
+          let should_apply_soft = !generic
+            && !is_auto_numbered
+            && (target.alias == "待登录账号" || target.alias != cleaned);
           if should_apply_soft {
             target.alias = cleaned.to_string();
             alias_updated = Some(cleaned.to_string());

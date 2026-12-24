@@ -58,6 +58,20 @@ impl SessionManager {
           }
         }
       }
+      let alias = acc.alias.trim();
+      if alias.is_empty()
+        || matches!(alias, "待登录账号" | "已登录账号" | "Akun" | "内置大脑")
+      {
+        // Placeholder generik tampil "Akun N" sesuai urutan daftar,
+        // sama seperti permukaan lain.
+        let idx = locked
+          .store
+          .accounts
+          .iter()
+          .position(|a| a.provider_id == acc.provider_id && a.uuid == acc.uuid)
+          .unwrap_or(0);
+        return Some(format!("Akun {}", idx + 1));
+      }
       Some(acc.alias.clone())
     }
   }
@@ -2134,18 +2148,12 @@ impl SessionManager {
     // Bahan cermin ke kanal IM (Telegram) disiapkan sebelum isi pesan
     // berpindah ke inner; pengiriman cermin di-spawn sesudah kirim sukses
     // agar kegagalan Telegram tidak memblokir/menggagalkan kirim grup.
-    let mirror_text = {
-      let mut text = if content.trim().is_empty() {
-        "[Saya]".to_string()
-      } else {
-        format!("[Saya]\n{}", content.trim())
-      };
-      if let Some(atts) = attachments.as_ref() {
-        for att in atts {
-          text.push_str(&format!("\n[lampiran: {}]", att.name));
-        }
-      }
-      text
+    // Caption tidak menggandakan nama lampiran; berkas Telegram
+    // menampilkan namanya sendiri, kanal non-Telegram menambah label.
+    let mirror_text = if content.trim().is_empty() {
+      "[Saya]".to_string()
+    } else {
+      format!("[Saya]\n{}", content.trim())
     };
     // Berkas lampiran pengguna ikut dicerminkan sebagai media
     // (dari local_path bila ada, selain itu data_base64), bukan
@@ -2471,6 +2479,9 @@ impl SessionManager {
         let user_id = Uuid::new_v4().hyphenated().to_string();
         let target_keys: Vec<AccountKey> =
           target_accounts.iter().map(|(k, _, _)| k.clone()).collect();
+        let prev_shared_len = locked.store.group_chats[g_idx].shared_files.len();
+        let prev_messages_sent = locked.store.group_chats[g_idx].metrics.messages_sent;
+        let mut removed_task_card = None;
         // Berkas lampiran menjadi berkas bersama ruang grup (versi naik
         // bila nama sama), bukan alamat workspace pribadi semata.
         for media in &user_media {
@@ -2597,7 +2608,7 @@ impl SessionManager {
           && sender_name_override.as_deref() != Some("进度提醒");
         if created_auto_card {
           if locked.store.group_chats[g_idx].task_cards.len() >= 100 {
-            locked.store.group_chats[g_idx].task_cards.remove(0);
+            removed_task_card = Some(locked.store.group_chats[g_idx].task_cards.remove(0));
           }
           let step_lbl = active_template
             .as_ref()
@@ -2629,11 +2640,18 @@ impl SessionManager {
         }
 
         if let Err(error) = locked.persist_metadata() {
+          // Rollback utuh: pesan, kartu tugas (+kartu lama yang
+          // terbuang batas 100), shared_files, dan metrik.
           let messages = &mut locked.store.group_chats[g_idx].messages;
           messages.truncate(messages.len() - jobs.len() - 1);
           if created_auto_card {
             locked.store.group_chats[g_idx].task_cards.pop();
           }
+          if let Some(card) = removed_task_card {
+            locked.store.group_chats[g_idx].task_cards.insert(0, card);
+          }
+          locked.store.group_chats[g_idx].shared_files.truncate(prev_shared_len);
+          locked.store.group_chats[g_idx].metrics.messages_sent = prev_messages_sent;
           return Err(error);
         }
         Self::spawn_self_hosted_event_push_with_media(
@@ -4114,12 +4132,16 @@ impl SessionManager {
           })
         });
         let final_content = content_opt.as_deref().unwrap_or(&message.content);
-        if (from_im && !sender_bound)
+        // Putaran Telegram penjawab tak terikat: teks saja lewat
+        // agregat koordinator; bila ada media, cerminkan teks+media
+        // lewat koordinator agar media tidak hilang (agregat
+        // mengecualikan pesan bermedia, jadi tidak dobel).
+        if (from_im && !sender_bound && message.media.is_empty())
           || (final_content.trim().is_empty() && message.media.is_empty())
         {
           None
         } else {
-          let mut text = if final_content.trim().is_empty() {
+          let text = if final_content.trim().is_empty() {
             format!("[{}]", message.sender_name)
           } else {
             format!("[{}]\n{}", message.sender_name, final_content.trim())
@@ -4132,9 +4154,6 @@ impl SessionManager {
             group,
             &message.media,
           );
-          for media in &mirror_media {
-            text.push_str(&format!("\n[lampiran: {}]", media.name));
-          }
           Some((
             text,
             locked.store.settings.im_channels.clone(),

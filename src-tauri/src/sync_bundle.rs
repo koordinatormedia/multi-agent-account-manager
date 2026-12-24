@@ -258,6 +258,16 @@ pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
   Ok(trimmed.to_string())
 }
 
+/// Kata sandi backup BARU wajib lebih kuat. Restore/decrypt lama
+/// tetap menerima minimum lama agar backup lama tidak putus.
+pub fn validate_new_backup_passphrase(raw: &str) -> Result<String, String> {
+  let pass = validate_sync_passphrase(raw)?;
+  if pass.chars().count() < 10 {
+    return Err("Kata sandi backup baru minimal 10 karakter. Backup lama tetap bisa dipulihkan dengan kata sandi lamanya.".to_string());
+  }
+  Ok(pass)
+}
+
 pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Result<String, String> {
   let pass = validate_sync_passphrase(passphrase)?;
   let plaintext = serde_json::to_vec(payload).map_err(|e| format!("序列化同步数据失败: {e}"))?;
@@ -2693,5 +2703,15 @@ mod tests {
     .is_ok());
     assert!(validate_github_gist_raw_url("http://gist.githubusercontent.com/a").is_err());
     assert!(validate_github_gist_raw_url("https://evil.example.com/raw").is_err());
+  }
+
+  #[test]
+  fn new_backup_passphrase_stronger_but_old_restore_kept() {
+    // Backup baru minimal 10 karakter.
+    assert!(validate_new_backup_passphrase("pendek").is_err());
+    assert!(validate_new_backup_passphrase("123456789").is_err());
+    assert!(validate_new_backup_passphrase("1234567890").is_ok());
+    // Jalur lama (restore/decrypt) tetap menerima minimum lama.
+    assert!(validate_sync_passphrase("abcd").is_ok());
   }
 }

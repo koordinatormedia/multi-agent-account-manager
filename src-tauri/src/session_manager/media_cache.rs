@@ -2182,34 +2182,39 @@ impl SessionManager {
   }
 
   pub async fn storage_report(&self) -> serde_json::Value {
-    let (app_data_dir, referenced, msg_count, old_count) = {
+    let (app_data_dir, referenced, msg_count, old_count, complete) = {
       let locked = self.inner.lock().await;
       let cutoff = crate::storage::now_ms().saturating_sub(90 * 24 * 3600 * 1000);
       // Rujukan media + hitungan pesan mencakup riwayat dingin DB
       // dan direct chat, bukan hanya jendela grup di memori.
-      let (referenced, msg_count, old_count, _complete) = locked
+      self.sync_protected_shared_cache(&locked);
+      let (referenced, msg_count, old_count, complete) = locked
         .storage
         .referenced_media_and_group_stats(&locked.store, cutoff);
-      (locked.app_data_dir.clone(), referenced, msg_count, old_count)
+      (locked.app_data_dir.clone(), referenced, msg_count, old_count, complete)
     };
     let cache_dir = app_data_dir.join("media_cache");
+    let protected = Self::read_protected_shared_cache_names(&cache_dir);
     let (media_bytes, media_count) = Self::dir_stats(&cache_dir);
     let mut unref_bytes = 0u64; let mut unref_count = 0usize;
+    if complete {
     if let Ok(rd) = std::fs::read_dir(&cache_dir) {
       for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().to_string();
-        if name.contains(".dl-") { continue; }
+        if name.contains(".dl-") || name.starts_with('.') || protected.contains(&name) { continue; }
         if !referenced.contains(&name) {
           if let Ok(m) = ent.metadata() { if m.is_file() { unref_bytes += m.len(); unref_count += 1; } }
         }
       }
+    }
     }
     let log_bytes: u64 = ["diagnostics.log", "diagnostics.log.1"].iter()
       .filter_map(|n| std::fs::metadata(app_data_dir.join(n)).ok()).map(|m| m.len()).sum();
     serde_json::json!({
       "mediaCacheBytes": media_bytes, "mediaCacheCount": media_count,
       "unreferencedBytes": unref_bytes, "unreferencedCount": unref_count,
-      "logBytes": log_bytes, "groupMessageCount": msg_count, "oldGroupMessageCount": old_count
+      "logBytes": log_bytes, "groupMessageCount": msg_count, "oldGroupMessageCount": old_count,
+      "referencedComplete": complete
     })
   }
 
@@ -2225,7 +2230,15 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let cutoff = crate::storage::now_ms().saturating_sub(90 * 24 * 3600 * 1000);
       let mut removed_messages = 0usize;
+      self.sync_protected_shared_cache(&locked);
       if old_group_messages {
+        // Cek kelengkapan rujukan SEBELUM prune pesan lama.
+        let (_, _, _, complete_before) = locked
+          .storage
+          .referenced_media_and_group_stats(&locked.store, cutoff);
+        if !complete_before {
+          return Err("Daftar media yang masih dipakai tidak bisa dibaca lengkap, jadi penghapusan pesan lama dibatalkan agar tidak menghapus media yang masih dirujuk.".to_string());
+        }
         // Hapus juga riwayat dingin DB; store dimuat ulang dari DB
         // oleh prune agar posisi thread tetap konsisten.
         let InnerState { storage, store, .. } = &mut *locked;
@@ -2246,12 +2259,14 @@ impl SessionManager {
     let mut freed = 0u64; let mut removed = 0usize;
     let cache_dir = app_data_dir.join("media_cache");
     if all_media || unreferenced_media {
+      // Bersihkan cache tidak menghapus shared_files + indeks pelindung,
+      // termasuk mode semua cache.
+      let protected = Self::read_protected_shared_cache_names(&cache_dir);
       if let Ok(rd) = std::fs::read_dir(&cache_dir) {
         for ent in rd.flatten() {
           let name = ent.file_name().to_string_lossy().to_string();
-          // Unduhan yang sedang berjalan bukan media utuh.
-          if name.contains(".dl-") { continue; }
-          if !all_media && referenced.contains(&name) { continue; }
+          if name.contains(".dl-") || name.starts_with('.') || protected.contains(&name) { continue; }
+          if referenced.contains(&name) { continue; }
           if let Ok(m) = ent.metadata() {
             if m.is_file() && std::fs::remove_file(ent.path()).is_ok() {
               freed += m.len(); removed += 1;
@@ -2368,7 +2383,7 @@ impl SessionManager {
       .map_err(|err| err.to_string())?
       .map_err(|err| format!("保存文件失败: {err}"))?;
       let name = destination.file_name().unwrap_or_default().to_string_lossy();
-      Ok(format!("叠号/Downloads/{name}"))
+      Ok(format!("Remuse-pro/Downloads/{name}"))
     }
   }
 
