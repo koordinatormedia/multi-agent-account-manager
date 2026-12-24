@@ -1290,13 +1290,211 @@ impl OutboundSink {
     }
 }
 
+/// Penanda akhir jawaban yang dikirim langsung dari aplikasi (bukan
+/// jalur terjadwal anggota itu sendiri). Anggota terjadwal memeriksa
+/// penanda ini pada pesan botnya sendiri sebelum menjawab tugas yang
+/// sama, agar tidak dobel.
+pub const TELEGRAM_DIRECT_MARKER: &str = "— langsung via aplikasi";
+
+/// Tambahkan penanda langsung di baris terakhir (idempoten).
+pub fn append_direct_marker(text: &str) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return TELEGRAM_DIRECT_MARKER.to_string();
+    }
+    if trimmed
+        .lines()
+        .last()
+        .is_some_and(|line| line.trim() == TELEGRAM_DIRECT_MARKER)
+    {
+        return trimmed.to_string();
+    }
+    format!("{trimmed}\n{TELEGRAM_DIRECT_MARKER}")
+}
+
+/// Nama anggota/koordinator yang terpasang ke akun pengirim, TANPA
+/// peduli token botnya ada atau kosong. Inilah penentu "terpasang":
+/// akun terpasang tidak pernah boleh dicerminkan lewat bot lain.
+pub fn telegram_bound_member_name(
+    cfg: &ImChannelConfig,
+    sender: Option<&AccountKey>,
+) -> Option<String> {
+    let sender = &crate::storage::base_account_key(sender?);
+    if cfg.muse_talk_coordinator_account.as_ref() == Some(sender) {
+        return Some("Koordinator".to_string());
+    }
+    cfg.muse_talk_members
+        .iter()
+        .find(|m| m.account_key.as_ref() == Some(sender))
+        .map(|m| {
+            let name = m.name.trim();
+            if name.is_empty() {
+                "Anggota".to_string()
+            } else {
+                name.to_string()
+            }
+        })
+}
+
+/// Akun pengirim terpasang ke bot anggota/koordinator saluran ini
+/// (token boleh kosong; lihat `telegram_mirror_route`).
+pub fn telegram_sender_is_bound(cfg: &ImChannelConfig, sender: Option<&AccountKey>) -> bool {
+    telegram_bound_member_name(cfg, sender).is_some()
+}
+
+/// Rute cermin Telegram untuk satu jawaban grup. Tidak ada rute
+/// cadangan menyamar: jawaban akun terpasang hanya boleh keluar
+/// sebagai bot pasangannya sendiri.
+pub enum TelegramMirrorRoute {
+    /// Kirim memakai token bot pasangan akun itu sendiri (bot anggota
+    /// untuk anggota, bot koordinator hanya untuk akun koordinator).
+    OwnBot { token: String, member_name: String },
+    /// Akun belum terpasang ke bot mana pun: bot koordinator boleh
+    /// mengirim agregat, tetapi teks wajib atribusi jelas (bukan
+    /// awalan "[AkunN]" yang tampak seperti bot koordinator bicara).
+    CoordinatorAggregate,
+    /// Pesan pemilik akun sendiri dari grup aplikasi (sender None,
+    /// label "[Saya]"). Pemilik bukan koordinator: cermin ini wajib
+    /// atribusi eksplisit pemilik akun agar tidak tampak koordinator
+    /// yang bicara. Bot koordinator hanya kurirnya karena pemilik
+    /// tidak punya bot; jawaban anggota tetap bot masing-masing.
+    OwnerAttribution,
+    /// Akun terpasang tetapi token bot pasangannya kosong/belum
+    /// terambil: JANGAN kirim lewat koordinator. Error ini dicatat ke
+    /// status saluran; jalur terjadwal anggota itu yang menjawab di
+    /// Telegram (satu jawaban, sebagai botnya sendiri).
+    BlockedBound { member_name: String, reason: String },
+}
+
+pub fn telegram_mirror_route(
+    cfg: &ImChannelConfig,
+    sender: Option<&AccountKey>,
+) -> TelegramMirrorRoute {
+    let Some(sender) = sender else {
+        return TelegramMirrorRoute::OwnerAttribution;
+    };
+    let Some(member_name) = telegram_bound_member_name(cfg, Some(sender)) else {
+        return TelegramMirrorRoute::CoordinatorAggregate;
+    };
+    match telegram_bound_bot_token(cfg, Some(sender)) {
+        Some(token) => TelegramMirrorRoute::OwnBot { token, member_name },
+        None => {
+            let reason = if member_name == "Koordinator" {
+                "Token bot koordinator belum diisi, jawaban akun koordinator tidak dicerminkan ke Telegram".to_string()
+            } else {
+                format!(
+                    "Token bot {member_name} belum ada/belum terambil di aplikasi, jawaban {member_name} tidak dicerminkan lewat bot koordinator (anti menyamar). Tekan Sinkronkan di Grup Telegram atau masukkan token bot {member_name} sekali manual pada kartunya; sementara itu jalur terjadwal {member_name} yang menjawab di Telegram"
+                )
+            };
+            TelegramMirrorRoute::BlockedBound {
+                member_name,
+                reason,
+            }
+        }
+    }
+}
+
+/// Teks cermin sesuai rute. None = jangan kirim (rute terblokir).
+/// - Bot sendiri: label "[Nama]" dibuang (identitas bot sudah jelas),
+///   penanda langsung ditambah.
+/// - Agregat koordinator: label "[Nama]" diubah jadi atribusi jelas
+///   "(dari Nama di aplikasi, belum terpasang ke bot anggota)".
+/// - Polos (pesan pemilik/status): apa adanya.
+pub fn telegram_mirror_text(route: &TelegramMirrorRoute, text: &str) -> Option<String> {
+    match route {
+        TelegramMirrorRoute::OwnBot { .. } => {
+            Some(append_direct_marker(&strip_mirror_sender_label(text)))
+        }
+        TelegramMirrorRoute::CoordinatorAggregate => {
+            let stripped = strip_mirror_sender_label(text);
+            let label = text
+                .trim_start()
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once(']'))
+                .map(|(label, _)| label.trim().to_string())
+                .filter(|label| !label.is_empty() && !label.contains('\n'));
+            let attribution = match label {
+                Some(label) => {
+                    format!("(dari {label} di aplikasi, belum terpasang ke bot anggota)")
+                }
+                None => "(dari akun di aplikasi, belum terpasang ke bot anggota)".to_string(),
+            };
+            let body = stripped.trim();
+            let combined = if body.is_empty() {
+                attribution
+            } else {
+                format!("{attribution}\n{body}")
+            };
+            Some(append_direct_marker(&combined))
+        }
+        TelegramMirrorRoute::OwnerAttribution => {
+            // "[Saya]" dari aplikasi = pemilik akun, bukan
+            // koordinator. Atribusi eksplisit di baris pertama;
+            // anggota terjadwal tahu tugas ini sedang dijalankan
+            // langsung di aplikasi (lihat teks instruksi anggota).
+            let body = strip_mirror_sender_label(text);
+            let body = body.trim();
+            if body.is_empty() {
+                Some("(pemilik akun, via aplikasi — bukan koordinator)".to_string())
+            } else {
+                Some(format!(
+                    "(pemilik akun, via aplikasi — bukan koordinator)\n{body}"
+                ))
+            }
+        }
+        TelegramMirrorRoute::BlockedBound { .. } => None,
+    }
+}
+
+/// Atribusi agregat koordinator untuk jawaban akun yang belum
+/// terpasang (dipakai jalur dispatch agregat juga, agar formatnya
+/// sama persis dengan cermin).
+pub fn coordinator_aggregate_text(speaker: &str, stage: Option<&str>, text: &str) -> String {
+    let speaker = speaker.trim();
+    let who = if speaker.is_empty() { "akun" } else { speaker };
+    let stage_suffix = match stage.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(stage) => format!(" · {stage}"),
+        None => String::new(),
+    };
+    append_direct_marker(&format!(
+        "(dari {who}{stage_suffix} di aplikasi, belum terpasang ke bot anggota)\n{}",
+        text.trim()
+    ))
+}
+
+/// Batas daftar kunci pesan Telegram yang sudah diproses.
+pub const TELEGRAM_PROCESSED_MESSAGE_CAP: usize = 500;
+
+/// Kunci dedupe satu pesan Telegram masuk: chat + message_id.
+pub fn telegram_message_dedupe_key(chat_id: &str, message_id: i64) -> String {
+    format!("{}:{}", chat_id.trim(), message_id)
+}
+
+/// Klaim satu pesan masuk untuk diproses. Mengembalikan true bila
+/// pesan ini SUDAH pernah diklaim (duplikat: lewati, jangan jawab
+/// lagi). Klaim dicatat sebelum pemrosesan dimulai dan dibatasi
+/// `TELEGRAM_PROCESSED_MESSAGE_CAP` kunci terakhir.
+pub fn claim_telegram_message(cfg: &mut ImChannelConfig, chat_id: &str, message_id: i64) -> bool {
+    let key = telegram_message_dedupe_key(chat_id, message_id);
+    if cfg.telegram_processed_message_ids.iter().any(|k| k == &key) {
+        return true;
+    }
+    cfg.telegram_processed_message_ids.push(key);
+    let len = cfg.telegram_processed_message_ids.len();
+    if len > TELEGRAM_PROCESSED_MESSAGE_CAP {
+        cfg.telegram_processed_message_ids
+            .drain(..len - TELEGRAM_PROCESSED_MESSAGE_CAP);
+    }
+    false
+}
 
 /// Token bot Telegram pasangan akun pengirim (sinkron langsung):
 /// akun terikat ke bot anggota memakai token bot anggota itu, akun
 /// koordinator memakai token bot koordinator saluran. None = akun
-/// belum terikat / bot pasangan belum ada, cermin jatuh ke bot
-/// koordinator berlabel nama seperti sebelumnya. Token hanya dipakai
-/// untuk Bot API, tidak pernah ditampilkan atau dicatat.
+/// belum terikat ATAU token bot pasangannya kosong; pemanggil wajib
+/// membedakan keduanya lewat `telegram_mirror_route` dan tidak boleh
+/// jatuh diam-diam ke bot koordinator. Token hanya dipakai untuk
+/// Bot API, tidak pernah ditampilkan atau dicatat.
 pub fn telegram_bound_bot_token(
     cfg: &ImChannelConfig,
     sender: Option<&AccountKey>,
@@ -1693,6 +1891,8 @@ pub fn parse_qq_dispatch_event(
 #[derive(Debug, Clone)]
 pub struct TelegramParsedUpdate {
     pub update_id: i64,
+    /// message_id pesan di chat itu (dedupe chat+message_id persisten).
+    pub message_id: Option<i64>,
     pub chat_id: String,
     pub chat_type: String,
     pub message: Option<InboundMessage>,
@@ -1868,6 +2068,9 @@ pub fn parse_telegram_updates(
         })();
         out.push(TelegramParsedUpdate {
             update_id,
+            message_id: message
+                .and_then(|m| m.get("message_id"))
+                .and_then(|v| v.as_i64()),
             chat_id,
             chat_type,
             message: parsed,
@@ -2373,7 +2576,6 @@ impl ImChannelRuntime {
             sink: Option<OutboundSink>,
             setup_error: Option<String>,
             text: String,
-            fallback: Option<(OutboundSink, String)>,
         }
         let targets: Vec<MirrorTarget> = {
             let Ok(map) = self.last_sinks.lock() else {
@@ -2392,20 +2594,35 @@ impl ImChannelRuntime {
           // dari pesan masuk terakhir (context token / msg id).
           if cfg.kind == ImChannelKind::Telegram {
             let chat_id = cfg.telegram_chat_id.trim().to_string();
-            // Sinkron langsung: jawaban akun yang terikat ke bot
-            // anggota dikirim memakai bot pasangannya sendiri tanpa
-            // label nama; selain itu bot koordinator berlabel.
-            let bound_token = telegram_bound_bot_token(cfg, sender);
-            let has_bound_token = bound_token.is_some();
-            let target_text = if has_bound_token {
-              strip_mirror_sender_label(text)
-            } else {
-              text.to_string()
+            // Anti-menyamar/anti-dobel: jawaban akun terpasang hanya
+            // keluar sebagai bot pasangannya sendiri. Token pasangan
+            // kosong/gagal TIDAK jatuh ke bot koordinator; errornya
+            // dicatat ke status saluran dan jalur terjadwal anggota
+            // itu yang menjawab. Koordinator hanya mengirim jawaban
+            // akun koordinator, agregat teratribusi akun belum
+            // terpasang, dan pesan pemilik/status.
+            let route = telegram_mirror_route(cfg, sender);
+            let (bot_token, target_text, blocked_error) = match &route {
+              TelegramMirrorRoute::OwnBot { token, .. } => (
+                token.clone(),
+                telegram_mirror_text(&route, text).unwrap_or_default(),
+                None,
+              ),
+              TelegramMirrorRoute::CoordinatorAggregate
+              | TelegramMirrorRoute::OwnerAttribution => (
+                cfg.telegram_bot_token.trim().to_string(),
+                telegram_mirror_text(&route, text).unwrap_or_default(),
+                None,
+              ),
+              TelegramMirrorRoute::BlockedBound { reason, .. } => {
+                (String::new(), String::new(), Some(reason.clone()))
+              }
             };
-            let bot_token = bound_token.unwrap_or_else(|| cfg.telegram_bot_token.trim().to_string());
             // Chat ID yang sengaja dikosongkan tidak boleh jatuh ke sink
             // pesan masuk terakhir: itu tujuan grup lama.
-            let (sink, setup_error) = if bot_token.is_empty() {
+            let (sink, setup_error) = if let Some(err) = blocked_error {
+              (None, Some(err))
+            } else if bot_token.is_empty() {
               (
                 None,
                 Some(
@@ -2439,29 +2656,6 @@ impl ImChannelRuntime {
                 ),
               }
             };
-            // Cadangan: bila bot pasangan gagal, koordinator mengirim
-            // berlabel nama asli agar pesan tidak hilang.
-            let fallback = if has_bound_token
-                && !cfg.telegram_bot_token.trim().is_empty()
-                && !chat_id.is_empty()
-            {
-                crate::platform::new_reqwest_client_builder()
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .ok()
-                    .map(|client| {
-                        (
-                            OutboundSink::Telegram {
-                                client,
-                                bot_token: cfg.telegram_bot_token.trim().to_string(),
-                                chat_id: chat_id.clone(),
-                            },
-                            text.to_string(),
-                        )
-                    })
-            } else {
-                None
-            };
             return MirrorTarget {
               channel_id: cfg.id.clone(),
               kind: cfg.kind,
@@ -2469,7 +2663,6 @@ impl ImChannelRuntime {
               sink,
               setup_error,
               text: target_text,
-              fallback,
             };
           }
           MirrorTarget {
@@ -2479,23 +2672,20 @@ impl ImChannelRuntime {
             sink: map.get(&cfg.id).cloned(),
             setup_error: None,
             text: text.to_string(),
-            fallback: None,
           }
         })
         .collect()
         };
         for target in targets {
-            let mut result = match (target.sink, target.setup_error) {
+            // Tanpa cadangan menyamar: kegagalan bot pasangan dicatat
+            // sebagai error status saluran, bukan dikirim ulang lewat
+            // bot koordinator (yang juga berisiko dobel bila kiriman
+            // pertama sebenarnya sampai tetapi responsnya gagal).
+            let result = match (target.sink, target.setup_error) {
                 (Some(sink), _) => sink.send_mirror(&target.text, media).await,
                 (None, Some(err)) => Err(err),
                 (None, None) => continue,
             };
-            if result.is_err() {
-                if let Some((fallback_sink, fallback_text)) = target.fallback {
-                    // Agregat cadangan berlabel lewat koordinator.
-                    result = fallback_sink.send_mirror(&fallback_text, media).await;
-                }
-            }
             if let Err(err) = &result {
                 eprintln!(
                     "[im_channel] Gagal mencerminkan pesan grup ke kanal IM ({group_id}): {err}"
@@ -4031,12 +4221,23 @@ async fn run_telegram_worker(
                     let claim_owner_ref = claim_owner
                         .as_ref()
                         .map(|(chat_id, sender_id)| (chat_id.as_str(), sender_id.as_str()));
-                    let (learned_chat_id, owner_whitelisted) = mgr
+                    // Klaim dedupe chat+message_id bersamaan dengan
+                    // cursor, sebelum pemrosesan: update sama yang
+                    // diterima lagi (restart/ganti generasi worker)
+                    // tidak dijawab dua kali.
+                    let message_key = match (&parsed.message, parsed.message_id) {
+                        (Some(_), Some(message_id)) => {
+                            Some((parsed.chat_id.as_str(), message_id))
+                        }
+                        _ => None,
+                    };
+                    let (learned_chat_id, owner_whitelisted, already_processed) = mgr
                         .update_im_telegram_cursor(
                             &channel_id,
                             parsed.update_id,
                             learn_chat_id.as_deref(),
                             claim_owner_ref,
+                            message_key,
                         )
                         .await;
                     // Bot anggota yang mengirim pesan di grup ini
@@ -4112,6 +4313,12 @@ async fn run_telegram_worker(
                         continue;
                     }
 
+                    if already_processed {
+                        // Pesan yang sama sudah diklaim/diproses
+                        // sebelumnya: lewati agar tugas tidak dijawab
+                        // dua kali oleh aplikasi.
+                        continue;
+                    }
                     let Some(inbound) = parsed.message else {
                         continue;
                     };
@@ -4214,6 +4421,7 @@ mod tests {
             telegram_bot_token: "123456:token-rahasia".to_string(),
             telegram_chat_id: String::new(),
             telegram_last_update_id: 0,
+            telegram_processed_message_ids: Vec::new(),
             muse_talk_enabled: false,
             muse_talk_rules: crate::storage::DEFAULT_MUSE_TALK_RULES.to_string(),
             muse_talk_members: Vec::new(),
@@ -4238,6 +4446,7 @@ mod tests {
         // Pesan bot anggota di grup: message None, grup tetap terdeteksi.
         let bot_msg = TelegramParsedUpdate {
             update_id: 1,
+            message_id: Some(10),
             chat_id: "-1005907753082".to_string(),
             chat_type: "supergroup".to_string(),
             message: None,
@@ -4249,6 +4458,7 @@ mod tests {
         // Chat pribadi tidak dipelajari sebagai grup.
         let dm = TelegramParsedUpdate {
             update_id: 2,
+            message_id: Some(11),
             chat_id: "12345".to_string(),
             chat_type: "private".to_string(),
             message: None,
@@ -4639,6 +4849,165 @@ mod tests {
     }
 
     #[test]
+    fn telegram_mirror_route_coordinator_and_members_one_path_each() {
+        // Alur utuh grup ArsipNuswantoro: Koordinator + Anggota 1-6.
+        // Anggota 1-2 terpasang + token, 3-4 terpasang tanpa token,
+        // 5-6 akunnya tidak terpasang ke bot anggota mana pun.
+        let mut cfg = sample_cfg(ImChannelKind::Telegram);
+        cfg.telegram_bot_token = "100:koordinator".to_string();
+        cfg.telegram_chat_id = "-1005907753082".to_string();
+        let key = |uuid: &str| AccountKey {
+            provider_id: crate::providers::ProviderId::muse(),
+            uuid: uuid.to_string(),
+        };
+        cfg.muse_talk_coordinator_account = Some(key("u0"));
+        let member = |name: &str, token: &str, account: Option<AccountKey>| {
+            crate::storage::MuseTalkMember {
+                name: name.to_string(),
+                bot_token: token.to_string(),
+                account_key: account,
+                ..Default::default()
+            }
+        };
+        cfg.muse_talk_members = vec![
+            member("Anggota 1", "101:anggota1", Some(key("u1"))),
+            member("Anggota 2", "102:anggota2", Some(key("u2"))),
+            member("Anggota 3", "", Some(key("u3"))),
+            member("Anggota 4", "  ", Some(key("u4"))),
+            member("Anggota 5", "105:anggota5", None),
+            member("Anggota 6", "106:anggota6", None),
+        ];
+
+        // Simulasikan keputusan kirim cermin tiap penjawab: tepat satu
+        // jalur (bot, teks) atau tidak kirim sama sekali (terblokir).
+        let mut sends: Vec<(String, String)> = Vec::new();
+        let mut blocked: Vec<String> = Vec::new();
+        for n in 0..=6 {
+            let sender = key(&format!("u{n}"));
+            let label = if n == 0 {
+                "Koordinator".to_string()
+            } else {
+                format!("Akun{n}")
+            };
+            let text = format!("[{label}]\njawaban {n}");
+            let route = telegram_mirror_route(&cfg, Some(&sender));
+            match &route {
+                TelegramMirrorRoute::OwnBot { token, member_name } => {
+                    // Token botnya sendiri, bukan token koordinator
+                    // (kecuali penjawabnya memang akun koordinator).
+                    assert_eq!(token, &format!("10{n}:{}", if n == 0 { "koordinator".to_string() } else { format!("anggota{n}") }));
+                    let out = telegram_mirror_text(&route, &text).unwrap();
+                    assert!(!out.contains(&format!("[{label}]")), "{out}");
+                    assert!(out.ends_with(TELEGRAM_DIRECT_MARKER), "{out}");
+                    sends.push((member_name.clone(), out));
+                }
+                TelegramMirrorRoute::CoordinatorAggregate => {
+                    assert!(n == 5 || n == 6, "hanya tak terpasang yang agregat");
+                    let out = telegram_mirror_text(&route, &text).unwrap();
+                    assert!(
+                        out.starts_with(&format!(
+                            "(dari Akun{n} di aplikasi, belum terpasang ke bot anggota)"
+                        )),
+                        "{out}"
+                    );
+                    assert!(!out.contains(&format!("[Akun{n}]")), "{out}");
+                    assert!(out.ends_with(TELEGRAM_DIRECT_MARKER), "{out}");
+                    sends.push(("Koordinator-agregat".to_string(), out));
+                }
+                TelegramMirrorRoute::BlockedBound { member_name, reason } => {
+                    assert!(n == 3 || n == 4, "hanya terpasang tanpa token yang terblokir");
+                    assert_eq!(member_name, &format!("Anggota {n}"));
+                    assert!(reason.contains(&format!("Anggota {n}")), "{reason}");
+                    assert!(reason.contains("tidak dicerminkan lewat bot koordinator"), "{reason}");
+                    assert!(telegram_mirror_text(&route, &text).is_none());
+                    blocked.push(member_name.clone());
+                }
+                TelegramMirrorRoute::OwnerAttribution => {
+                    panic!("jawaban akun tidak boleh rute pesan pemilik")
+                }
+            }
+        }
+        // Koordinator + Anggota 1,2 (bot sendiri) + agregat 5,6 = 5
+        // kiriman; Anggota 3,4 tidak dikirim aplikasi (terjadwal yang
+        // menjawab). Tidak ada kiriman berawalan label "[AkunN]".
+        assert_eq!(sends.len(), 5);
+        assert_eq!(blocked, vec!["Anggota 3".to_string(), "Anggota 4".to_string()]);
+        for (bot, out) in &sends {
+            assert!(
+                !out.starts_with("[Akun"),
+                "bot {bot} mengirim label menyamar: {out}"
+            );
+        }
+        // Koordinator hanya mengirim jawaban koordinator + agregat
+        // teratribusi, tidak pernah jawaban anggota terpasang.
+        let coord_sends: Vec<&String> = sends
+            .iter()
+            .filter(|(bot, _)| bot.starts_with("Koordinator"))
+            .map(|(_, out)| out)
+            .collect();
+        assert_eq!(coord_sends.len(), 3);
+        assert!(coord_sends.iter().all(|out| !out.contains("jawaban 1")
+            && !out.contains("jawaban 2")
+            && !out.contains("jawaban 3")
+            && !out.contains("jawaban 4")));
+
+        // Pesan pemilik di aplikasi: atribusi eksplisit pemilik
+        // akun, bukan identitas koordinator, tanpa label "[Saya]".
+        let owner = telegram_mirror_route(&cfg, None);
+        assert_eq!(
+            telegram_mirror_text(&owner, "[Saya]\ntugas untuk semua").as_deref(),
+            Some("(pemilik akun, via aplikasi — bukan koordinator)\ntugas untuk semua")
+        );
+        assert_eq!(
+            telegram_mirror_text(&owner, "[Saya]").as_deref(),
+            Some("(pemilik akun, via aplikasi — bukan koordinator)")
+        );
+        // Penanda idempoten.
+        assert_eq!(
+            append_direct_marker(&format!("halo\n{TELEGRAM_DIRECT_MARKER}")),
+            format!("halo\n{TELEGRAM_DIRECT_MARKER}")
+        );
+        // Agregat dispatch formatnya sama: atribusi + penanda.
+        let agg = coordinator_aggregate_text("Akun2", None, "isi jawaban");
+        assert!(agg.starts_with("(dari Akun2 di aplikasi, belum terpasang ke bot anggota)"));
+        assert!(!agg.contains("[Akun2]"));
+        assert!(agg.ends_with(TELEGRAM_DIRECT_MARKER));
+    }
+
+    #[test]
+    fn telegram_processed_message_dedupe_persistent_and_capped() {
+        let mut cfg = sample_cfg(ImChannelKind::Telegram);
+        // Klaim pertama diproses, klaim yang sama duplikat.
+        assert!(!claim_telegram_message(&mut cfg, "-1001", 42));
+        assert!(claim_telegram_message(&mut cfg, "-1001", 42));
+        // message_id sama di chat lain bukan duplikat.
+        assert!(!claim_telegram_message(&mut cfg, "-1002", 42));
+        // Bertahan lewat serialisasi konfigurasi (persisten).
+        let json = serde_json::to_string(&cfg).unwrap();
+        let mut restored: ImChannelConfig = serde_json::from_str(&json).unwrap();
+        assert!(claim_telegram_message(&mut restored, "-1001", 42));
+        // Data lama tanpa field ini tetap terbaca (serde default).
+        let legacy: ImChannelConfig = serde_json::from_value(serde_json::json!({
+            "id": "ch1", "name": "Telegram", "kind": "telegram"
+        }))
+        .unwrap();
+        assert!(legacy.telegram_processed_message_ids.is_empty());
+        // Daftar dibatasi: kunci terlama terbuang, terbaru bertahan.
+        for id in 0..(TELEGRAM_PROCESSED_MESSAGE_CAP as i64 + 5) {
+            claim_telegram_message(&mut cfg, "-1009", id);
+        }
+        assert_eq!(
+            cfg.telegram_processed_message_ids.len(),
+            TELEGRAM_PROCESSED_MESSAGE_CAP
+        );
+        assert!(claim_telegram_message(
+            &mut cfg,
+            "-1009",
+            TELEGRAM_PROCESSED_MESSAGE_CAP as i64 + 4
+        ));
+    }
+
+    #[test]
     fn telegram_own_member_bot_messages_are_ignored() {
         let mut cfg = sample_cfg(ImChannelKind::Telegram);
         cfg.muse_talk_coordinator_bot_id = Some(111);
@@ -4732,10 +5101,24 @@ mod tests {
     }
 
     #[test]
+    fn telegram_chat_id_json_numeric_id_sent_as_number() {
+        // Chat ID grup forum ArsipNuswantoro dikirim sebagai angka
+        // JSON (bukan string) ke getChatAdministrators/getChat;
+        // username kanal tetap string.
+        assert_eq!(
+            telegram_chat_id_json("-1005907753082"),
+            json!(-1005907753082_i64)
+        );
+        assert!(telegram_chat_id_json("-1005907753082").is_number());
+        assert_eq!(telegram_chat_id_json(" @pengumuman "), json!("@pengumuman"));
+    }
+
+    #[test]
     fn telegram_learn_decision_claims_owner_on_learn_and_group_move() {
         fn parsed(chat_id: &str, sender_id: &str) -> TelegramParsedUpdate {
             TelegramParsedUpdate {
                 update_id: 1,
+                message_id: Some(10),
                 chat_id: chat_id.to_string(),
                 chat_type: if chat_id.starts_with('-') { "supergroup".to_string() } else { "private".to_string() },
                 message: Some(InboundMessage {

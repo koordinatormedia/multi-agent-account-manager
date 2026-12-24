@@ -92,6 +92,8 @@ export interface ImChannelConfig {
   telegramBotToken: string;
   telegramChatId: string;
   telegramLastUpdateId: number;
+  /** Kunci chat:message pesan Telegram yang sudah diproses (anti-dobel). */
+  telegramProcessedMessageIds?: string[];
   // Muse Talk (opsional dari backend lama): Muse terjadwal langsung
   // mengecek grup Telegram saluran ini, tanpa server perantara.
   museTalkEnabled?: boolean;

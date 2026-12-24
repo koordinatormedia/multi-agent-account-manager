@@ -2150,6 +2150,9 @@ impl SessionManager {
     // agar kegagalan Telegram tidak memblokir/menggagalkan kirim grup.
     // Caption tidak menggandakan nama lampiran; berkas Telegram
     // menampilkan namanya sendiri, kanal non-Telegram menambah label.
+    // "[Saya]" + sender None = pesan pemilik akun sendiri. Cermin
+    // Telegram mengubahnya jadi atribusi eksplisit pemilik akun
+    // (bukan koordinator); jawaban anggota memakai bot masing-masing.
     let mirror_text = if content.trim().is_empty() {
       "[Saya]".to_string()
     } else {
@@ -4117,18 +4120,22 @@ impl SessionManager {
           .find(|msg| msg.role == "user")
           .is_some_and(|msg| msg.sender_name != "Saya");
         // Sinkron langsung: putaran dari Telegram tetap dicerminkan
-        // bila akun penjawab terikat ke bot pasangannya, agar jawaban
-        // tampil di Telegram sebagai bot anggota itu sendiri (jalur
-        // dispatch tidak lagi mengirim agregat untuk penjawab
-        // terikat, jadi tidak dobel). Penjawab belum terikat tetap
-        // dilewati di sini dan dikirim agregat lewat bot koordinator.
+        // bila akun penjawab terpasang ke bot pasangannya, agar
+        // jawaban tampil di Telegram sebagai bot anggota itu sendiri
+        // (jalur dispatch tidak mengirim agregat untuk penjawab
+        // terpasang, jadi tidak dobel). Terpasang TANPA token tetap
+        // terpasang: cermin diblokir jujur di status saluran dan
+        // jalur terjadwal anggota itu yang menjawab — tidak pernah
+        // jatuh ke agregat "[AkunN]" bot koordinator. Penjawab belum
+        // terpasang tetap dilewati di sini (teks saja) dan dikirim
+        // agregat teratribusi lewat bot koordinator.
         let sender_bound = message.sender.as_ref().is_some_and(|sender| {
           locked.store.settings.im_channels.iter().any(|cfg| {
             cfg.enabled
               && cfg.kind == crate::storage::ImChannelKind::Telegram
               && cfg.target_kind == crate::storage::ImChannelTargetKind::Group
               && cfg.target_group_id.as_deref() == Some(group_id)
-              && crate::im_channel::telegram_bound_bot_token(cfg, Some(sender)).is_some()
+              && crate::im_channel::telegram_sender_is_bound(cfg, Some(sender))
           })
         });
         let final_content = content_opt.as_deref().unwrap_or(&message.content);

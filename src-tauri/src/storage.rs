@@ -463,6 +463,13 @@ pub struct ImChannelConfig {
     pub telegram_chat_id: String,
     #[serde(default)]
     pub telegram_last_update_id: i64,
+    /// Kunci "chat_id:message_id" pesan Telegram masuk yang sudah
+    /// diklaim worker untuk diproses (anti-dobel persisten, dibatasi
+    /// jumlahnya). Cursor update_id saja tidak cukup: worker yang
+    /// restart/berganti generasi bisa menerima update yang sama lagi
+    /// sebelum offset berikutnya terkirim ke Telegram.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub telegram_processed_message_ids: Vec<String>,
     /// Muse Talk: Muse-nya sendiri terjadwal langsung mengecek grup
     /// Telegram ini (tanpa server perantara). Pengaturan awal di sini.
     #[serde(default)]

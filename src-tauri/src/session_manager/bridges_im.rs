@@ -52,6 +52,15 @@ fn merge_existing_im_channel_state(
     } else if channel.telegram_last_update_id == 0 && existing.telegram_last_update_id != 0 {
         channel.telegram_last_update_id = existing.telegram_last_update_id;
     }
+    // Daftar dedupe pesan masuk tidak boleh hilang hanya karena
+    // frontend menyimpan ulang kanal tanpa field ini; kunci chat+
+    // message_id tetap berlaku walau token bot koordinator diganti.
+    if channel.telegram_processed_message_ids.is_empty()
+        && !existing.telegram_processed_message_ids.is_empty()
+    {
+        channel.telegram_processed_message_ids =
+            existing.telegram_processed_message_ids.clone();
+    }
 }
 
 /// Terapkan cursor Telegram, pembelajaran Chat ID, dan whitelist pemilik
@@ -66,22 +75,37 @@ fn merge_existing_im_channel_state(
 /// membuat worker lama yang balapan dengan penyimpanan konfigurasi tidak
 /// bisa menimpa tujuan baru atau memasukkan orang asing ke whitelist.
 ///
-/// Mengembalikan `(changed, learned_chat_id, owner_whitelisted)`.
+/// `message_key` berisi `(chat_id, message_id)` pesan manusia yang
+/// akan diproses: diklaim persisten di mutasi yang sama dengan cursor,
+/// sebelum pemrosesan dimulai, agar update yang sama (worker restart/
+/// berganti generasi, offset belum terkirim) tidak dijawab dua kali.
+///
+/// Mengembalikan `(changed, learned_chat_id, owner_whitelisted,
+/// already_processed)`.
 fn apply_telegram_cursor_update(
     channel: &mut crate::storage::ImChannelConfig,
     update_id: i64,
     learn_chat_id: Option<&str>,
     claim_owner: Option<(&str, &str)>,
-) -> (bool, bool, bool) {
+    message_key: Option<(&str, i64)>,
+) -> (bool, bool, bool, bool) {
     let mut changed = false;
     let mut learned_chat_id = false;
     let mut owner_whitelisted = false;
+    let mut already_processed = false;
     if update_id > channel.telegram_last_update_id {
         channel.telegram_last_update_id = update_id;
         changed = true;
     }
     if channel.kind != crate::storage::ImChannelKind::Telegram {
-        return (changed, learned_chat_id, owner_whitelisted);
+        return (changed, learned_chat_id, owner_whitelisted, already_processed);
+    }
+    if let Some((chat_id, message_id)) = message_key {
+        already_processed =
+            crate::im_channel::claim_telegram_message(channel, chat_id, message_id);
+        if !already_processed {
+            changed = true;
+        }
     }
     if let Some(chat_id) = learn_chat_id.map(str::trim).filter(|c| !c.is_empty()) {
         if channel.telegram_chat_id.trim().is_empty() {
@@ -132,7 +156,7 @@ fn apply_telegram_cursor_update(
             }
         }
     }
-    (changed, learned_chat_id, owner_whitelisted)
+    (changed, learned_chat_id, owner_whitelisted, already_processed)
 }
 
 /// Status Muse Talk sesudah Hubungkan/Tes/Sinkron aturan. Tidak pernah
@@ -207,7 +231,7 @@ fn muse_talk_instruction_text(
         })
         .collect();
     let bound_line = if me.is_some_and(|m| m.account_key.is_some()) {
-        "Sinkron langsung: akunmu ada di aplikasi Remuse-pro dan terikat ke botmu. Saat aplikasi terbuka, perintah diteruskan langsung ke akunmu di aplikasi dan jawabanmu tampil di grup ini sebagai botmu sendiri; jalur terjadwal di bawah tetap berlaku saat aplikasi tertutup. Jangan menjawab dua kali untuk perintah yang sama."
+        "Sinkron langsung: akunmu ada di aplikasi Remuse-pro dan terpasang ke botmu. Saat aplikasi terbuka, perintah diteruskan langsung ke akunmu di aplikasi dan jawabanmu tampil di grup ini sebagai botmu sendiri, diakhiri baris penanda \"— langsung via aplikasi\"; jalur terjadwal di bawah tetap berlaku saat aplikasi tertutup. Anti-dobel wajib: sebelum menjawab terjadwal, baca dulu pesan grup sesudah pesan tugas itu; bila botmu sendiri (ID/username botmu) sudah menjawab tugas yang sama — termasuk jawaban berpenanda \"— langsung via aplikasi\" — diam, jangan menjawab lagi. Bila tugas baru saja masuk dan jawaban langsung mungkin sedang dikerjakan aplikasi, cek ulang sekali sesudah ±2 menit sebelum mengirim jawaban terjadwal. Deduplikasi juga berdasarkan chat + message_id: pesan tugas yang sama tidak pernah dijawab dua kali."
     } else {
         "Sinkron langsung: akunmu tidak ada di aplikasi Remuse-pro, jadi kamu hanya berjalan terjadwal lewat botmu seperti di bawah."
     };
@@ -261,6 +285,8 @@ fn muse_talk_instruction_text(
      \n\
      Anti-loop dan tata cara membalas:\n\
      - Abaikan pesan botmu sendiri; deduplikasi berdasarkan chat + message_id agar pesan yang sama tidak dijawab dua kali.\n\
+     - Sebelum menjawab terjadwal, periksa pesan sesudah pesan tugas: bila botmu sendiri sudah menjawab tugas yang sama (termasuk yang diakhiri baris \"— langsung via aplikasi\"), diam. Jawaban berpenanda itu berarti aplikasi sudah menjawab langsung sebagai botmu; jangan diulang jalur terjadwal.\n\
+     - Pesan berawalan \"(pemilik akun, via aplikasi — bukan koordinator)\" adalah perintah pemilik akun dari aplikasi, bukan pesan koordinator. Tugas itu sedang dijalankan langsung oleh anggota di aplikasi dan jawabannya tampil sebagai bot masing-masing: jangan langsung menjawab terjadwal. Cek ulang sesudah ±2 menit; bila botmu sudah menjawab (berpenanda langsung), diam. Hanya bila botmu belum menjawab sama sekali dan tugas itu memang untukmu/semua anggota (mis. token botmu belum ada di aplikasi sehingga jawaban langsung tidak bisa tampil), barulah jawab terjadwal sekali sebagai botmu sendiri.\n\
      - Satu balasan untuk satu sapaan/tugas terarah; sapa balik hanya sekali per anggota.\n\
      - Sapaan tidak diulang, dan sapaan lama tidak digabung dengan jawaban tugas baru; jawab hanya yang bertanya/disebut/dibalas/ditugaskan.\n\
      - Pakai baris baru asli dalam pesan, jangan menulis literal \\n.\n\
@@ -427,6 +453,89 @@ fn parse_admin_bots(admins: &serde_json::Value, coordinator_bot_id: Option<i64>)
         out.push(DiscoveredAdminBot { bot_id, username, display_name, is_admin: true, source: "admin grup" });
     }
     out
+}
+
+/// Jumlah entri admin persis seperti dikembalikan Telegram pada
+/// respons getChatAdministrators yang sama dengan yang diparse
+/// parse_admin_bots. Angka ini di pesan sinkron adalah bukti isi
+/// respons saat itu: "2 admin" berarti array-nya berisi 2 entri,
+/// bukan bot admin lain tersaring di aplikasi.
+fn admin_total_count(admins: &serde_json::Value) -> usize {
+    admins.as_array().map(|a| a.len()).unwrap_or(0)
+}
+
+/// Diagnostik jujur bila admin terbaca sedikit (<= 2 entri, pola
+/// pemilik + koordinator): sebut rincian status/bot-manusia dari
+/// array getChatAdministrators itu sendiri dan jenis chat dari
+/// getChat (type, is_forum, kecocokan id), tanpa mengubah grup.
+/// None bila admin terbaca lebih dari 2. Kesimpulan tidak ditebak:
+/// bot yang baru dijadikan admin sesudah sinkron ini baru terbaca
+/// pada Sinkronkan berikutnya.
+fn telegram_admin_diagnostic(
+    admins: &serde_json::Value,
+    chat: Option<&serde_json::Value>,
+    chat_error: Option<&str>,
+    chat_id: &str,
+) -> Option<String> {
+    let total = admin_total_count(admins);
+    if total > 2 {
+        return None;
+    }
+    let (mut creator, mut administrator, mut other_status) = (0usize, 0usize, 0usize);
+    let (mut bots, mut humans, mut unknown_kind) = (0usize, 0usize, 0usize);
+    if let Some(list) = admins.as_array() {
+        for entry in list {
+            match entry.get("status").and_then(|v| v.as_str()) {
+                Some("creator") => creator += 1,
+                Some("administrator") => administrator += 1,
+                _ => other_status += 1,
+            }
+            match entry.get("user").and_then(|u| u.get("is_bot")).and_then(|v| v.as_bool()) {
+                Some(true) => bots += 1,
+                Some(false) => humans += 1,
+                None => unknown_kind += 1,
+            }
+        }
+    }
+    let mut status_parts = vec![
+        format!("{creator} creator"),
+        format!("{administrator} administrator"),
+    ];
+    if other_status > 0 {
+        status_parts.push(format!("{other_status} status lain/tidak terbaca"));
+    }
+    let mut kind_parts = vec![format!("{bots} bot"), format!("{humans} manusia")];
+    if unknown_kind > 0 {
+        kind_parts.push(format!("{unknown_kind} is_bot tidak terbaca"));
+    }
+    let chat_part = match chat {
+        Some(chat) => {
+            let kind = chat.get("type").and_then(|v| v.as_str()).unwrap_or("tidak terbaca");
+            let is_forum = match chat.get("is_forum").and_then(|v| v.as_bool()) {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "tidak terbaca",
+            };
+            let returned_id = chat.get("id").and_then(|v| v.as_i64());
+            let id_part = match (returned_id, chat_id.trim().parse::<i64>()) {
+                (Some(id), Ok(expected)) if id == expected => {
+                    format!("id getChat {id} cocok dengan Chat ID sinkron")
+                }
+                (Some(id), _) => format!("id getChat {id} TIDAK cocok dengan Chat ID sinkron {chat_id}"),
+                (None, _) => "id getChat tidak terbaca".to_string(),
+            };
+            format!("getChat type {kind}, is_forum {is_forum}, {id_part}")
+        }
+        None => match chat_error {
+            Some(e) => format!("getChat tidak terbaca ({e})"),
+            None => "getChat tidak terbaca".to_string(),
+        },
+    };
+    Some(format!(
+        "diagnostik admin: getChatAdministrators mengembalikan {total} entri saat sinkron ini ({}, {}); {chat_part}; bot anggota yang belum admin saat sinkron ini tidak ada di daftar itu, dan yang baru dijadikan admin sesudahnya baru terbaca pada Sinkronkan berikutnya",
+        status_parts.join(", "),
+        kind_parts.join(", ")
+    ))
 }
 
 
@@ -2208,7 +2317,7 @@ impl SessionManager {
         )
         .await
         .map_err(|e| format!("Daftar admin grup tidak terbaca: {e}. Pastikan bot koordinator admin di grup itu, lalu Sinkronkan ulang."))?;
-        let admin_total = admins.as_array().map(|a| a.len()).unwrap_or(0);
+        let admin_total = admin_total_count(&admins);
         let mut discovered = parse_admin_bots(&admins, channel.muse_talk_coordinator_bot_id);
         let admin_bots = discovered.len();
         // Bot anggota tidak wajib admin: cari juga dari pesan grup yang
@@ -2225,13 +2334,22 @@ impl SessionManager {
             if !discovered.iter().any(|b| b.bot_id == bot.bot_id) { seen_bots += 1; discovered.push(bot); }
         }
         let mut pinned_bots = 0usize;
-        if let Ok(chat) = crate::im_channel::telegram_bot_api(
+        // Respons getChat yang sama dipakai untuk pesan terpin dan,
+        // bila admin terbaca sedikit, diagnostik jenis chat di pesan
+        // sinkron. Baca-saja: grup tidak diubah.
+        let mut chat_for_diagnostic: Option<serde_json::Value> = None;
+        let mut chat_error: Option<String> = None;
+        match crate::im_channel::telegram_bot_api(
             client, &coordinator_token, "getChat",
             serde_json::json!({ "chat_id": crate::im_channel::telegram_chat_id_json(&chat_id) }),
         ).await {
-            for bot in parse_pinned_bot(&chat, channel.muse_talk_coordinator_bot_id) {
-                if !discovered.iter().any(|b| b.bot_id == bot.bot_id) { pinned_bots += 1; discovered.push(bot); }
+            Ok(chat) => {
+                for bot in parse_pinned_bot(&chat, channel.muse_talk_coordinator_bot_id) {
+                    if !discovered.iter().any(|b| b.bot_id == bot.bot_id) { pinned_bots += 1; discovered.push(bot); }
+                }
+                chat_for_diagnostic = Some(chat);
             }
+            Err(e) => chat_error = Some(e),
         }
         let discovered_total = discovered.len();
         let (added, left, skipped) = merge_discovered_members(&mut channel.muse_talk_members, &discovered);
@@ -2270,6 +2388,14 @@ impl SessionManager {
         if !skipped.is_empty() { parts.push(format!("{} bot anggota tidak masuk daftar karena batas 20 anggota: {}", skipped.len(), skipped.join(", "))); }
         if manual > 0 { parts.push(format!("{manual} bot bukan managed bot, tokennya perlu dimasukkan sekali manual")); }
         parts.push(format!("bot anggota ditemukan dari admin grup {admin_bots}, pesan grup {seen_bots}, pesan terpin {pinned_bots}; bot anggota tidak perlu jadi admin"));
+        if let Some(diagnostic) = telegram_admin_diagnostic(
+            &admins,
+            chat_for_diagnostic.as_ref(),
+            chat_error.as_deref(),
+            &chat_id,
+        ) {
+            parts.push(diagnostic);
+        }
         if total == 0 {
             parts.push("belum ada bot anggota yang terlihat di grup ini; sesudah aplikasi terhubung, tiap anggota cukup mengirim satu pesan di grup Telegram itu lalu tekan Sinkronkan ulang, sesudah itu anggota tersimpan permanen dan tidak perlu memancing lagi".to_string());
         }
@@ -2443,16 +2569,19 @@ impl SessionManager {
     }
 
     /// Majukan cursor Telegram dan, bila ada, pelajari Chat ID baru sekaligus
-    /// whitelist pemiliknya secara atomik. Mengembalikan
-    /// `(learned_chat_id, owner_whitelisted)` agar worker menyelaraskan
-    /// salinan konfigurasi lokalnya dengan yang benar-benar tersimpan.
+    /// whitelist pemiliknya secara atomik; pesan manusia yang akan
+    /// diproses diklaim persisten (dedupe chat+message_id) di mutasi
+    /// yang sama. Mengembalikan `(learned_chat_id, owner_whitelisted,
+    /// already_processed)` agar worker menyelaraskan salinan
+    /// konfigurasi lokalnya dan melewati pesan duplikat.
     pub(crate) async fn update_im_telegram_cursor(
         &self,
         channel_id: &str,
         update_id: i64,
         learn_chat_id: Option<&str>,
         claim_owner: Option<(&str, &str)>,
-    ) -> (bool, bool) {
+        message_key: Option<(&str, i64)>,
+    ) -> (bool, bool, bool) {
         let mut locked = self.inner.lock().await;
         let Some(ch) = locked
             .store
@@ -2461,14 +2590,14 @@ impl SessionManager {
             .iter_mut()
             .find(|c| c.id == channel_id)
         else {
-            return (false, false);
+            return (false, false, false);
         };
-        let (changed, learned_chat_id, owner_whitelisted) =
-            apply_telegram_cursor_update(ch, update_id, learn_chat_id, claim_owner);
+        let (changed, learned_chat_id, owner_whitelisted, already_processed) =
+            apply_telegram_cursor_update(ch, update_id, learn_chat_id, claim_owner, message_key);
         if changed {
             locked.persist_or_notify(MessageWrites::Unchanged);
         }
-        (learned_chat_id, owner_whitelisted)
+        (learned_chat_id, owner_whitelisted, already_processed)
     }
 
     /// Catat permanen bot pengirim yang terlihat worker di grup
@@ -2893,10 +3022,14 @@ impl SessionManager {
                             | GroupReplyStatus::WaitingApproval
                     )
                 });
-                // Sinkron langsung: jawaban akun yang terikat ke bot
-                // pasangannya sudah dicerminkan ke Telegram sebagai bot
-                // anggota itu sendiri saat selesai, jadi tidak ikut
-                // agregat bot koordinator (anti-dobel/anti-loop).
+                // Sinkron langsung: jawaban akun yang terpasang ke bot
+                // pasangannya dicerminkan ke Telegram sebagai bot
+                // anggota itu sendiri saat selesai (atau diblokir
+                // jujur bila tokennya kosong, lalu jalur terjadwalnya
+                // yang menjawab), jadi tidak pernah ikut agregat bot
+                // koordinator (anti-dobel/anti-menyamar). Terpasang
+                // ditentukan pasangan akunnya, bukan ada/tidaknya
+                // token.
                 let bound_senders: Vec<AccountKey> = locked
                     .store
                     .settings
@@ -2913,7 +3046,6 @@ impl SessionManager {
                         let mut keys: Vec<AccountKey> = cfg
                             .muse_talk_members
                             .iter()
-                            .filter(|m| !m.bot_token.trim().is_empty())
                             .filter_map(|m| m.account_key.clone())
                             .collect();
                         if let Some(coord) = &cfg.muse_talk_coordinator_account {
@@ -2988,6 +3120,10 @@ impl SessionManager {
                     return Err("Anggota grup belum memberi balasan yang valid".to_string());
                 }
 
+                // Agregat koordinator hanya berisi akun yang belum
+                // terpasang: selalu atribusi jelas + penanda langsung,
+                // tidak pernah awalan "[AkunN]" atau teks polos yang
+                // tampak seperti koordinator/pemilik yang menjawab.
                 if reply_mode == crate::storage::ImChannelReplyMode::Summary {
                     if let Some((speaker, _, text)) =
                         finished_replies.iter().rev().find(|(_, stg, _)| {
@@ -2995,20 +3131,30 @@ impl SessionManager {
                                 .is_some_and(|s| s.starts_with("指挥汇总") || s == "综合定稿")
                         })
                     {
-                        return Ok(format!("[{speaker} · ringkasan]\n{text}"));
+                        return Ok(crate::im_channel::coordinator_aggregate_text(
+                            speaker,
+                            Some("ringkasan"),
+                            text,
+                        ));
                     }
-                    if finished_replies.len() == 1 {
-                        return Ok(finished_replies[0].2.clone());
-                    }
-                } else if finished_replies.len() == 1 {
-                    return Ok(finished_replies[0].2.clone());
+                }
+                if finished_replies.len() == 1 {
+                    let (speaker, stage, text) = &finished_replies[0];
+                    return Ok(crate::im_channel::coordinator_aggregate_text(
+                        speaker,
+                        stage.as_deref(),
+                        text,
+                    ));
                 }
 
                 let formatted = finished_replies
                     .into_iter()
-                    .map(|(speaker, stage, text)| match stage {
-                        Some(s) if !s.trim().is_empty() => format!("[{speaker} · {s}]\n{text}"),
-                        _ => format!("[{speaker}]\n{text}"),
+                    .map(|(speaker, stage, text)| {
+                        crate::im_channel::coordinator_aggregate_text(
+                            &speaker,
+                            stage.as_deref(),
+                            &text,
+                        )
                     })
                     .collect::<Vec<_>>()
                     .join("\n\n---\n\n");
@@ -3523,7 +3669,8 @@ mod telegram_channel_state_tests {
         apply_telegram_cursor_update, ensure_muse_talk_app_group, merge_existing_im_channel_state,
         apply_managed_token_error, apply_managed_token_result, coordinator_is_group_admin,
         merge_discovered_members, muse_talk_auto_match_accounts, muse_talk_bound_accounts, parse_seen_bots_from_updates,
-        muse_talk_instruction_text, parse_admin_bots, pick_group_candidate, telegram_coordinator_token_taken,
+        admin_total_count, muse_talk_instruction_text, parse_admin_bots, pick_group_candidate,
+        telegram_admin_diagnostic, telegram_coordinator_token_taken,
         telegram_group_chat_id_taken, DiscoveredAdminBot,
         sanitize_muse_talk_members, suggest_muse_talk_bot_username, validate_muse_talk_member_bots,
     };
@@ -3588,11 +3735,12 @@ mod telegram_channel_state_tests {
         let mut channel = telegram_cfg();
         channel.telegram_chat_id = String::new();
         channel.allowed_senders = Vec::new();
-        let (changed, learned, whitelisted) = apply_telegram_cursor_update(
+        let (changed, learned, whitelisted, _) = apply_telegram_cursor_update(
             &mut channel,
             501,
             Some("-100222"),
             Some(("-100222", "12345")),
+            None,
         );
         assert!(changed && learned && !whitelisted);
         assert_eq!(channel.telegram_chat_id, "-100222");
@@ -3603,11 +3751,12 @@ mod telegram_channel_state_tests {
 
         // Pesan berikutnya dari orang lain di grup yang sama tidak ikut masuk
         // whitelist dan tidak menimpa Chat ID yang sudah dipelajari.
-        let (_, learned, whitelisted) = apply_telegram_cursor_update(
+        let (_, learned, whitelisted, _) = apply_telegram_cursor_update(
             &mut channel,
             502,
             Some("-100333"),
             Some(("-100222", "99999")),
+            None,
         );
         assert!(!learned && !whitelisted);
         assert_eq!(channel.telegram_chat_id, "-100222");
@@ -3622,8 +3771,8 @@ mod telegram_channel_state_tests {
         let mut channel = telegram_cfg();
         channel.telegram_chat_id = "-100222".to_string();
         channel.allowed_senders = Vec::new();
-        let (_, learned, whitelisted) =
-            apply_telegram_cursor_update(&mut channel, 501, None, Some(("-100222", "12345")));
+        let (_, learned, whitelisted, _) =
+            apply_telegram_cursor_update(&mut channel, 501, None, Some(("-100222", "12345")), None);
         assert!(!learned && !whitelisted);
         assert!(channel.allowed_senders.is_empty());
         assert_eq!(channel.pending_owner_sender_id, "12345");
@@ -3631,10 +3780,60 @@ mod telegram_channel_state_tests {
         // Klaim dari chat lain tidak berlaku untuk tujuan yang tersimpan.
         let mut channel = telegram_cfg();
         channel.allowed_senders = Vec::new();
-        let (_, _, whitelisted) =
-            apply_telegram_cursor_update(&mut channel, 501, None, Some(("-100999", "12345")));
+        let (_, _, whitelisted, _) =
+            apply_telegram_cursor_update(&mut channel, 501, None, Some(("-100999", "12345")), None);
         assert!(!whitelisted);
         assert!(channel.allowed_senders.is_empty());
+    }
+
+    #[test]
+    fn telegram_cursor_claims_message_once_and_merge_keeps_dedupe() {
+        let mut channel = telegram_cfg();
+        // Pesan pertama diklaim; update yang sama diterima lagi
+        // (restart/ganti generasi worker) terdeteksi duplikat.
+        let (_, _, _, dup) = apply_telegram_cursor_update(
+            &mut channel,
+            501,
+            None,
+            None,
+            Some(("-100111", 42)),
+        );
+        assert!(!dup);
+        let (_, _, _, dup) = apply_telegram_cursor_update(
+            &mut channel,
+            501,
+            None,
+            None,
+            Some(("-100111", 42)),
+        );
+        assert!(dup);
+        // Simpan ulang dari frontend tanpa field dedupe tidak
+        // menghapus daftarnya.
+        let mut resaved = channel.clone();
+        resaved.telegram_processed_message_ids = Vec::new();
+        merge_existing_im_channel_state(&mut resaved, &channel);
+        assert_eq!(resaved.telegram_processed_message_ids.len(), 1);
+    }
+
+    #[test]
+    fn muse_talk_instruction_bound_member_checks_direct_marker() {
+        let mut channel = telegram_cfg();
+        channel.muse_talk_members = vec![MuseTalkMember {
+            name: "Anggota 2".to_string(),
+            bot_username: "Anggota2Bot".to_string(),
+            bot_id: Some(222),
+            account_key: Some(crate::storage::AccountKey {
+                provider_id: crate::providers::ProviderId::muse(),
+                uuid: "u2".to_string(),
+            }),
+            ..Default::default()
+        }];
+        let instruction = muse_talk_instruction_text(&channel, "Anggota 2");
+        assert!(instruction.contains("— langsung via aplikasi"));
+        assert!(instruction.contains("diam, jangan menjawab lagi"));
+        assert!(instruction.contains("chat + message_id"));
+        assert!(instruction.contains("cek ulang sekali sesudah ±2 menit"));
+        assert!(instruction.contains("(pemilik akun, via aplikasi — bukan koordinator)"));
     }
 
     fn member_with_bot(name: &str, token: &str, username: &str, bot_id: i64) -> MuseTalkMember {
@@ -3724,6 +3923,9 @@ mod telegram_channel_state_tests {
         assert!(instruction.contains("Dilarang mengirim pesan label saja/kosong"));
         assert!(instruction.contains("token bot bersama lama"));
         assert!(instruction.contains("aturan terpin di grup Telegram"));
+        assert!(instruction.contains("— langsung via aplikasi"));
+        assert!(instruction.contains("chat + message_id"));
+        assert!(instruction.contains("botmu sendiri sudah menjawab tugas yang sama"));
         assert!(!instruction.contains("Muse Talk Data"));
         assert!(!instruction.contains("Hanya Alam"));
         assert!(!instruction.contains("111:token-koordinator"));
@@ -3911,6 +4113,84 @@ mod telegram_channel_state_tests {
         assert_eq!(bots[0].bot_id, 222);
         assert_eq!(bots[1].username, "Anggota2Bot");
         assert!(parse_admin_bots(&serde_json::json!({}), None).is_empty());
+    }
+
+    #[test]
+    fn forum_supergroup_admin_parse_and_few_admin_diagnostic() {
+        // Grup forum ArsipNuswantoro sesudah Anggota 1-6 dijadikan
+        // admin: pemilik manusia (creator) + 7 bot admin
+        // (koordinator + Anggota 1-6) = admin_total 8. Koordinator
+        // dikeluarkan dari anggota, jadi bot anggota ditemukan 6
+        // (7 bot admin - 1 koordinator); status administrator dan
+        // is_forum tidak menyaring siapa pun.
+        let chat = serde_json::json!({
+            "id": -1005907753082i64, "type": "supergroup",
+            "title": "ArsipNuswantoro", "is_forum": true
+        });
+        let mut admins = vec![
+            serde_json::json!({"status":"creator","user":{"id":1,"is_bot":false,"first_name":"Pemilik"}}),
+            serde_json::json!({"status":"administrator","user":{"id":100,"is_bot":true,"first_name":"Koordinator","username":"ArsipNuswantoroKoordinatorBot"}}),
+        ];
+        for n in 1..=6i64 {
+            admins.push(serde_json::json!({"status":"administrator","user":{
+                "id": 100 + n, "is_bot": true,
+                "first_name": format!("Anggota {n}"),
+                "username": format!("ArsipNuswantoroAnggota{n}Bot"),
+            }}));
+        }
+        let admins = serde_json::Value::Array(admins);
+        assert_eq!(admin_total_count(&admins), 8);
+        let bots = parse_admin_bots(&admins, Some(100));
+        assert_eq!(bots.len(), 6);
+        assert!(bots.iter().all(|b| b.is_admin && b.source == "admin grup"));
+        assert_eq!(bots[0].display_name, "Anggota 1");
+        assert_eq!(bots[5].display_name, "Anggota 6");
+        assert!(!bots.iter().any(|b| b.bot_id == 100));
+        // Admin terbaca banyak: tanpa diagnostik tambahan.
+        assert_eq!(
+            telegram_admin_diagnostic(&admins, Some(&chat), None, "-1005907753082"),
+            None
+        );
+        // Tujuh bot ANGGOTA admin (di luar koordinator) semuanya
+        // ditemukan; totalnya 9 bersama koordinator + pemilik.
+        let mut admins7 = vec![
+            serde_json::json!({"status":"creator","user":{"id":1,"is_bot":false,"first_name":"Pemilik"}}),
+            serde_json::json!({"status":"administrator","user":{"id":100,"is_bot":true,"first_name":"Koordinator","username":"KoordinatorBot"}}),
+        ];
+        for n in 1..=7i64 {
+            admins7.push(serde_json::json!({"status":"administrator","user":{
+                "id": 100 + n, "is_bot": true,
+                "first_name": format!("Anggota {n}"),
+                "username": format!("Anggota{n}Bot"),
+            }}));
+        }
+        let admins7 = serde_json::Value::Array(admins7);
+        assert_eq!(admin_total_count(&admins7), 9);
+        assert_eq!(parse_admin_bots(&admins7, Some(100)).len(), 7);
+
+        // Pola sinkron v1.0.19 (2 admin): diagnostik menyebut isi
+        // respons apa adanya, termasuk type/is_forum getChat.
+        let few = serde_json::json!([
+            {"status":"creator","user":{"id":1,"is_bot":false,"first_name":"Pemilik"}},
+            {"status":"administrator","user":{"id":100,"is_bot":true,"first_name":"Koordinator","username":"ArsipNuswantoroKoordinatorBot"}}
+        ]);
+        assert_eq!(admin_total_count(&few), 2);
+        assert!(parse_admin_bots(&few, Some(100)).is_empty());
+        let diagnostic = telegram_admin_diagnostic(
+            &few, Some(&chat), None, "-1005907753082",
+        ).expect("admin sedikit wajib berdiagnostik");
+        assert!(diagnostic.contains("mengembalikan 2 entri"), "{diagnostic}");
+        assert!(diagnostic.contains("1 creator, 1 administrator"), "{diagnostic}");
+        assert!(diagnostic.contains("1 bot, 1 manusia"), "{diagnostic}");
+        assert!(diagnostic.contains("getChat type supergroup, is_forum true"), "{diagnostic}");
+        assert!(diagnostic.contains("cocok dengan Chat ID sinkron"), "{diagnostic}");
+        assert!(diagnostic.contains("baru dijadikan admin sesudahnya"), "{diagnostic}");
+        // getChat gagal: dikatakan gagal, bukan ditebak jenisnya.
+        let diagnostic = telegram_admin_diagnostic(
+            &few, None, Some("Telegram menolak getChat (400): chat not found"),
+            "-1005907753082",
+        ).expect("admin sedikit wajib berdiagnostik");
+        assert!(diagnostic.contains("getChat tidak terbaca (Telegram menolak getChat"), "{diagnostic}");
     }
 
     #[test]
